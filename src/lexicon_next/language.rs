@@ -33,6 +33,7 @@ pub fn capabilities() -> NextCapabilities {
         definition_details: None,
         sentences: None,
         equivalent_metadata: None,
+        equivalent_suggestions: None,
         sense_metadata: None,
         grammar_audio: None,
         grammar_structures: None,
