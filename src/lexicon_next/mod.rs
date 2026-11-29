@@ -186,7 +186,7 @@ pub async fn detect(
     ))
 }
 
-#[utoipa::path(get, path="/api/v1/admin/lexicon-next/capabilities", tag="admin-lexicon-next", security(("bearer_auth"=[])), params(("x-tsz-next-component-usages"=Option<String>,Header,description="v1 includes phrase component word links by sense."),("x-tsz-next-form-questions"=Option<String>,Header,description="v1 exposes concrete form question eligibility"),("x-tsz-next-generation"=Option<String>,Header,description="v1 probes the generation service; omission keeps generation false."),("x-tsz-next-generation-candidates"=Option<String>,Header,description="v1 negotiates candidate lookup and refresh."),("x-tsz-next-section-candidates"=Option<String>,Header,description="v1 negotiates additional section candidate lookup and refresh."),("x-tsz-next-dictionary-refresh"=Option<String>,Header,description="v1 negotiates the dictionary-reference refresh endpoint."),("x-tsz-next-creation-snapshot"=Option<String>,Header,description="v1 negotiates the immutable create-step detection snapshot"),("x-tsz-next-dialect-pairs"=Option<String>,Header,description="v1: reciprocal sense pairs and atomic dialect_changes"),("x-tsz-next-relations"=Option<String>, Header, description="v1 negotiates V1 relation editing; omission hides and preserves relations on existing senses."), ("x-tsz-next-sentence-drafts"=Option<String>, Header, description="v1 negotiates inline sentence drafts: optional sentence_resources and atomic sentence_changes saved with the complete word draft. Requires sentences/details v1."),("x-tsz-next-sentence-associations"=Option<String>, Header, description="v1 negotiates normalized sentence word/phrase associations."),("x-tsz-next-grammar-form-links"=Option<String>, Header, description="v1 negotiates normalized grammar form links."),("x-tsz-next-definitions"=Option<String>, Header, description="v1 negotiates definition_details: per-definition level, explicit unbound grammar, English rich content and audio. Omission returns legacy fields and preserves hidden metadata by stable ID on save.")), responses((status=200, body=NextCapabilities), (status=401), (status=403)))]
+#[utoipa::path(get, path="/api/v1/admin/lexicon-next/capabilities", tag="admin-lexicon-next", security(("bearer_auth"=[])), params(("x-tsz-next-component-usages"=Option<String>,Header,description="v1 includes phrase component word links by sense."),("x-tsz-next-form-questions"=Option<String>,Header,description="v1 exposes concrete form question eligibility"),("x-tsz-next-generation"=Option<String>,Header,description="v1 probes the generation service; omission keeps generation false."),("x-tsz-next-generation-candidates"=Option<String>,Header,description="v1 negotiates candidate lookup and refresh."),("x-tsz-next-equivalent-suggestions"=Option<String>,Header,description="v1 negotiates equivalent metadata suggestions."),("x-tsz-next-section-candidates"=Option<String>,Header,description="v1 negotiates additional section candidate lookup and refresh."),("x-tsz-next-dictionary-refresh"=Option<String>,Header,description="v1 negotiates the dictionary-reference refresh endpoint."),("x-tsz-next-creation-snapshot"=Option<String>,Header,description="v1 negotiates the immutable create-step detection snapshot"),("x-tsz-next-dialect-pairs"=Option<String>,Header,description="v1: reciprocal sense pairs and atomic dialect_changes"),("x-tsz-next-relations"=Option<String>, Header, description="v1 negotiates V1 relation editing; omission hides and preserves relations on existing senses."), ("x-tsz-next-sentence-drafts"=Option<String>, Header, description="v1 negotiates inline sentence drafts: optional sentence_resources and atomic sentence_changes saved with the complete word draft. Requires sentences/details v1."),("x-tsz-next-sentence-associations"=Option<String>, Header, description="v1 negotiates normalized sentence word/phrase associations."),("x-tsz-next-grammar-form-links"=Option<String>, Header, description="v1 negotiates normalized grammar form links."),("x-tsz-next-definitions"=Option<String>, Header, description="v1 negotiates definition_details: per-definition level, explicit unbound grammar, English rich content and audio. Omission returns legacy fields and preserves hidden metadata by stable ID on save.")), responses((status=200, body=NextCapabilities), (status=401), (status=403)))]
 pub async fn capabilities(
     State(state): State<AppState>,
     auth: AdminAuth,
@@ -215,6 +215,10 @@ pub async fn capabilities(
         {
             capability.generation_candidates =
                 Some(availability.generation && availability.generation_candidates);
+        }
+        if generation::supports_equivalent_suggestions(&headers) {
+            capability.equivalent_suggestions =
+                Some(availability.generation && availability.equivalent_suggestions);
         }
         if generation::supports_section_candidates(&headers) {
             capability.section_generation_candidates = Some(
@@ -894,10 +898,17 @@ pub async fn equivalent_catalog(
     permissions::load(&state, &auth)
         .await?
         .require("words.access")?;
+    load_equivalent_catalog(&state.pool, None).await.map(Json)
+}
+
+async fn load_equivalent_catalog(
+    pool: &sqlx::PgPool,
+    per_kind_limit: Option<i64>,
+) -> Result<NextEquivalentCatalog, AppError> {
     // Both complete directories are read in one statement/snapshot; no first-page truncation.
     let rows = sqlx::query_as::<_, EquivalentCatalogRow>(
-        "SELECT kind,id,code,name_zh,name_en,sort_order,revision,created_at,updated_at FROM catalog.lexicon_taxonomies ORDER BY kind,sort_order,created_at,id"
-    ).fetch_all(&state.pool).await.map_err(AppError::internal)?;
+        "SELECT item.* FROM (VALUES ('registers'), ('domains')) AS kinds(kind) CROSS JOIN LATERAL (SELECT * FROM catalog.lexicon_taxonomies AS tax WHERE tax.kind = kinds.kind ORDER BY sort_order,created_at,id LIMIT $1) AS item ORDER BY item.kind,item.sort_order,item.created_at,item.id"
+    ).bind(per_kind_limit).fetch_all(pool).await.map_err(AppError::internal)?;
     let mut result = NextEquivalentCatalog {
         registers: vec![],
         domains: vec![],
@@ -909,7 +920,7 @@ pub async fn equivalent_catalog(
             result.domains.push(row.item);
         }
     }
-    Ok(Json(result))
+    Ok(result)
 }
 
 #[derive(sqlx::FromRow)]
