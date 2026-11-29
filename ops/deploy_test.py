@@ -8,6 +8,7 @@ import datetime
 import fcntl
 import hashlib
 import json
+import math
 import os
 from pathlib import Path
 import re
@@ -18,6 +19,7 @@ import threading
 import uuid
 
 from artifact_test_runtime import VerificationError, digest
+from deployment_host import AFTER_CUTOVER, BEFORE_CUTOVER, CUTOVER_STEPS, STEPS
 from deployment_manifest import ManifestError, validate_manifest
 from release_artifact_manifest import verify_manifest
 from release_artifact_smoke import verify_artifact_record
@@ -27,8 +29,8 @@ class DeploymentError(Exception):
     pass
 
 
-STEPS = ("backup", "upload", "stop", "install", "candidate_start", "candidate_verify",
-         "formal_start", "formal_verify", "business_verify", "accept", "unlock")
+FORWARD_TIMEOUT_SECONDS = 15 * 60
+FORWARD_ACTIONS = (*BEFORE_CUTOVER, "cutover", *AFTER_CUTOVER)
 TERMINAL = {"accepted", "recovered", "blocked"}
 TOOL_FILES = ("deploy_test.py", "deployment_transport.py", "deployment_host.py", "deployment_business_smoke.py",
               "deployment_manifest.py", "deployment_auth_smoke.py", "deployed_baseline.py",
@@ -303,7 +305,7 @@ class Controller:
     def forward(self, state):
         plan = state["plan"]
         timings = state.setdefault("timings", [])
-        deadline = time.monotonic() + 15 * 60
+        deadline = time.monotonic() + FORWARD_TIMEOUT_SECONDS
         try:
             with measured_phase("github_gate", timings):
                 self.gate.check(plan)
@@ -316,21 +318,32 @@ class Controller:
             self.host.acquire(plan)
             state.update(phase="locked", pending=None)
             self.save(state, "locked")
-            for step in STEPS:
+            for step in FORWARD_ACTIONS:
                 if time.monotonic() >= deadline:
                     raise DeploymentError("deployment_deadline_exceeded")
-                if step == "stop":
-                    # Last moving-main/CI check. After this point the transaction stays pinned.
+                if step == "cutover":
+                    # Recheck moving main/CI before handing control to the host.
+                    # The host checks the baseline under its operation lock before stopping.
                     with measured_phase("before_stop_gate", timings):
                         self.gate.check(plan)
-                        self.host.recheck_baseline(plan)
+                    seconds = math.ceil(deadline - time.monotonic())
+                    if seconds <= 0:
+                        raise DeploymentError("deployment_deadline_exceeded")
                     state["mutation_started"] = True
                 state["pending"] = step
                 self.save(state, "intent")
                 with measured_phase(step, timings):
-                    self.host.action(step, plan)
-                state["completed"].append(step)
-                state.update(phase=step, pending=None)
+                    if step == "cutover":
+                        progress = self.host.cutover(plan, seconds=seconds)
+                        if (progress.get("completed") != list(BEFORE_CUTOVER + CUTOVER_STEPS)
+                                or progress["pending"] is not None):
+                            raise DeploymentError("remote_cutover_incomplete")
+                        state["remote_progress"] = progress
+                        state["completed"].extend(CUTOVER_STEPS)
+                    else:
+                        self.host.action(step, plan)
+                        state["completed"].append(step)
+                state.update(phase=state["completed"][-1], pending=None)
                 self.save(state, "done")
             state.update(phase="accepted", status="accepted")
             self.save(state, "accepted")
@@ -349,6 +362,9 @@ class Controller:
             observed = self.host.observe(plan)
             if observed.get("owner") not in (None, state["deployment_id"]):
                 raise DeploymentError("remote_owner_mismatch")
+            if "completed" in observed:
+                state["remote_progress"] = {key: observed[key] for key in ("pending", "completed", "cutover")
+                                            if key in observed}
             if observed.get("recovered"):
                 if not observed.get("recovery_matches"):
                     raise DeploymentError("recovered_deployment_identity_mismatch")

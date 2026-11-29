@@ -118,13 +118,16 @@ python3 /absolute/session/source/ops/deploy_test.py --state-dir /absolute/contro
 | backup → upload | 当前二进制/manifest 成组校验和 fsync；精确传输及 SHA256 核验 |
 | stop → install | 停服前最后 main/CI/基线校验；持久化 mutation 边界后停正式服务，撤旧 manifest，原子替换 |
 | candidate_start → candidate_verify | loopback 18383、smoke-only 禁 worker；健康/账本及 TLS 鉴权、合成账号清理 |
-| formal_start → formal_verify | 停候选，检查配置后启动 systemd；正式 PID/exe/磁盘摘要/8383/HTTPS 鉴权通过 |
+| formal_start | 停候选，检查配置后启动 systemd，正式 PID/exe/磁盘摘要/8383 和本机 `/readyz` 通过 |
+| formal_verify | 正式 HTTPS 鉴权通过，复核正式进程和监听归属 |
 | business_verify | 独占随机账号，草稿创建、修改与新请求回读持久化；精确清理和复查 |
 | accept → unlock | 清理与正式进程门禁通过后创建 v2 accepted manifest；最后同 owner 解锁 |
 
-每个动作先保存 intent，再保存结果；state 文件不含明文凭据。停服前 main 前进会阻断；mutation 开始后固定候选完成验收或恢复，不追新 main。`accepted` 是唯一成功状态，不能仅靠命令退出、服务 active 或某段 JSON 的 SHA 判断。
+最后一次主线、CI 和制品检查完成后，主机在同一次 `cutover` 调用内持有同一 owner 的 operation 锁，复核基线并从 `stop` 执行到 `formal_start`。每个子步骤先在远端保存 intent，再保存结果。停服前 main 前进会阻断。进入 mutation 后固定候选。正式鉴权、业务回读及清理完成后才进入 `accepted`。
 
 后台运行保留命令句柄、真实退出码与 owner；不要启动第二次 apply。正常跟进约每 60 秒报告有变化的进度；不通过不断查询 CI 或重复 SSH 写操作判断进展。控制器失败会先观察现场并恢复/阻断；原动作仍持 operation 锁时不并行恢复。
+
+切换期间断线时，远端状态仍保留已完成步骤、在途动作和主机计时。如果恢复返回 `remote_operation_busy`，等同一 owner 的操作退出后再对原 UUID 执行 `resume`。已就绪但尚未完成正式验收的切换沿用原恢复策略。
 
 ## 6. status、resume 与人工阻断
 
@@ -168,6 +171,6 @@ python3 /absolute/session/source/ops/deploy_test.py --state-dir /absolute/contro
 - 实际迁移账本与计划一致、备份组匹配原基线，保留状态/plan/工具来源、download bundle、owner 释放回执和精确 backup。检查 root 属主，不把本机 UID/GID 传给远端运行文件。
 - 两端 owner 锁已释放；临时探针、凭据材料、测试资源按归属清理并独立复查。运维备份、已验收恢复点、事务审计和既有日志保留，不能纳入临时测试删除范围。
 
-完整报告写明：实际旧/新 SHA、tree、CI run 与生产/验证 attempt、artifact ID/摘要、accepted 时间、事务 UUID、备份/恢复点及适用性、检查与未验证项；下载/上传/总耗时、server build=0、压缩包和二进制字节数；停服时间若只按步骤时间估算须标明上界。真实回退未发生时明确写“未演练”，不以正常成功代替。
+完整报告包含实际旧/新 SHA、tree、CI run 与生产/验证 attempt、artifact ID/摘要、accepted 时间、事务 UUID、备份/恢复点及适用性、检查与未验证项。记录下载、上传、总耗时、server build=0、压缩包和二进制字节数。停服窗口使用远端 `cutover.milestones` 中同一主机的单调时钟值，分别计算确认停服至首次验证监听和首次验证 ready。缺少观测点时标明缺失。真实回退未发生时报告“未演练”。
 
 自动 CD 与手动入口调用同一控制器，不改变现有 PR/main 两轮 CI；常规自动发布已按任务获得持续授权，实际启用状态及首次真实验收以任务记录为准。

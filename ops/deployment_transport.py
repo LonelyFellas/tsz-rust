@@ -8,7 +8,7 @@ import subprocess
 import sys
 import time
 
-from deploy_test import DeploymentError
+from deploy_test import DeploymentError, FORWARD_TIMEOUT_SECONDS
 from migration_compatibility import migration_interval
 
 
@@ -19,6 +19,8 @@ REMOTE_UPLOAD_TIMEOUT_SECONDS = 30 * 60
 REMOTE_UPLOAD_KILL_GRACE_SECONDS = 5
 LOCAL_UPLOAD_GRACE_SECONDS = 30
 REMOTE_PULL_TIMEOUT_SECONDS = 120
+CUTOVER_KILL_GRACE_SECONDS = 5
+CUTOVER_RESPONSE_GRACE_SECONDS = 30
 
 
 def command(arguments, *, data=None, timeout=60, failure_stages=()):
@@ -181,7 +183,7 @@ class SshHost:
                 print(json.dumps({"status": "waiting", "reason": str(error)}), file=sys.stderr, flush=True)
                 time.sleep(min(10, max(0, deadline - time.monotonic())))
 
-    def request(self, action, plan=None, *, download=None):
+    def request(self, action, plan=None, *, download=None, cutover_seconds=None):
         payload = {"action": action, "plan": plan, "credentials": self.credentials,
                    "modules": {name: (ROOT / (name + ".py")).read_text() for name in MODULES}}
         bootstrap = "import json,sys,types; p=json.load(sys.stdin); " \
@@ -192,6 +194,16 @@ class SshHost:
         import shlex
         remote_command = "python3 -I -c " + shlex.quote(bootstrap)
         timeout = 300
+        if action == "cutover":
+            if type(cutover_seconds) is not int or not 1 <= cutover_seconds <= FORWARD_TIMEOUT_SECONDS:
+                raise DeploymentError("invalid_cutover_budget")
+            # The non-PTY worker ignores SIGHUP and only writes its reply after
+            # persisting state. Keep a host deadline independent of the SSH client.
+            remote_command = (
+                f"/usr/bin/timeout --preserve-status --signal=TERM "
+                f"--kill-after={CUTOVER_KILL_GRACE_SECONDS}s {cutover_seconds}s {remote_command}"
+            )
+            timeout = cutover_seconds + CUTOVER_RESPONSE_GRACE_SECONDS
         if download is not None:
             payload["download"] = download
             remote_command = (
@@ -199,7 +211,7 @@ class SshHost:
                 f"{REMOTE_PULL_TIMEOUT_SECONDS}s {remote_command}"
             )
             timeout = REMOTE_PULL_TIMEOUT_SECONDS + LOCAL_UPLOAD_GRACE_SECONDS
-        text = command(["ssh", "-o", "BatchMode=yes", "-o", "ConnectTimeout=10", "-o",
+        text = command(["ssh", "-T", "-o", "BatchMode=yes", "-o", "ConnectTimeout=10", "-o",
                         "StrictHostKeyChecking=yes", "tshb-test", remote_command],
                        data=json.dumps(payload), timeout=timeout)
         result = json.loads(text)
@@ -251,8 +263,8 @@ class SshHost:
     def acquire(self, plan):
         self.request("acquire", plan)
 
-    def recheck_baseline(self, plan):
-        self.request("recheck_baseline", plan)
+    def cutover(self, plan, *, seconds):
+        return self.request("cutover", plan, cutover_seconds=seconds)
 
     def action(self, step, plan):
         if step == "upload":
