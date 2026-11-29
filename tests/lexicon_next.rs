@@ -3087,28 +3087,56 @@ async fn empty_spelling_copy_saves_with_unchanged_form_audio_after_recommendatio
         saved["draft"].pointer(base_path)
     );
 
-    let mut changed_binding = reopened["draft"].clone();
-    changed_binding.pointer_mut(base_path).unwrap()["spelling_speech"]["voice_profile"]["voices"]
-        [0]["volume_percent"] = json!(75);
+    let mut edited = reopened["draft"].clone();
+    let dict_phonetic_path = format!("{base_path}/pronunciations/0/dict_phonetic");
+    assert_eq!(edited.pointer(&dict_phonetic_path), Some(&json!("sentə")));
+    *edited.pointer_mut(&dict_phonetic_path).unwrap() = json!("sentɚ");
     let (status, stale_revision) = call(
         &state,
         Some(actor),
         "PUT",
         &path,
-        json!({"expected_revision":2,"draft":changed_binding}),
+        json!({"expected_revision":2,"draft":edited}),
     )
     .await;
     assert_eq!(status, StatusCode::CONFLICT, "{stale_revision}");
     assert_eq!(stale_revision["code"], "revision_conflict");
     assert_eq!(stale_revision["field"], "expected_revision");
     assert!(stale_revision.get("meta").is_none());
+    let (status, after_stale) = call(&state, Some(actor), "GET", &path, Value::Null).await;
+    assert_eq!(status, StatusCode::OK, "{after_stale}");
+    assert_eq!(after_stale["revision"], 3);
+    assert_eq!(after_stale["draft"], reopened["draft"]);
 
+    let (status, response) = call(
+        &state,
+        Some(actor),
+        "PUT",
+        &path,
+        json!({"expected_revision":3,"draft":edited}),
+    )
+    .await;
+    let (get_status, reopened) = call(&state, Some(actor), "GET", &path, Value::Null).await;
+    assert_eq!(get_status, StatusCode::OK, "{reopened}");
+    assert_eq!(
+        status,
+        StatusCode::OK,
+        "PUT returned {response}. GET returned revision {} and dict_phonetic {}",
+        reopened["revision"],
+        reopened["draft"].pointer(&dict_phonetic_path).unwrap()
+    );
+    assert_eq!(reopened["revision"], 4);
+    assert_eq!(reopened["draft"], edited);
+
+    let mut changed_binding = reopened["draft"].clone();
+    changed_binding.pointer_mut(base_path).unwrap()["spelling_speech"]["voice_profile"]["voices"]
+        [0]["volume_percent"] = json!(75);
     let (status, rejected) = call(
         &state,
         Some(actor),
         "PUT",
         &path,
-        json!({"expected_revision":3,"draft":changed_binding}),
+        json!({"expected_revision":4,"draft":changed_binding}),
     )
     .await;
     assert_eq!(status, StatusCode::CONFLICT, "{rejected}");
@@ -3117,33 +3145,52 @@ async fn empty_spelling_copy_saves_with_unchanged_form_audio_after_recommendatio
     assert!(rejected.get("field").is_none());
     let (status, after_conflict) = call(&state, Some(actor), "GET", &path, Value::Null).await;
     assert_eq!(status, StatusCode::OK, "{after_conflict}");
-    assert_eq!(after_conflict["revision"], 3);
+    assert_eq!(after_conflict["revision"], 4);
     assert_eq!(after_conflict["draft"], reopened["draft"]);
+
+    let updated_text = json!({"version":2,"text":"centre","annotations":[
+        {"type":"pause","at":3,"duration_ms":250}
+    ]});
+    let mut recovered = reopened["draft"].clone();
+    let spelling = &mut recovered.pointer_mut(base_path).unwrap()["spelling_speech"];
+    spelling["content"] = updated_text.clone();
+    spelling["voice_profile"]["voices"][0]["rate_percent"] = json!(-20);
+    let (status, mismatched_asset) = call(
+        &state,
+        Some(actor),
+        "PUT",
+        &path,
+        json!({"expected_revision":4,"draft":recovered}),
+    )
+    .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "{mismatched_asset}");
+    assert_eq!(mismatched_asset["code"], "invalid_speech_preview");
+    let (status, after_mismatch) = call(&state, Some(actor), "GET", &path, Value::Null).await;
+    assert_eq!(status, StatusCode::OK, "{after_mismatch}");
+    assert_eq!(after_mismatch["revision"], 4);
+    assert_eq!(after_mismatch["draft"], reopened["draft"]);
 
     let regenerated = definition_recording(&pool, actor, "en-GB").await;
     let regenerated_id = Uuid::parse_str(regenerated["id"].as_str().unwrap()).unwrap();
     sqlx::query("INSERT INTO lexicon.audio_generations(asset_id,request_id,created_by_admin_id,input_hash,source,voice,resolved_content,state) VALUES($1,$2,$3,$4,$5,$6,$7,'ready')")
         .bind(regenerated_id).bind(Uuid::now_v7()).bind(actor).bind(vec![1u8;32])
-        .bind(json!({"kind":"text","content":original_text,"form_links":[]}))
+        .bind(json!({"kind":"text","content":updated_text,"form_links":[]}))
         .bind(json!({"version_id":version,"voice_id":alias,"locale":"en-GB","rate_percent":-20,"pitch_semitones":0,"volume_percent":85,"style":""}))
-        .bind(&original_text).execute(&pool).await.unwrap();
-    let mut recovered = reopened["draft"].clone();
-    let voice = &mut recovered.pointer_mut(base_path).unwrap()["spelling_speech"]["voice_profile"]
-        ["voices"][0];
-    voice["rate_percent"] = json!(-20);
-    voice["audio_asset_id"] = json!(regenerated_id);
+        .bind(&updated_text).execute(&pool).await.unwrap();
+    recovered.pointer_mut(base_path).unwrap()["spelling_speech"]["voice_profile"]["voices"][0]["audio_asset_id"] =
+        json!(regenerated_id);
     let (status, saved) = call(
         &state,
         Some(actor),
         "PUT",
         &path,
-        json!({"expected_revision":3,"draft":recovered}),
+        json!({"expected_revision":4,"draft":recovered}),
     )
     .await;
     assert_eq!(status, StatusCode::OK, "{saved}");
     let (status, reopened) = call(&state, Some(actor), "GET", &path, Value::Null).await;
     assert_eq!(status, StatusCode::OK, "{reopened}");
-    assert_eq!(reopened["revision"], 4);
+    assert_eq!(reopened["revision"], 5);
     assert_eq!(reopened["draft"], recovered);
 }
 
