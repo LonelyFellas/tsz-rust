@@ -1,8 +1,8 @@
 WITH current_publications AS MATERIALIZED (
-    SELECT e.id, e.medium_locale, p.snapshot, p.revision, p.published_at
+    SELECT e.id, e.medium_locale, p.snapshot, p.revision, p.published_at, p.id AS publication_id
     FROM lexicon_next.entries e
     CROSS JOIN LATERAL (
-        SELECT snapshot, revision, published_at
+        SELECT snapshot, revision, published_at, id
         FROM lexicon_next.publications
         WHERE entry_id = e.id
         ORDER BY lifecycle_revision DESC
@@ -45,12 +45,12 @@ pair_endpoints AS (
 ),
 pair_documents AS (
     SELECT e.id, e.medium_locale, e.status = 'archived' AS archived, r.document,
-           r.dialect_senses, false AS published, e.updated_at AS version_at
+           r.dialect_senses, NULL::uuid AS publication_id, false AS published, e.updated_at AS version_at
     FROM (SELECT $1 AS id UNION SELECT peer_id FROM pair_endpoints) selected
     JOIN lexicon_next.entries e ON e.id = selected.id
     JOIN lexicon_next.draft_revisions r ON r.entry_id = e.id AND r.revision = e.revision
     UNION ALL
-    SELECT p.id, p.medium_locale, false, p.snapshot->'draft', r.dialect_senses, true, p.published_at
+    SELECT p.id, p.medium_locale, false, p.snapshot->'draft', r.dialect_senses, p.publication_id, true, p.published_at
     FROM (SELECT $1 AS id UNION SELECT peer_id FROM pair_endpoints) selected
     JOIN current_publications p ON p.id = selected.id
     JOIN lexicon_next.draft_revisions r ON r.entry_id = p.id AND r.revision = p.revision
@@ -124,7 +124,7 @@ entry_links AS (
     SELECT 'dialect_pair', peer.id, peer.medium_locale, peer.archived, peer.document,
            binding->>'sense_id', local_binding->>'pair_id', NULL, NULL,
            NULL, jsonb_build_object('target_sense_id', local_binding->>'sense_id'),
-           NULL, peer.published, peer.version_at
+           target.publication_id::text, peer.published, peer.version_at
     FROM pair_documents target
     CROSS JOIN LATERAL jsonb_array_elements(target.dialect_senses) local_binding
     JOIN pair_endpoints pair ON pair.id = (local_binding->>'pair_id')::uuid

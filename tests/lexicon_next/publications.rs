@@ -1273,7 +1273,40 @@ async fn dialect_pairs_publish_independently_and_never_resolve_a_draft(pool: PgP
         full_call(&state, actor, "GET", &read, Value::Null).await.1["dialect_senses"],
         live["dialect_senses"]
     );
-    publish_dialect(&state, actor, &brit, 5, 2).await;
+    let mut draft = a["draft"].clone();
+    let definition = draft["senses"][0]["definitions"]
+        .as_array_mut()
+        .unwrap()
+        .iter_mut()
+        .find(|item| item["locale"] == "zh-Hans")
+        .unwrap();
+    definition["text"] = json!("尚未发布的解释");
+    let (status, changed) = full_call(
+        &state,
+        actor,
+        "PUT",
+        &brit,
+        json!({"expected_revision":5,"draft":draft}),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{changed}");
+    let (status, links) = full_call(
+        &state,
+        actor,
+        "GET",
+        &format!("{brit}/inbound-references"),
+        Value::Null,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{links}");
+    assert_eq!(links["items"][0]["in_draft"], false);
+    assert_eq!(links["items"][0]["in_publication"], true);
+    assert_eq!(links["items"][0]["target_sense_label"], "某物的中心位置");
+    assert_eq!(
+        links["items"][0]["target_publication_id"],
+        first["current"]["id"]
+    );
+    publish_dialect(&state, actor, &brit, 6, 2).await;
     let (_, other) = full_call(
         &state,
         actor,
