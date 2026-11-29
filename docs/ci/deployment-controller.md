@@ -12,7 +12,7 @@
 
 | 模块 | 职责 |
 | --- | --- |
-| `ops/deploy_test.py` | 校验计划、原子保存 intent/结果、按顺序执行步骤、处理中断恢复 |
+| `ops/deploy_test.py` | 校验计划、原子保存 intent/结果、提交远端切换、协调验收和中断恢复 |
 | `ops/deployment_transport.py` | GitHub 精确来源门禁、固定 `tshb-test` SSH 传输；工具源码与二进制分别处理 |
 | `ops/deployment_host.py` | 远端锁、状态、备份、安装、候选进程、正式服务验收、恢复和清理 |
 | `ops/deployment_auth_smoke.py` | 真实 HTTPS/CookieJar 鉴权验收及正式 MainPID/摘要/监听核验 |
@@ -70,7 +70,9 @@ python3 ops/deploy_test.py --state-dir /absolute/state-dir resume --deployment-i
 
 ## 阶段进度与测试环境备份
 
-`plan` 记录 baseline、GitHub 来源门与 preflight 的耗时；`apply` 对各前向步骤输出 stderr JSON 进度和结果，长阶段每 30 秒输出心跳，状态中保存 `timings`。stdout 继续保留 CLI 最终 JSON，不因计时改变恢复语义。前向执行预算为 15 分钟，在步骤边界检查；单次远端调用仍由传输层超时约束，超出预算进入既有恢复流程，恢复不受该前向预算取消。
+`plan` 记录 baseline、GitHub 来源门与 preflight 的耗时。`apply` 在 stderr 输出 runner 阶段进度和结果，长阶段每 30 秒输出心跳，本地状态的 `timings` 包含传输耗时。停服至正式就绪在 runner 侧记为一个 `cutover`。前向执行预算为 15 分钟，切换调用携带最后一次 GitHub 门禁后剩余的预算，由主机限制执行时间。超出预算进入既有恢复流程，恢复独立于前向预算。
+
+远端事务的 `cutover.timings` 逐段保存开始、结束、单调时钟耗时和状态。失败记录包含 `failed_phase` 和 `failed_stage`。如果进程在保存失败结果前异常退出，以最后落盘的 `pending` 和未完成的计时项定位。`cutover.milestones` 中的 `formal_stopped` 是确认旧 MainPID 已归零的时间，`formal_listening` 是首次确认新版摘要、进程和监听归属的时间，`formal_ready` 是首次收到符合预期的正式 `/readyz` 响应时间。使用后两者各自的 `monotonic_ns` 减去 `formal_stopped.monotonic_ns`，得到两段主机观测窗口。各记录的 UTC `at` 用于关联 systemd、应用和 nginx 日志。观测点精度取决于主机检查时机。
 
 `tshb-test` 普通兼容发布不等待整库下载或完整恢复，独立备份状态与告警按 [备份规范](../postgresql-backup-restore.md)记录。新增迁移、破坏性副作用或写入格式变化仍需对应写前保护和恢复策略。调度模板属于待安装配置，代码存在不代表异机备份、通知或每周恢复已运行。
 
@@ -80,15 +82,17 @@ python3 ops/deploy_test.py --state-dir /absolute/state-dir resume --deployment-i
 
 本地事务使用 writer flock；`<state-dir>/active/owner.json` 阻止同一状态目录并发发布。远端使用 `/opt/tsz-rust/deploy.lock` 的 owner、事务目录 `/opt/tsz-rust/deployment-transactions/<deployment-uuid>` 和 operation flock。危险子命令继承 operation 锁 fd，避免调用端消失后恢复流程与仍在执行的动作并行。远端锁同时约束使用其他本地状态目录的调用者。
 
+切换持有同一 owner 的 operation 锁，从 `stop` 执行到 `formal_start` 完成，中间逐步落盘 `pending` 与 `completed`。本地以 `pending: "cutover"` 记录请求中的状态，在收到结果或恢复观察后记录 `remote_progress`。远端只读检查在锁忙时也能读取最新的原子状态快照。
+
 前向步骤固定为：
 
 1. `backup`：备份旧二进制与 manifest，验证两者一致，fsync 文件与目录后才记录完成。
 2. `upload`：接收精确候选并核对 SHA256。
-3. `stop`：最后复核 main/CI/基线，持久化 mutation 边界后停正式服务。
+3. `stop`：runner 最后复核 main/CI 和制品，主机在切换锁内复核基线，持久化 mutation 边界后停正式服务。
 4. `install`：原子替换二进制，撤掉旧 accepted manifest。
 5. `candidate_start`：在 `127.0.0.1:18383` 启动带部署 owner 的 smoke 进程。
 6. `candidate_verify`：候选健康、迁移账本与 HTTPS 鉴权验收。
-7. `formal_start`：结束候选，启动正式 systemd 服务。
+7. `formal_start`：结束候选，启动正式 systemd 服务，确认候选制品的正式 PID、摘要、监听归属和 `/readyz`。
 8. `formal_verify`：正式进程、摘要、监听、readiness、HTTPS 鉴权复验。
 9. `business_verify`：通过正式 HTTPS 创建、重新读取、修改并再次读取独占草稿词表，随后精确清理。
 10. `accept`：所有验收及清理完成后，写入 v2 accepted manifest。
@@ -109,11 +113,11 @@ main 只在 mutation 边界之前跟踪。停服前 main 或基线变化会阻�
 
 ## 中断与迁移恢复
 
-断线或超时不代表动作没有执行。`resume` 校验原计划和工具身份、取得同一 owner 的 operation 锁后观察真实现场，不重放未确认的前向步骤：
+切换使用无 PTY 的 SSH，主机执行忽略挂断信号，因断线丢失的响应可用原事务状态核对。若 operation 锁仍忙，恢复记录 `remote_operation_busy`，等待原操作退出后再对同一 UUID 执行 `resume`。`resume` 校验原计划和工具身份、取得同一 owner 的 operation 锁后观察真实现场，沿用以下判定：
 
 - 尚未变更正式版本：终止事务，清理本次锁。
 - 已落盘且身份完整匹配的 accepted/recovered 终态：只完成释放锁。
-- 其他已变更现场：停止本次候选/正式进程、清理本次 fixture，再根据账本和策略恢复旧版本。
+- 其他已变更现场，包括已完成 `formal_start` 但正式鉴权和业务验收尚未完成：停止本次候选/正式进程、清理本次 fixture，再根据账本和策略恢复旧版本。保留远端完成记录，不重放切换。
 - owner 不同、工具改变、账本不一致、恢复失败或未知现场：保留 `manual_required`，禁止猜测性继续。
 
 候选通过环境中的部署 UUID 标记找回，即使创建进程后 PID 尚未落盘也不会按名称批量杀进程。恢复先核精确账本；只有新增版本为审批区间前缀、历史 checksum 不变、迁移都成功时，才可能执行有边界的 down。旧二进制和 manifest 在账本恢复后还原，再做正式 readiness/鉴权复验。
@@ -149,7 +153,7 @@ v2 accepted manifest 记录生产 attempt、verification attempt、artifact ID�
 python3 -m unittest discover -s ops -p 'test_*.py'
 ```
 
-本轮覆盖所有前向步骤故障、动作后 runner 丢失、锁冲突、来源变化、恢复失败后重试、已完成响应丢失、实际 CLI 异常路径及非法 v2 manifest 输入。事务联测实际使用文件、原子状态、锁、备份、安装和 manifest；systemd、SSH、进程、HTTP 与数据库 IO 用替身，不等于测试服发布成功。
+事务联测覆盖前向步骤故障、动作后 runner 丢失、锁冲突、来源变化、恢复失败后重试、已完成响应丢失和非法 v2 manifest 输入。联测使用实际文件、原子状态、锁、备份、安装和 manifest，服务、SSH、HTTP 与数据库使用替身。`test_deployment_transaction` 额外注入 200 毫秒往返延迟，分别测量 runner 调用和主机停服窗口，并检查停服后断连、正式已就绪时响应丢失、未知账本的人工恢复判定。
 
 另在 Docker internal network 中使用阶段 B 的真实 Linux 制品、PostgreSQL 18.6、Redis 6.0.20 验证 HTTP 持久化、随机账号登录、精确清理、正常 fixture 不变及外部引用阻断：
 

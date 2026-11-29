@@ -9,7 +9,7 @@ import uuid
 
 sys.path.insert(0, str(Path(__file__).parent))
 
-from deploy_test import Controller, DeploymentError, STEPS, atomic_json, build_plan, check_plan
+from deploy_test import Controller, CUTOVER_STEPS, DeploymentError, STEPS, atomic_json, build_plan, check_plan
 from test_release_artifact_smoke import fixture, INFO, LEDGER
 from test_deployment_manifest import create_args
 from deployment_manifest import create_manifest
@@ -78,9 +78,12 @@ class FakeHost:
         if self.lose_acquire_response:
             raise DeploymentError("transport_failed")
 
-    def recheck_baseline(self, plan):
+    def cutover(self, plan, *, seconds):
         if self.fail == "baseline":
             raise DeploymentError("baseline_changed")
+        for step in CUTOVER_STEPS:
+            self.action(step, plan)
+        return {"completed": list(self.actions), "pending": None}
 
     def action(self, step, plan):
         self.actions.append(step)

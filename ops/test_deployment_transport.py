@@ -91,6 +91,21 @@ class GateTests(unittest.TestCase):
         compile(bootstrap,'bootstrap','exec')
         self.assertNotIn('source /opt',bootstrap)
 
+    def test_cutover_uses_one_non_pty_ssh_request_with_host_deadline(self):
+        with patch.object(transport, 'command', return_value='{"ok":true,"result":{"pending":null}}') as command:
+            self.assertEqual(transport.SshHost().cutover({'source': 'synthetic'}, seconds=123), {'pending': None})
+        command.assert_called_once()
+        argv = command.call_args.args[0]
+        self.assertEqual(argv[:2], ['ssh', '-T'])
+        self.assertEqual(shlex.split(argv[-1])[:5], [
+            '/usr/bin/timeout', '--preserve-status', '--signal=TERM', '--kill-after=5s', '123s'
+        ])
+        self.assertEqual(command.call_args.kwargs['timeout'], 153)
+        self.assertEqual(json.loads(command.call_args.kwargs['data'])['action'], 'cutover')
+        for seconds in (0, transport.FORWARD_TIMEOUT_SECONDS + 1, '123s'):
+            with self.subTest(seconds=seconds), self.assertRaisesRegex(DeploymentError, 'invalid_cutover_budget'):
+                transport.SshHost().cutover({}, seconds=seconds)
+
     def test_upload_retries_remote_operation_busy(self):
         host = transport.SshHost()
         host._upload_once = Mock(

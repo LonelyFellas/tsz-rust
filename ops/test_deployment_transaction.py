@@ -1,14 +1,17 @@
 """Connect the controller to real host state/files/locks with only service IO replaced."""
 
 import contextlib
+from concurrent.futures import ThreadPoolExecutor
 import fcntl
 import io
 import json
 from pathlib import Path
 import sys
 import tempfile
+import threading
+import time
 import unittest
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 sys.path.insert(0, str(Path(__file__).parent))
 
@@ -32,23 +35,27 @@ class LocalHostAdapter:
 
     def preflight(self, plan):self.call('preflight', plan)
     def acquire(self, plan):self.call('acquire', plan)
-    def recheck_baseline(self, plan):self.call('recheck_baseline', plan)
     def observe(self, plan):return self.call('observe', plan)
     def finish_unlock(self, plan):self.call('finish_unlock', plan)
     def abort_unmutated(self, plan):self.call('abort', plan)
     def recover(self, plan):self.call('recover', plan)
 
+    def cutover(self, plan, *, seconds):
+        return self.action('cutover', plan)
+
     def action(self, action, plan):
         self.calls.append(action)
+        result = None
         if action == self.fail:
             raise DeploymentError(action + '_transport_failed')
         if action == 'upload':
             with contextlib.redirect_stdout(io.StringIO()):
                 host.receive(plan, io.BytesIO(Path(plan['artifact_path']).read_bytes()))
         else:
-            self.call(action, plan)
+            result = self.call(action, plan)
         if action == self.crash_after:
             raise SystemExit('runner_disconnected')
+        return result
 
 
 class DeploymentTransactionTests(unittest.TestCase):
@@ -113,8 +120,12 @@ class DeploymentTransactionTests(unittest.TestCase):
                                       ('stop_candidate',candidate_stop),('auth_smoke',auth_smoke),
                                       ('business_smoke',business_smoke)]:
                 stack.enter_context(patch.object(host,name,side_effect=replacement))
-            stack.enter_context(patch.object(host,'wait_formal',side_effect=formal))
             stack.enter_context(patch.object(host.auth,'check_formal',side_effect=formal))
+            response = Mock(status=200)
+            response.read.return_value = b'{"status":"ready"}'
+            client = Mock()
+            client.getresponse.return_value = response
+            stack.enter_context(patch.object(host.http.client, 'HTTPConnection', return_value=client))
             stack.enter_context(patch.object(host,'ledger',return_value=LEDGER))
             adapter=LocalHostAdapter(fail=fail,crash_after=crash_after)
             yield plan, Controller(root/'state',gate,adapter), adapter, service
@@ -131,6 +142,18 @@ class DeploymentTransactionTests(unittest.TestCase):
             self.assertFalse(host.LOCK.exists())
             self.assertTrue((host.transaction(plan)/'released-lock/owner').is_file())
             self.assertFalse((controller.directory/'active').exists())
+            self.assertEqual(adapter.calls, ['backup', 'upload', 'cutover', *host.AFTER_CUTOVER])
+            journal = result['remote_progress']['cutover']
+            self.assertEqual(journal, host.state(plan)['cutover'])
+            self.assertEqual([row['phase'] for row in journal['timings']], list(host.CUTOVER_STEPS))
+            for row in journal['timings']:
+                self.assertEqual(row['status'], 'passed')
+                self.assertEqual(row['elapsed_seconds'],
+                                 (row['finished']['monotonic_ns'] - row['started']['monotonic_ns']) / 1e9)
+            self.assertLessEqual(journal['milestones']['formal_stopped']['monotonic_ns'],
+                                 journal['milestones']['formal_listening']['monotonic_ns'])
+            self.assertLessEqual(journal['milestones']['formal_listening']['monotonic_ns'],
+                                 journal['milestones']['formal_ready']['monotonic_ns'])
 
     def test_frontend_lock_blocks_backend_before_remote_transaction_and_releases_local_state(self):
         with tempfile.TemporaryDirectory() as directory, self.transaction(Path(directory)) as (plan,controller,adapter,service):
@@ -154,17 +177,127 @@ class DeploymentTransactionTests(unittest.TestCase):
             self.assertFalse(host.LOCK.exists())
             self.assertFalse((controller.directory/'active').exists())
 
-    def test_interrupted_candidate_is_recovered_without_replaying_install(self):
-        with tempfile.TemporaryDirectory() as directory, self.transaction(Path(directory),crash_after='candidate_start') as (plan,controller,adapter,service):
-            with self.assertRaises(SystemExit):controller.apply(plan)
-            self.assertTrue(host.LOCK.exists())
-            calls=list(adapter.calls)
-            result=controller.resume(plan['deployment_id'])
-            self.assertEqual(result['status'],'recovered')
-            self.assertEqual(adapter.calls,calls)
-            self.assertEqual(host.BINARY.read_bytes(),b'previous-binary')
+    def test_slow_round_trip_stays_outside_the_host_downtime_window(self):
+        measurements = []
+        for round_trip in (0, 0.2):
+            with tempfile.TemporaryDirectory() as directory, self.transaction(Path(directory)) as (plan, controller, adapter, _):
+                original = adapter.cutover
+
+                def delayed(candidate, *, seconds):
+                    time.sleep(round_trip / 2)
+                    result = original(candidate, seconds=seconds)
+                    time.sleep(round_trip / 2)
+                    return result
+
+                with patch.object(adapter, 'cutover', side_effect=delayed):
+                    result = controller.apply(plan)
+                self.assertEqual(result['status'], 'accepted')
+                self.assertEqual(adapter.calls, ['backup', 'upload', 'cutover', *host.AFTER_CUTOVER])
+                marks = result['remote_progress']['cutover']['milestones']
+                runner = next(row['elapsed_seconds'] for row in result['timings'] if row['phase'] == 'cutover')
+                listen = (marks['formal_listening']['monotonic_ns'] - marks['formal_stopped']['monotonic_ns']) / 1e9
+                ready = (marks['formal_ready']['monotonic_ns'] - marks['formal_stopped']['monotonic_ns']) / 1e9
+                measurements.append((runner, ready))
+                print(json.dumps({'round_trip_seconds': round_trip, 'runner_cutover_seconds': runner,
+                                  'host_stop_to_listen_seconds': round(listen, 6),
+                                  'host_stop_to_ready_seconds': round(ready, 6)}))
+                self.assertGreaterEqual(runner - ready + 0.001, round_trip)
+        self.assertGreaterEqual(measurements[1][0] - measurements[0][0], 0.15)
+        self.assertLess(abs(measurements[1][1] - measurements[0][1]), 0.15)
+
+    def test_disconnect_during_cutover_keeps_owner_lock_until_host_finishes(self):
+        with tempfile.TemporaryDirectory() as directory, self.transaction(Path(directory)) as (plan, controller, adapter, service):
+            stopped, release = threading.Event(), threading.Event()
+            start_candidate = host.start_candidate.side_effect
+            completed_at_pause = ['backup', 'upload', 'stop', 'install']
+
+            def pause(candidate):
+                stopped.set()
+                if not release.wait(timeout=5):
+                    raise host.HostError('isolated_pause_timeout')
+                start_candidate(candidate)
+
+            with patch.object(host.start_candidate, 'side_effect', pause), ThreadPoolExecutor(max_workers=1) as pool:
+                futures = []
+
+                def disconnect(candidate, *, seconds):
+                    futures.append(pool.submit(adapter.action, 'cutover', candidate))
+                    self.assertTrue(stopped.wait(timeout=5))
+                    raise DeploymentError('transport_failed')
+
+                try:
+                    with patch.object(adapter, 'cutover', side_effect=disconnect):
+                        result = controller.apply(plan)
+                    self.assertEqual(result['status'], 'manual_required')
+                    self.assertEqual(result['recovery_error'], 'remote_operation_busy')
+                    self.assertFalse(service['running'])
+                    observed = host.inspect_deployment()
+                    self.assertEqual(observed['owner'], plan['deployment_id'])
+                    self.assertTrue(observed['operation_busy'])
+                    self.assertEqual(observed['completed'], completed_at_pause)
+                    self.assertEqual(observed['pending'], 'candidate_start')
+                    self.assertEqual(observed['cutover']['timings'][-1]['status'], 'running')
+                    for action in ('cutover', 'recover'):
+                        with self.assertRaisesRegex(host.HostError, 'remote_operation_busy'):
+                            host.dispatch(action, plan, None)
+                finally:
+                    release.set()
+                self.assertEqual(futures[0].result(timeout=5)['completed'], ['backup', 'upload', *host.CUTOVER_STEPS])
             self.assertTrue(service['running'])
-            self.assertFalse(host.LOCK.exists())
+            self.assertEqual(host.sha(host.BINARY), plan['artifact_sha256'])
+            self.assertFalse(host.MANIFEST.exists())
+            self.assert_recovers_without_replay(plan, controller, adapter, service)
+
+    def test_lost_cutover_response_recognizes_completed_steps_and_restores_baseline(self):
+        with tempfile.TemporaryDirectory() as directory, self.transaction(Path(directory), crash_after='cutover') as (plan, controller, adapter, service):
+            with self.assertRaisesRegex(SystemExit, 'runner_disconnected'):
+                controller.apply(plan)
+            self.assertEqual(controller.status(plan['deployment_id'])['pending'], 'cutover')
+            observed = adapter.observe(plan)
+            self.assertEqual(observed['completed'], ['backup', 'upload', *host.CUTOVER_STEPS])
+            self.assertIn('formal_ready', observed['cutover']['milestones'])
+            self.assertFalse(observed['accepted'])
+            self.assertEqual(host.sha(host.BINARY), plan['artifact_sha256'])
+            self.assertTrue(service['running'])
+            self.assert_recovers_without_replay(plan, controller, adapter, service)
+
+    def assert_recovers_without_replay(self, plan, controller, adapter, service):
+        calls = list(adapter.calls)
+        result = controller.resume(plan['deployment_id'])
+        self.assertEqual(result['status'], 'recovered')
+        self.assertEqual(result['remote_progress']['completed'], ['backup', 'upload', *host.CUTOVER_STEPS])
+        self.assertEqual(adapter.calls, calls)
+        self.assertEqual(host.sha(host.BINARY), plan['baseline']['service']['file_sha256'])
+        self.assertEqual(json.loads(host.MANIFEST.read_text()), plan['baseline']['deployment_manifest'])
+        self.assertTrue(service['running'])
+        self.assertFalse(host.LOCK.exists())
+        self.assertFalse((controller.directory/'active').exists())
+
+    def test_unexpected_candidate_ledger_records_failed_stage_and_requires_manual_recovery(self):
+        with tempfile.TemporaryDirectory() as directory, self.transaction(Path(directory)) as (plan, controller, adapter, service):
+            added = {'version': 2, 'checksum': 'd' * 96, 'success': True}
+
+            start_candidate = host.start_candidate.side_effect
+
+            def advance_ledger(candidate):
+                # The candidate advanced its ledger before verification failed. The
+                # unplanned version must leave the lock and failed step visible.
+                start_candidate(candidate)
+                host.ledger.return_value = [*LEDGER, added]
+
+            with patch.object(host.start_candidate, 'side_effect', advance_ledger):
+                result = controller.apply(plan)
+            self.assertEqual(result['status'], 'manual_required')
+            self.assertEqual(result['failed_stage'], 'candidate_migration_ledger_mismatch')
+            self.assertEqual(result['recovery_error'], 'unexpected_recovery_migration')
+            observed = host.inspect_deployment()
+            self.assertEqual(observed['completed'], ['backup', 'upload', 'stop', 'install', 'candidate_start'])
+            self.assertEqual(observed['pending'], 'candidate_verify')
+            self.assertEqual(observed['cutover']['failed_phase'], 'candidate_verify')
+            self.assertEqual(observed['cutover']['failed_stage'], 'candidate_migration_ledger_mismatch')
+            self.assertEqual(observed['cutover']['timings'][-1]['status'], 'failed')
+            self.assertFalse(service['running'])
+            self.assertFalse(host.MANIFEST.exists())
 
 
 if __name__=='__main__':

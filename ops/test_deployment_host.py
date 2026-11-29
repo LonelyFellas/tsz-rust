@@ -6,6 +6,7 @@ import io
 import json
 import os
 from pathlib import Path
+import signal
 import sys
 import tempfile
 import time
@@ -137,7 +138,21 @@ class HostOperationTests(unittest.TestCase):
                     host.observe(plan)
                 (host.LOCK / "owner").write_text("another-owner")
                 with self.assertRaisesRegex(host.HostError, "owner_mismatch"):
-                    host.dispatch("stop", plan, None)
+                    host.dispatch("cutover", plan, None)
+
+    def test_cutover_worker_ignores_hangup_before_dispatch(self):
+        def dispatch(name, plan, credentials):
+            self.assertEqual(name, "cutover")
+            self.assertEqual(signal.getsignal(signal.SIGHUP), signal.SIG_IGN)
+            return {}
+
+        original = {sig: signal.getsignal(sig) for sig in (signal.SIGHUP, signal.SIGTERM)}
+        try:
+            with patch.object(host, "dispatch", side_effect=dispatch), patch.object(host.sys, "stdout", io.StringIO()):
+                host.entry({"action": "cutover", "plan": {}})
+        finally:
+            for sig, handler in original.items():
+                signal.signal(sig, handler)
 
     def test_inspect_reports_and_aborts_old_unmutated_transaction(self):
         with tempfile.TemporaryDirectory() as directory:
@@ -301,12 +316,10 @@ class HostOperationTests(unittest.TestCase):
                 host.dispatch("backup", plan, None)
                 with patch.object(host.sys, "stdout", io.StringIO()):
                     host.receive(plan, io.BytesIO(Path(plan["artifact_path"]).read_bytes()))
-                # Stop is the explicit mutation boundary, simulated locally.
-                value = host.state(plan)
-                value["mutation_started"] = True
-                value["completed"].append("stop")
-                host.atomic(host.state_path(plan), value)
-                host.dispatch("install", plan, None)
+                with patch.object(host, "baseline_matches"), patch.object(host, "run", return_value=b"0"), \
+                     patch.object(host, "start_candidate", side_effect=host.HostError("candidate_start_failed")):
+                    with self.assertRaisesRegex(host.HostError, "candidate_start_failed"):
+                        host.dispatch("cutover", plan, None)
                 self.assertEqual(host.sha(host.BINARY), plan["artifact_sha256"])
                 self.assertFalse(host.MANIFEST.exists())
                 self.assertEqual((host.transaction(plan) / "backup/tsz-rust").read_bytes(), b"previous-binary")

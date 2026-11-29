@@ -1,6 +1,7 @@
 """Fixed server-side operations, streamed from a trusted checkout by deployment_transport."""
 
 import contextlib
+import datetime
 import fcntl
 import gzip
 import hashlib
@@ -42,10 +43,22 @@ TRANSACTIONS = ROOT / "deployment-transactions"
 OPERATION_FDS = []
 STALE_TRANSACTION_SECONDS = 15 * 60
 MAX_ARTIFACT_BYTES = 512 * 1024 * 1024
+BEFORE_CUTOVER = ("backup", "upload")
+CUTOVER_STEPS = ("stop", "install", "candidate_start", "candidate_verify", "formal_start")
+AFTER_CUTOVER = ("formal_verify", "business_verify", "accept", "unlock")
+STEPS = BEFORE_CUTOVER + CUTOVER_STEPS + AFTER_CUTOVER
 
 
 class HostError(Exception):
     pass
+
+
+HOST_ERRORS = (HostError, auth.SmokeFailure, manifests.ManifestError, OSError, ValueError, KeyError,
+               subprocess.SubprocessError, zipfile.BadZipFile)
+
+
+def failure_stage(error):
+    return str(error) if isinstance(error, (HostError, auth.SmokeFailure)) else type(error).__name__
 
 
 def require(condition, stage):
@@ -125,6 +138,10 @@ def state_path(plan):
     return transaction(plan) / "state.json"
 
 
+def forward_progress(value):
+    return {key: value[key] for key in ("pending", "completed", "cutover") if key in value}
+
+
 def _pid_alive(pid):
     try:
         os.kill(pid, 0)
@@ -177,8 +194,7 @@ def inspect_deployment():
         "owner": owner,
         "active": True,
         "phase": value.get("phase"),
-        "pending": value.get("pending"),
-        "completed": value.get("completed", []),
+        **forward_progress(value),
         "mutation_started": mutation_started,
         "operation_busy": operation_busy,
         "candidate_pid": candidate_pid,
@@ -411,17 +427,26 @@ def start_candidate(plan):
     raise HostError("candidate_readiness_timeout")
 
 
-def wait_formal(expected):
+def wait_formal(expected, milestone=None):
     for attempt in range(120):
         try:
             auth.check_formal(expected)
-            with contextlib.closing(http.client.HTTPConnection("127.0.0.1", 8383, timeout=2)) as client:
-                client.request("GET", "/readyz")
-                response = client.getresponse()
-                if response.status == 200 and json.loads(response.read(4096)) == {"status": "ready"}:
-                    return
-        except (OSError, ValueError, http.client.HTTPException, auth.SmokeFailure):
+        except (OSError, ValueError, auth.SmokeFailure):
             pass
+        else:
+            if milestone is not None:
+                milestone("formal_listening")
+            try:
+                with contextlib.closing(http.client.HTTPConnection("127.0.0.1", 8383, timeout=2)) as client:
+                    client.request("GET", "/readyz")
+                    response = client.getresponse()
+                    ready = response.status == 200 and json.loads(response.read(4096)) == {"status": "ready"}
+            except (OSError, ValueError, http.client.HTTPException):
+                ready = False
+            if ready:
+                if milestone is not None:
+                    milestone("formal_ready")
+                return
         time.sleep(0.25)
     raise HostError("formal_readiness_timeout")
 
@@ -610,7 +635,7 @@ def recover(plan, credentials):
     unlock(plan)
 
 
-def action(name, plan, credentials):
+def action(name, plan, credentials, milestone):
     value = state(plan)
     if name == "backup":
         backup(plan)
@@ -636,7 +661,7 @@ def action(name, plan, credentials):
     elif name == "formal_start":
         stop_candidate(plan)
         start_formal(plan)
-        wait_formal(plan["artifact_sha256"])
+        wait_formal(plan["artifact_sha256"], milestone)
     elif name == "formal_verify":
         auth_smoke(plan, "formal", credentials)
     elif name == "business_verify":
@@ -659,10 +684,63 @@ def action(name, plan, credentials):
         unlock(plan)
     else:
         raise HostError("unsupported_action")
+
+
+def timestamp():
+    return {"at": datetime.datetime.now(datetime.timezone.utc).isoformat(),
+            "monotonic_ns": time.monotonic_ns()}
+
+
+def forward_step(name, plan, credentials, cutover=None):
+    value = state(plan)
+    index = len(value["completed"])
+    require(index < len(STEPS) and value["completed"] == list(STEPS[:index])
+            and STEPS[index] == name and value["pending"] is None, "forward_step_out_of_order")
+    value["pending"] = name
+
+    def milestone(label):
+        marks = cutover["milestones"]
+        if label in marks:
+            return
+        marks[label] = timestamp()
+        if label == "formal_listening":
+            # Keep the first verified listener even if readiness later fails.
+            current = state(plan)
+            current["cutover"] = cutover
+            atomic(state_path(plan), current)
+
+    def finish_timing(status):
+        finished = timestamp()
+        timing.update(finished=finished, status=status,
+                      elapsed_seconds=(finished["monotonic_ns"] - timing["started"]["monotonic_ns"]) / 1e9)
+
+    if cutover is not None:
+        timing = {"phase": name, "started": timestamp(), "status": "running"}
+        cutover["timings"].append(timing)
+        value["cutover"] = cutover
+    atomic(state_path(plan), value)
+
+    try:
+        action(name, plan, credentials, milestone if cutover is not None else None)
+    except HOST_ERRORS as error:
+        if cutover is not None:
+            finish_timing("failed")
+            cutover["failed_phase"] = name
+            cutover["failed_stage"] = failure_stage(error)
+            value = state(plan)
+            value["cutover"] = cutover
+            atomic(state_path(plan), value)
+        raise
     if name != "unlock":
+        if cutover is not None:
+            if name == "stop":
+                milestone("formal_stopped")
+            finish_timing("passed")
         value = state(plan)
         value["completed"].append(name)
         value["pending"] = None
+        if cutover is not None:
+            value["cutover"] = cutover
         atomic(state_path(plan), value)
     return {"done": name}
 
@@ -701,7 +779,7 @@ def observe(plan):
                 recovery_matches = False
         return {"owner": owner, "accepted": accepted, "acceptance_matches": matches,
                 "recovered": recovered, "recovery_matches": recovery_matches,
-                "mutation_started": value["mutation_started"]}
+                "mutation_started": value["mutation_started"], **forward_progress(value)}
 
 
 def dispatch(name, plan, credentials):
@@ -777,9 +855,6 @@ def dispatch(name, plan, credentials):
                 baseline_matches(plan)
             return {"acquired": True}
     with operation(plan):
-        if name == "recheck_baseline":
-            baseline_matches(plan)
-            return {"matches": True}
         if name == "recover":
             recover(plan, credentials)
             return {"recovered": True}
@@ -797,14 +872,13 @@ def dispatch(name, plan, credentials):
                 require(observe_unlocked_acceptance(plan), "acceptance_mismatch")
             unlock(plan)
             return {"unlocked": True}
-        value = state(plan)
-        steps = ("backup", "upload", "stop", "install", "candidate_start", "candidate_verify", "formal_start", "formal_verify", "business_verify", "accept", "unlock")
-        require(name in steps and len(value["completed"]) < len(steps)
-                and value["completed"] == list(steps[:len(value["completed"])])
-                and steps[len(value["completed"])] == name, "forward_step_out_of_order")
-        value["pending"] = name
-        atomic(state_path(plan), value)
-        return action(name, plan, credentials)
+        if name == "cutover":
+            cutover = {"timings": [], "milestones": {}}
+            for step in CUTOVER_STEPS:
+                forward_step(step, plan, credentials, cutover)
+            return forward_progress(state(plan))
+        require(name in ("backup", *AFTER_CUTOVER), "unsupported_action")
+        return forward_step(name, plan, credentials)
 
 
 def accepted_identity(plan, manifest, value):
@@ -927,15 +1001,19 @@ def receive(plan, source, compression=None):
 
 def entry(payload):
     try:
-        if payload["action"] == "pull_artifact":
+        name = payload["action"]
+        if name == "cutover":
+            # Set this in the worker: GNU timeout can reset inherited SIGHUP handling.
+            signal.signal(signal.SIGHUP, signal.SIG_IGN)
+        if name in {"pull_artifact", "cutover"}:
             def timed_out(signum, frame):
-                raise HostError("artifact_pull_failed")
+                raise HostError("deployment_deadline_exceeded" if name == "cutover" else "artifact_pull_failed")
 
             signal.signal(signal.SIGTERM, timed_out)
+        if name == "pull_artifact":
             result = pull_artifact(payload["plan"], payload["download"])
         else:
-            result = dispatch(payload["action"], payload["plan"], payload.get("credentials"))
+            result = dispatch(name, payload["plan"], payload.get("credentials"))
         print(json.dumps({"ok": True, "result": result}))
-    except (HostError, auth.SmokeFailure, manifests.ManifestError, OSError, ValueError, KeyError, zipfile.BadZipFile) as error:
-        stage = str(error) if isinstance(error, (HostError, auth.SmokeFailure)) else type(error).__name__
-        print(json.dumps({"ok": False, "stage": stage}))
+    except HOST_ERRORS as error:
+        print(json.dumps({"ok": False, "stage": failure_stage(error)}))
