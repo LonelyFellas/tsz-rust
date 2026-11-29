@@ -51,6 +51,7 @@ async fn full_call(
         "definitions",
         "sentences",
         "sentence-details",
+        "sentence-associations",
         "sentence-drafts",
         "equivalents",
         "relations",
@@ -477,7 +478,13 @@ async fn publication_binds_shared_sentence_versions_and_permissions(pool: PgPool
     let (path, saved) = fixture(&state, &pool, actor).await;
     let domain = equivalent_taxonomy(&pool, "domains", "published").await;
     let sentence = Uuid::now_v7();
-    let variant = json!({"id":Uuid::now_v7(),"locale":"en-GB","level":"A1","content":{"version":2,"text":"Meet me in the centre.","annotations":[]},"translations":[],"metadata":{"register_ids":[],"domain_ids":[domain],"sources":[]}});
+    let mut variant = json!({"id":Uuid::now_v7(),"locale":"en-GB","level":"A1","content":{"version":2,"text":"Meet me in the centre.","annotations":[]},"translations":[],"metadata":{"register_ids":[],"domain_ids":[domain],"sources":[]}});
+    variant["associations"] = json!([{
+        "id":Uuid::now_v7(),
+        "source_dialect":"uk",
+        "source_segments":[{"start":15,"end":21,"surface":"centre"}],
+        "target":{"state":"entry_only","target_source":"lexicon_next","target_entry_id":saved["id"]}
+    }]);
     let (status, created) = full_call(&state, actor, "POST", "/sentences", json!({"id":sentence,"target_language":"en","target_locale":"en-GB","medium_locale":"zh-Hans","variant":variant})).await;
     assert_eq!(status, StatusCode::CREATED, "{created}");
     let mut content = saved["draft"].clone();
@@ -498,6 +505,8 @@ async fn publication_binds_shared_sentence_versions_and_permissions(pool: PgPool
     assert_eq!(old_preview["can_publish"], true, "{old_preview}");
     let mut changed = variant.clone();
     changed["content"]["text"] = json!("The centre is nearby.");
+    changed["associations"][0]["source_segments"] =
+        json!([{"start":4,"end":10,"surface":"centre"}]);
     assert_eq!(full_call(&state, actor, "PUT", &format!("/sentences/{sentence}"), json!({"expected_revision":1,"target_locale":"en-GB","medium_locale":"zh-Hans","variant":changed})).await.0, StatusCode::OK);
     assert_eq!(
         full_call(
@@ -525,9 +534,29 @@ async fn publication_binds_shared_sentence_versions_and_permissions(pool: PgPool
         published["snapshot"]["sentence_resources"][0]["revision"],
         2
     );
+    let references = format!("{path}/inbound-references");
+    let (status, both) = full_call(&state, actor, "GET", &references, Value::Null).await;
+    assert_eq!(status, StatusCode::OK, "{both}");
+    assert_eq!(both["total"], 1);
+    assert_eq!(both["items"][0]["in_draft"], true);
+    assert_eq!(both["items"][0]["in_publication"], true);
+
     let mut without_metadata = variant.clone();
+    without_metadata["associations"] = json!([]);
     without_metadata["metadata"] = json!({"register_ids":[],"domain_ids":[],"sources":[]});
     assert_eq!(full_call(&state, actor, "PUT", &format!("/sentences/{sentence}"), json!({"expected_revision":2,"target_locale":"en-GB","medium_locale":"zh-Hans","variant":without_metadata})).await.0, StatusCode::OK);
+    let (status, frozen) = full_call(&state, actor, "GET", &references, Value::Null).await;
+    assert_eq!(status, StatusCode::OK, "{frozen}");
+    assert_eq!(frozen["total"], 1);
+    assert_eq!(frozen["items"][0]["kind"], "sentence");
+    assert_eq!(frozen["items"][0]["in_draft"], false);
+    assert_eq!(frozen["items"][0]["in_publication"], true);
+    assert_eq!(frozen["items"][0]["source_text"], "The centre is nearby.");
+    let reader = admin(&pool, &["words.access"]).await;
+    let (status, limited) = full_call(&state, reader, "GET", &references, Value::Null).await;
+    assert_eq!(status, StatusCode::OK, "{limited}");
+    assert_eq!(limited["total"], 0);
+    assert_eq!(limited["items"], json!([]));
     assert_eq!(
         sqlx::query_scalar::<_, i64>(
             "SELECT count(*) FROM lexicon_next.sentence_taxonomy_refs WHERE taxonomy_id=$1"
@@ -816,6 +845,26 @@ async fn publication_pins_relation_versions_and_blocks_archiving_live_targets(po
             .iter()
             .any(|form| form["locale"] == "en-US" && form["text"] == "center")
     );
+    let references = format!("{target_path}/inbound-references");
+    let (status, response) = full_call(&state, actor, "GET", &references, Value::Null).await;
+    assert_eq!(status, StatusCode::OK, "{response}");
+    assert_eq!(response["total"], 1);
+    assert_eq!(response["items"][0]["source_id"], source["id"]);
+    assert_eq!(response["items"][0]["target_sense_label"], "某物的中心位置");
+    assert_eq!(response["items"][0]["in_draft"], true);
+    assert_eq!(response["items"][0]["in_publication"], true);
+    let (status, past_end) = full_call(
+        &state,
+        actor,
+        "GET",
+        &format!("{references}?page=2&page_size=1"),
+        Value::Null,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{past_end}");
+    assert_eq!(past_end["total"], 1);
+    assert_eq!(past_end["items"], json!([]));
+
     content["senses"][0]["relations"] = json!([]);
     assert_eq!(
         full_call(
@@ -829,6 +878,25 @@ async fn publication_pins_relation_versions_and_blocks_archiving_live_targets(po
         .0,
         StatusCode::OK
     );
+    let (status, response) = full_call(&state, actor, "GET", &references, Value::Null).await;
+    assert_eq!(status, StatusCode::OK, "{response}");
+    assert_eq!(response["items"][0]["in_draft"], false);
+    assert_eq!(response["items"][0]["in_publication"], true);
+    assert_eq!(
+        response["items"][0]["target_publication_id"],
+        target_published["id"]
+    );
+    let (same_name_path, _) = fixture(&state, &pool, actor).await;
+    let (status, same_name) = full_call(
+        &state,
+        actor,
+        "GET",
+        &format!("{same_name_path}/inbound-references"),
+        Value::Null,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{same_name}");
+    assert_eq!(same_name["total"], 0);
     let (status, error) = full_call(&state, actor, "POST", "/workspace/commands", json!({"request_id":Uuid::now_v7(),"action":"archive","items":[{"entry_id":target["id"],"base_revision":3,"base_lifecycle_revision":3}]})).await;
     assert_eq!(status, StatusCode::CONFLICT, "{error}");
     assert!(
@@ -837,6 +905,20 @@ async fn publication_pins_relation_versions_and_blocks_archiving_live_targets(po
             .unwrap()
             .contains("已发布拓展词引用")
     );
+    let preview = checked(&state, actor, &source_path, 4, 2).await;
+    let (status, saved) = full_call(
+        &state,
+        actor,
+        "POST",
+        &format!("{source_path}/publications"),
+        command(&preview),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{saved}");
+    let (status, empty) = full_call(&state, actor, "GET", &references, Value::Null).await;
+    assert_eq!(status, StatusCode::OK, "{empty}");
+    assert_eq!(empty["total"], 0);
+    assert_eq!(empty["items"], json!([]));
 }
 
 #[sqlx::test]
@@ -1152,6 +1234,21 @@ async fn dialect_pairs_publish_independently_and_never_resolve_a_draft(pool: PgP
     let (_, live) = full_call(&state, actor, "GET", &read, Value::Null).await;
     assert_eq!(live["dialect_senses"][0]["target"]["headword"], "center");
     assert_eq!(live["current"], first["current"]);
+    let (status, links) = full_call(
+        &state,
+        actor,
+        "GET",
+        &format!("{brit}/inbound-references"),
+        Value::Null,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{links}");
+    assert_eq!(links["total"], 1);
+    assert_eq!(links["items"][0]["kind"], "dialect_pair");
+    assert_eq!(links["items"][0]["source_id"], b["id"]);
+    assert_eq!(links["items"][0]["in_draft"], true);
+    assert_eq!(links["items"][0]["in_publication"], true);
+
     for (action, lifecycle) in [("archive", 2), ("restore", 3)] {
         let (ok,out)=full_call(&state,actor,"POST","/workspace/commands",json!({"action":action,"request_id":Uuid::now_v7(),"items":[{"entry_id":b["id"],"base_revision":4,"base_lifecycle_revision":lifecycle}]})).await;
         assert_eq!(ok, StatusCode::OK, "{out}");
@@ -1176,7 +1273,40 @@ async fn dialect_pairs_publish_independently_and_never_resolve_a_draft(pool: PgP
         full_call(&state, actor, "GET", &read, Value::Null).await.1["dialect_senses"],
         live["dialect_senses"]
     );
-    publish_dialect(&state, actor, &brit, 5, 2).await;
+    let mut draft = a["draft"].clone();
+    let definition = draft["senses"][0]["definitions"]
+        .as_array_mut()
+        .unwrap()
+        .iter_mut()
+        .find(|item| item["locale"] == "zh-Hans")
+        .unwrap();
+    definition["text"] = json!("尚未发布的解释");
+    let (status, changed) = full_call(
+        &state,
+        actor,
+        "PUT",
+        &brit,
+        json!({"expected_revision":5,"draft":draft}),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{changed}");
+    let (status, links) = full_call(
+        &state,
+        actor,
+        "GET",
+        &format!("{brit}/inbound-references"),
+        Value::Null,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{links}");
+    assert_eq!(links["items"][0]["in_draft"], false);
+    assert_eq!(links["items"][0]["in_publication"], true);
+    assert_eq!(links["items"][0]["target_sense_label"], "某物的中心位置");
+    assert_eq!(
+        links["items"][0]["target_publication_id"],
+        first["current"]["id"]
+    );
+    publish_dialect(&state, actor, &brit, 6, 2).await;
     let (_, other) = full_call(
         &state,
         actor,

@@ -144,6 +144,20 @@ async fn phrase_components_roundtrip_and_legacy_save_keeps_links(pool: PgPool) {
     .await;
     assert_eq!(status, StatusCode::OK, "{saved}");
     assert_eq!(saved["draft"]["senses"][0]["component_usages"], usages);
+    let (status, links) = call(
+        &state,
+        Some(reader),
+        "GET",
+        &format!("{word_path}/inbound-references"),
+        Value::Null,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{links}");
+    assert_eq!(links["total"], 1);
+    assert_eq!(links["items"][0]["source_id"], phrase["id"]);
+    assert_eq!(links["items"][0]["target_form_label"], "centre");
+    assert_eq!(links["items"][0]["target_sense_label"], "中心");
+
     assert!(
         saved["draft"]["senses"][1]
             .get("component_usages")
