@@ -11,6 +11,7 @@ mod equivalents;
 mod forms;
 pub mod generation;
 mod grammar;
+pub mod inbound_references;
 pub mod language;
 pub mod list_model;
 pub mod model;
@@ -85,6 +86,10 @@ pub fn router() -> Router<AppState> {
         .route("/entry-matches", axum::routing::post(match_entries))
         .route("/entries", get(list).post(create).layer(vary.clone()))
         .route("/entries/{id}", get(read).put(save).layer(vary.clone()))
+        .route(
+            "/entries/{id}/inbound-references",
+            get(inbound_references::read),
+        )
         .route(
             "/entries/{id}/generation",
             axum::routing::post(generation::advance),

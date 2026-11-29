@@ -82,6 +82,11 @@ pub const ROUTE_POLICIES: &[(&str, &str, RoutePolicy)] = &[
     ),
     (
         "GET",
+        "/lexicon-next/entries/{id}/inbound-references",
+        RoutePolicy::All(&["words.access"]),
+    ),
+    (
+        "GET",
         "/lexicon-next/entries/{id}/publication",
         RoutePolicy::All(&["words.access"]),
     ),

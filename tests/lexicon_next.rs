@@ -4013,6 +4013,23 @@ async fn grammar_links_survive_legacy_save_and_reject_invalid_ranges(pool: PgPoo
         retained["draft"]["grammar_structures"][0]["variants"][0]["form_links"][0]["id"],
         link_id.to_string()
     );
+    let (status, references) = call(
+        &state,
+        Some(actor),
+        "GET",
+        &format!("/entries/{target_entry}/inbound-references"),
+        Value::Null,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{references}");
+    assert_eq!(references["total"], 1);
+    assert_eq!(references["items"][0]["kind"], "grammar_form");
+    assert_eq!(references["items"][0]["source_id"], source["id"]);
+    assert_eq!(references["items"][0]["source_text"], "target");
+    assert_eq!(
+        references["items"][0]["target_variant_id"],
+        target_variant.to_string()
+    );
 }
 
 #[sqlx::test]
@@ -6465,7 +6482,7 @@ async fn next_sentence_association_roundtrips_to_a_next_entry_target(pool: PgPoo
     sqlx::query("INSERT INTO lexicon_next.draft_revisions(entry_id,revision,actor_id,document) VALUES($1,1,$2,$3)")
         .bind(target_entry)
         .bind(actor)
-        .bind(json!({"schema_version":1,"headword":"target","forms":[],"senses":[],"form_editor":null}))
+        .bind(json!({"schema_version":1,"headword":"target","forms":[],"senses":[]}))
         .execute(&pool)
         .await
         .unwrap();
@@ -6571,6 +6588,36 @@ async fn next_sentence_association_roundtrips_to_a_next_entry_target(pool: PgPoo
         .await
         .unwrap();
     assert_eq!(count, 1);
+    let path = format!("/entries/{target_entry}/inbound-references");
+    let (status, references) = call(&state, Some(actor), "GET", &path, Value::Null).await;
+    assert_eq!(status, StatusCode::OK, "{references}");
+    assert_eq!(references["total"], 1);
+    assert_eq!(references["items"][0]["kind"], "sentence");
+    assert_eq!(references["items"][0]["source_id"], sentence.to_string());
+    assert_eq!(
+        references["items"][0]["source_segments"][0]["surface"],
+        "target"
+    );
+
+    let reader = admin(&pool, &["words.access"]).await;
+    let (status, limited) = call(&state, Some(reader), "GET", &path, Value::Null).await;
+    assert_eq!(status, StatusCode::OK, "{limited}");
+    assert_eq!(
+        limited,
+        json!({
+            "entry_id":target_entry,
+            "sentence_references_visible":false,
+            "total":0,
+            "items":[]
+        })
+    );
+    let sentence_only = admin(&pool, &["sentences.access"]).await;
+    assert_eq!(
+        call(&state, Some(sentence_only), "GET", &path, Value::Null)
+            .await
+            .0,
+        StatusCode::FORBIDDEN
+    );
 }
 #[path = "lexicon_next/relations.rs"]
 mod relations;
