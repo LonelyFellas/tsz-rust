@@ -1,5 +1,5 @@
 use super::{
-    language,
+    language, load_equivalent_catalog,
     model::{NextDraft, strip_legacy_creation_detection},
     relation_candidates,
 };
@@ -46,6 +46,9 @@ pub enum NextAgentSection {
 pub struct NextAgentSenseContext {
     pub pos: String,
     pub gloss: String,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    #[schema(max_items = 24)]
+    pub equivalent_words: Vec<String>,
 }
 
 #[derive(Serialize, Deserialize, ToSchema)]
@@ -108,6 +111,26 @@ pub struct NextAgentDefinition {
 pub struct NextAgentEquivalent {
     pub sense: usize,
     pub word: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    #[schema(nullable = false)]
+    pub suggestion: Option<NextAgentEquivalentSuggestion>,
+}
+
+#[derive(Serialize, Deserialize, ToSchema)]
+#[serde(deny_unknown_fields)]
+pub struct NextAgentEquivalentSuggestion {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    #[schema(nullable = false, minimum = 0.1, maximum = 99.9)]
+    pub commonness: Option<f64>,
+    pub registers: Vec<NextAgentEquivalentOption>,
+    pub domains: Vec<NextAgentEquivalentOption>,
+}
+
+#[derive(Serialize, Deserialize, ToSchema)]
+#[serde(deny_unknown_fields)]
+pub struct NextAgentEquivalentOption {
+    pub id: Uuid,
+    pub name: String,
 }
 
 #[derive(Serialize, Deserialize, ToSchema)]
@@ -251,6 +274,8 @@ pub struct GenerationCapability {
     pub section_generation_candidates: bool,
     #[serde(default)]
     pub grammar_sub_pos: bool,
+    #[serde(default)]
+    pub equivalent_suggestions: bool,
     #[serde(default)]
     pub dictionary_refresh: bool,
 }
@@ -404,6 +429,20 @@ struct GrammarSubPosOption {
 
 type GrammarSubPosCatalog = BTreeMap<String, Vec<GrammarSubPosOption>>;
 
+pub(super) fn supports_equivalent_suggestions(headers: &HeaderMap) -> bool {
+    headers
+        .get("x-tsz-next-equivalent-suggestions")
+        .is_some_and(|value| value == "v1")
+}
+
+fn strip_unrequested_equivalent_suggestions(rows: &mut [NextAgentEquivalent], headers: &HeaderMap) {
+    if !supports_equivalent_suggestions(headers) {
+        for row in rows {
+            row.suggestion = None;
+        }
+    }
+}
+
 fn supports_grammar_sub_pos(headers: &HeaderMap) -> bool {
     headers
         .get("x-tsz-next-grammar-sub-pos")
@@ -448,18 +487,42 @@ async fn prepare<'a>(
         || input.senses.len() > 80
         || input.snapshot_id.len() != 64
         || !input.snapshot_id.bytes().all(|b| b.is_ascii_hexdigit())
-        || input
-            .senses
-            .iter()
-            .any(|s| s.pos.len() > 100 || s.gloss.chars().count() > 500)
+        || input.senses.iter().any(|s| {
+            s.pos.len() > 100
+                || s.gloss.chars().count() > 500
+                || s.equivalent_words.len() > 24
+                || s.equivalent_words
+                    .iter()
+                    .any(|word| language::text(word, 200).is_err() || word.trim().is_empty())
+        })
     {
         return Err(language::invalid());
     }
+    if input
+        .senses
+        .iter()
+        .map(|sense| sense.equivalent_words.len())
+        .sum::<usize>()
+        > 24
+    {
+        return Err(AppError::unprocessable(
+            ErrorCode::InvalidRequestBody,
+            "每批最多为 24 条已有译词生成建议",
+        ));
+    }
     let config = state.vocabulary_agent.as_deref().ok_or_else(unavailable)?;
     // A failed probe must not change the scope of an already admitted run.
-    let recommend_sub_pos = supports_grammar_sub_pos(headers)
-        && input.sections.contains(&NextAgentSection::Grammar)
-        && read_capability(config).await?.grammar_sub_pos;
+    let grammar =
+        supports_grammar_sub_pos(headers) && input.sections.contains(&NextAgentSection::Grammar);
+    let equivalents = supports_equivalent_suggestions(headers)
+        && input.sections.contains(&NextAgentSection::Equivalents);
+    let availability = if grammar || equivalents {
+        read_capability(config).await?
+    } else {
+        GenerationCapability::default()
+    };
+    let recommend_sub_pos = grammar && availability.grammar_sub_pos;
+    let recommend_equivalents = equivalents && availability.equivalent_suggestions;
     let parts = CatalogService::new(CatalogRepository::new(state.pool.clone()))
         .catalog()
         .await
@@ -504,13 +567,38 @@ async fn prepare<'a>(
             status: "no_match".into(),
         });
     }
+    let senses: Vec<_> = input
+        .senses
+        .iter()
+        .map(|sense| {
+            if recommend_equivalents {
+                json!(sense)
+            } else {
+                json!({"pos": sense.pos, "gloss": sense.gloss})
+            }
+        })
+        .collect();
     let mut scope = json!({
         "run_id": input.run_id, "actor_id": auth.subject, "entry_id": id,
         "base_revision": input.base_revision, "snapshot_id": input.snapshot_id,
         "headword": input.headword, "target": input.target, "medium": medium,
-        "catalog": catalog, "senses": input.senses, "sections": input.sections,
+        "catalog": catalog, "senses": senses, "sections": input.sections,
         "existing_pos": input.existing_pos, "examples": input.examples,
     });
+    if recommend_equivalents {
+        let catalog = load_equivalent_catalog(&state.pool, Some(48)).await?;
+        let options = |items: Vec<crate::catalog::taxonomies::model::LexiconTaxonomy>| {
+            items
+                .into_iter()
+                .map(|item| NextAgentEquivalentOption {
+                    id: item.id,
+                    name: item.name_zh,
+                })
+                .collect::<Vec<_>>()
+        };
+        scope["equivalent_catalog"] =
+            json!({"registers": options(catalog.registers), "domains": options(catalog.domains)});
+    }
     if !grammar_sub_pos.is_empty() {
         scope["grammar_sub_pos"] = json!(grammar_sub_pos);
     }
@@ -579,7 +667,7 @@ fn endpoint_missing(response: &Response) -> bool {
 }
 
 #[utoipa::path(post,path="/api/v1/admin/lexicon-next/entries/{id}/generation",tag="admin-lexicon-next",security(("bearer_auth"=[])),
-    params(("id"=Uuid,Path),("x-tsz-next-grammar-sub-pos"=Option<String>,Header,description="v1 accepts catalog-scoped grammar subcategory recommendations."),("x-tsz-next-section-candidates"=Option<String>,Header,description="v1 enables reuse for independent section generation."),("x-tsz-next-relation-targets"=Option<String>,Header,description="v1 accepts optional published lexicon targets on relation candidates.")),request_body=NextAgentInput,responses((status=200,body=NextAgentResult),(status=401),(status=403),(status=404),(status=409),(status=422),(status=429),(status=503)))]
+    params(("id"=Uuid,Path),("x-tsz-next-grammar-sub-pos"=Option<String>,Header,description="v1 accepts catalog-scoped grammar subcategory recommendations."),("x-tsz-next-section-candidates"=Option<String>,Header,description="v1 enables reuse for independent section generation."),("x-tsz-next-relation-targets"=Option<String>,Header,description="v1 accepts optional published lexicon targets on relation candidates."),("x-tsz-next-equivalent-suggestions"=Option<String>,Header,description="v1 accepts catalog-scoped equivalent suggestions.")),request_body=NextAgentInput,responses((status=200,body=NextAgentResult),(status=401),(status=403),(status=404),(status=409),(status=422),(status=429),(status=503)))]
 pub async fn advance(
     State(state): State<AppState>,
     auth: AdminAuth,
@@ -619,6 +707,7 @@ pub async fn advance(
     let mut output = decode(response).await?;
     validate_binding(&output, &input)?;
     retain_grammar_sub_pos(&mut output.proposals.grammar, &grammar_sub_pos);
+    strip_unrequested_equivalent_suggestions(&mut output.proposals.equivalents, &headers);
     relation_candidates::resolve(
         &state.pool,
         id,
@@ -700,7 +789,7 @@ pub async fn dictionary_reference(
 }
 
 #[utoipa::path(post,path="/api/v1/admin/lexicon-next/entries/{id}/generation/candidates",tag="admin-lexicon-next",security(("bearer_auth"=[])),
-    params(("id"=Uuid,Path),("x-tsz-next-grammar-sub-pos"=Option<String>,Header,description="v1 accepts catalog-scoped grammar subcategory recommendations."),("x-tsz-next-section-candidates"=Option<String>,Header,description="v1 enables lookup for independent section generation."),("x-tsz-next-relation-targets"=Option<String>,Header,description="v1 accepts optional published lexicon targets on relation candidates.")),request_body=NextAgentInput,responses((status=200,body=NextGenerationCandidates),(status=401),(status=403),(status=404),(status=409),(status=422),(status=503)))]
+    params(("id"=Uuid,Path),("x-tsz-next-grammar-sub-pos"=Option<String>,Header,description="v1 accepts catalog-scoped grammar subcategory recommendations."),("x-tsz-next-section-candidates"=Option<String>,Header,description="v1 enables lookup for independent section generation."),("x-tsz-next-relation-targets"=Option<String>,Header,description="v1 accepts optional published lexicon targets on relation candidates."),("x-tsz-next-equivalent-suggestions"=Option<String>,Header,description="v1 accepts catalog-scoped equivalent suggestions.")),request_body=NextAgentInput,responses((status=200,body=NextGenerationCandidates),(status=401),(status=403),(status=404),(status=409),(status=422),(status=503)))]
 pub async fn candidates(
     State(state): State<AppState>,
     auth: AdminAuth,
@@ -755,6 +844,7 @@ pub async fn candidates(
             return Err(unavailable());
         }
         retain_grammar_sub_pos(&mut result.proposals.grammar, &grammar_sub_pos);
+        strip_unrequested_equivalent_suggestions(&mut result.proposals.equivalents, &headers);
         relation_candidates::resolve(
             &state.pool,
             id,
