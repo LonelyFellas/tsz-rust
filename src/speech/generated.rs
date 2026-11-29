@@ -894,8 +894,22 @@ fn spelling_variants(
         pos.forms.iter().flat_map(move |form| {
             serialized_variants(&form.regional_variants)
                 .into_iter()
-                .filter(|(_, _, variant)| variant.get("spelling_speech").is_some())
-                .map(move |(_, id, variant)| ((pos.pos_id, form.id, id), variant))
+                .filter_map(move |(_, id, mut variant)| {
+                    variant.get("spelling_speech")?;
+                    // Dictionary phonetics are independent of the spelling source. Keep
+                    // the pronunciation source selections in the comparison.
+                    let pronunciations = variant["pronunciations"]
+                        .as_array_mut()
+                        .expect("serialized pronunciations");
+                    for pronunciation in pronunciations {
+                        let fields = pronunciation
+                            .as_object_mut()
+                            .expect("serialized pronunciation");
+                        fields.remove("dict_phonetic");
+                        fields.remove("dict_phonetic_rich");
+                    }
+                    Some(((pos.pos_id, form.id, id), variant))
+                })
         })
     })
 }
