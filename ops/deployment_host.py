@@ -888,10 +888,11 @@ def accepted_identity(plan, manifest, value):
         {"version": row["up"]["version"], "checksum": row["up"]["checksum"], "success": True}
         for row in plan["migration"]["migrations"]]
     fixtures = value.get("auth_fixtures", {})
+    required_steps = STEPS[:STEPS.index("accept")]
     return (manifest["schema_version"] == 2 and manifest["source"]["git_sha"] == plan["source"]["git_sha"]
             and manifest["source"]["git_tree"] == plan["source"]["git_tree"]
             and manifest["ci"] == evidence and manifest["artifact"]["sha256"] == plan["artifact_sha256"]
-            and value["completed"][:9] == ["backup", "upload", "stop", "install", "candidate_start", "candidate_verify", "formal_start", "formal_verify", "business_verify"]
+            and value["completed"][:len(required_steps)] == list(required_steps)
             and value.get("business", {}).get("cleanup_complete") is True
             and all(fixtures.get(mode, {}).get("cleanup_complete") is True for mode in ("candidate", "formal"))
             and ledger() == expected_ledger)
