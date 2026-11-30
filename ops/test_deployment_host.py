@@ -485,6 +485,10 @@ class HostOperationTests(unittest.TestCase):
                     output=host.MANIFEST,release_evidence=evidence)
                 with patch.object(host, 'ledger', return_value=plan['baseline']['postgresql']['migration_ledger']):
                     self.assertTrue(host.accepted_identity(plan,manifest,value))
+                    steps = value['completed']
+                    for invalid in (steps[:-1], [steps[1], steps[0], *steps[2:]]):
+                        with self.subTest(completed=invalid):
+                            self.assertFalse(host.accepted_identity(plan, manifest, dict(value, completed=invalid)))
                     manifest['ci']['verification_receipt_sha256'] = '0'*64
                     self.assertFalse(host.accepted_identity(plan,manifest,value))
 
