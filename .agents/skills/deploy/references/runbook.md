@@ -86,7 +86,7 @@ Linux 制品不能直接在 macOS 执行。按宿主选择原生 Linux，或已�
 - 有新增迁移：常规自动发布用 `ops/migration_compatibility.py --recovery-mode forward_only` 对实际基线做隔离升级与回读，提供 `migration-receipt.json`，不执行 down 或要求审批文件。手动选择 `verified_down`/`manual` 时继续要求原独立批准证据，缺少 down 或非事务性区间仍返回 `unsupported_recovery_interval`；这些受控恢复策略及受保护审批文件格式见[控制器说明](../../../../docs/ci/deployment-controller.md#中断与迁移恢复)。生成 plan 不授予真实数据 down/PITR 权限。
 - 如本次授权要求“新增迁移或恢复点不适用即停止”，必须先停止报告，不用更宽策略继续。有 down 文件、合成数据演练成功或数据库备份存在都不等于真实数据可自动 down。
 - 保持 `.env` 和业务开关。正式进程、文件及 systemd 的 EnvironmentFiles/WorkingDirectory/相关 Environment 覆盖必须与候选配置一致。`COOKIE_SECURE=true`；`LOGIN_REWARD_ENABLED` 可为 true/false，但身份漂移一律拒绝。
-- TLS 的证书/私钥匹配、系统 CA/域名有效，已有 nginx HTTPS `/api/v1/` upstream 指向正式 `127.0.0.1:8383`。域名根 `/healthz` 可能是前端，正式健康只读本机后端精确 JSON。不改 nginx、不降级 Cookie、不使用 `-k`。
+- TLS 的证书/私钥匹配、系统 CA/域名有效，nginx 的 Web/Admin HTTPS `/api/v1/` 指向与正式 manifest 一致的活动槽位。域名根 `/healthz` 可能是前端，正式健康只读活动槽位的精确 JSON。保持 Cookie 与 TLS 校验。
 - 检查服务器空闲磁盘能容纳旧备份、incoming、新安装临时文件和日志，临时端口 18383 无冲突；Python bcrypt、psql/Redis 等能力可用，失败就阻断，不现场安装包或清共享缓存/历史备份。
 - 保存 `.env`、nginx、web/admin manifest 指纹及预选正常实体的精确 ID/摘要；不打印内容、DSN、密码、Cookie、token 或私钥。并发正常业务可能改变数据，样本变化需先核实，不凭变化猜测删除。
 
@@ -97,7 +97,7 @@ set -euo pipefail
 python3 /absolute/session/source/ops/deploy_test.py --state-dir /absolute/controller-state plan --bundle /absolute/session/bundle --output /absolute/session/plan.json
 ```
 
-新增迁移时在 `plan` 后按批准策略追加 `--recovery-policy /absolute/recovery-policy.json`。`--state-dir` 是全局参数，必须放在子命令前。缺省时使用默认目录；后续所有命令复用相同目录。plan 不创建远端锁、不上传/停服/迁移，但会查询 GitHub、只读数据库及执行 TLS 预检。它只读检查不是发布授权。
+兼容无迁移发布按[无中断切换记录](../../../../docs/features/backend-graceful-cutover/README.md)校验过渡条件及精确版本配对，再在 `plan` 后追加 `--overlap-from <当前活动 SHA>`。新增迁移时在 `plan` 后按批准策略追加 `--recovery-policy /absolute/recovery-policy.json`。`--state-dir` 是全局参数，必须放在子命令前。缺省时使用默认目录；后续所有命令复用相同目录。plan 不创建远端锁、不上传/停服/迁移，但会查询 GitHub、只读数据库及执行 TLS 预检。它只读检查不是发布授权。
 
 核对 plan 的 environment、UUID、source/ci、制品/回执摘要、baseline、迁移区间、recovery_policy、tools 摘要和绝对文件路径；保存原始 plan、恢复点适用性及授权边界。apply 前 GitHub main 或基线已变化则重新准备，不能只更新 JSON 中的 SHA。已部署同 SHA 时控制器返回 `already_deployed_verify_existing`：仅按受信来源只读核对 manifest/进程/账本，后续完整 smoke 的临时数据操作需属于已有验收授权，不盲目重部署或伪称完成本次发布。
 
@@ -163,7 +163,7 @@ python3 /absolute/session/source/ops/deploy_test.py --state-dir /absolute/contro
 
 发布命令完成后，以原 plan/UUID 独立只读核实真实服务，不能只转述 state：
 
-- 正式 manifest 验证、运行与磁盘 SHA256、systemd MainPID、唯一 loopback 8383 监听、health/ready 精确 JSON、配置身份一致；正式进程没有 smoke-only。候选 owner 进程/18383 监听均退出。
+- 正式 manifest 验证、运行与磁盘 SHA256、systemd MainPID、活动槽位的唯一 loopback 监听、health/ready 精确 JSON、配置身份一致；正式进程没有 smoke-only。候选 owner 进程/18383 监听均退出。
 - 候选与正式各完成无 Cookie refresh 401 Problem Details、login 200、Secure/HttpOnly/SameSite=Lax/Path=/api/v1/auth、refresh 轮换、logout 204 且 Cookie 清除。真实正常演练中的结果须与状态步骤一致。
 - 草稿创建→新请求读取→修改→新请求读取，revision、内容及备注持久化。只用本次独占合成账号，不使用共享凭据；不发布词表、不领取登录奖励、不购买音频。
 - 精确 fixture UUID、create_key 和已保存词表 ID 的实体及专属依赖无残留：账号/角色/会话、词表/词项/library/幂等登记、资金/音频/outbox/审计及上传引用。入站外键与资金守卫必须通过；另连只读会话复查，核实精确 Redis 账号键不存在。不删除共享 IP 限流桶，不清空共享库/Redis。

@@ -9,6 +9,7 @@ pub mod config;
 pub mod constant;
 pub mod dashboard;
 pub mod deployment_migrations;
+mod deployment_workers;
 pub mod dictionary;
 pub mod error;
 pub mod i18n;
@@ -362,31 +363,40 @@ pub async fn run(config: Config, pool: PgPool, redis: deadpool_redis::Pool) -> a
         opencode: crate::admin::opencode::OpenCodeConfig::from_env()?,
     };
 
-    if !config.deployment_smoke_only {
-        crate::learning_memory::retention::run_worker(state.pool.clone());
-        crate::account_deletion::worker::run_worker(state.pool.clone());
-        crate::avatar::cleanup::run_worker(state.clone());
-        crate::teacher_certification::cleanup::run_worker(state.clone());
-        crate::speech::preview::run_worker(state.pool.clone());
-        crate::speech::audio_updates::run_worker(state.clone());
-        crate::wordlists::custom_audio::worker::run_worker(state.clone());
-        crate::lexicon::audio_assets::run_worker(
-            state.pool.clone(),
-            state
-                .object_storage
-                .get(&"audio".parse().expect("constant storage space is valid"))
-                .ok(),
-        );
-    }
+    let (stop, shutdown) = tokio::sync::watch::channel(false);
+    let workers = (!config.deployment_smoke_only).then(|| {
+        let worker_state = state.clone();
+        let port = config.port.get();
+        let owner = std::env::var_os("TSZ_WORKER_SLOT_FILE").map(Into::into);
+        tokio::spawn(async move {
+            let result = deployment_workers::run(worker_state, port, owner, shutdown).await;
+            if let Err(error) = &result {
+                tracing::error!(
+                    port,
+                    event = "deployment_worker_supervisor_failed",
+                    error_kind = safe_log::error_kind(error.as_ref())
+                );
+            }
+            result
+        })
+    });
 
-    // 接优雅停机：systemctl stop / 容器停止发 SIGTERM，Ctrl+C 发 SIGINT。
-    // 收到信号后停止收新连接、放在途请求跑完再退出，避免请求被硬砍。
-    axum::serve(
+    // Stop taking new HTTP connections and worker batches at the same signal.
+    let notify_workers = stop.clone();
+    let served = axum::serve(
         listener,
         router(state).into_make_service_with_connect_info::<std::net::SocketAddr>(),
     )
-    .with_graceful_shutdown(shutdown_signal())
-    .await?;
+    .with_graceful_shutdown(async move {
+        shutdown_signal().await;
+        let _ = notify_workers.send(true);
+    })
+    .await;
+    let _ = stop.send(true);
+    if let Some(workers) = workers {
+        workers.await??;
+    }
+    served?;
     Ok(())
 }
 

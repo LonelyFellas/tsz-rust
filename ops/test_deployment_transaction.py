@@ -60,14 +60,17 @@ class LocalHostAdapter:
 
 class DeploymentTransactionTests(unittest.TestCase):
     @contextlib.contextmanager
-    def transaction(self, root, *, fail=None, crash_after=None):
+    def transaction(self, root, *, fail=None, crash_after=None, overlap=False):
         plan, _, gate = plan_fixture(root)
+        if overlap:
+            plan["overlap_from"] = plan["baseline"]["deployment_manifest"]["source"]["git_sha"]
         service = {'running': True}
         server = root/'server'
         with contextlib.ExitStack() as stack:
             stack.enter_context(patch.multiple(host, ROOT=server, LOCK=server/'deploy.lock', CROSS_DEPLOY_LOCK=server/'cross.lock',
                 BINARY=server/'target/release/tsz-rust', MANIFEST=server/'api.json',
                 TRANSACTIONS=server/'transactions'))
+            stack.enter_context(patch.object(host.slots, 'SYSTEMD', server/'systemd'))
             host.BINARY.parent.mkdir(parents=True)
             host.BINARY.write_bytes(b'previous-binary')
             (host.ROOT / '.env').write_text('DATABASE_URL=postgresql://synthetic/baseline\nREDIS_URL=redis://synthetic/0\n')
@@ -81,6 +84,8 @@ class DeploymentTransactionTests(unittest.TestCase):
                 host.require(not host.LOCK.exists(), 'remote_deployment_busy')
                 baseline(candidate)
             def run(args, **kwargs):
+                if args == ['systemctl', 'daemon-reload']:
+                    return b''
                 if args[:2]==['systemctl','stop']:
                     service['running']=False
                     return b''
@@ -129,6 +134,41 @@ class DeploymentTransactionTests(unittest.TestCase):
             stack.enter_context(patch.object(host,'ledger',return_value=LEDGER))
             adapter=LocalHostAdapter(fail=fail,crash_after=crash_after)
             yield plan, Controller(root/'state',gate,adapter), adapter, service
+
+    def test_overlap_resume_uses_same_journal_after_route_switch_reply_is_lost(self):
+        with tempfile.TemporaryDirectory() as directory, self.transaction(Path(directory), overlap=True) as (
+            plan, controller, adapter, _
+        ):
+            switched = []
+
+            def action(name, candidate, credentials):
+                if name == "slot_prepare":
+                    value = host.state(candidate)
+                    value["mutation_started"] = True
+                    host.atomic(host.state_path(candidate), value)
+                if name == "route_switch" and not switched:
+                    switched.append(candidate["deployment_id"])
+                    raise SystemExit("simulated transport loss after nginx loaded the new route")
+
+            with patch.object(host, "overlap_action", side_effect=action), \
+                    patch.object(host, "observe_unlocked_acceptance", return_value=True), \
+                    patch.object(host.slots, "route", return_value={"web": 18384, "admin": 18384}), \
+                    patch.object(host.slots, "configured_slot", return_value=host.slots.SECONDARY), \
+                    patch.object(host.slots, "pid", return_value=42):
+                with self.assertRaises(SystemExit):
+                    controller.apply(plan)
+                before = host.state(plan)
+                self.assertEqual(before["pending"], "route_switch")
+                self.assertEqual(before["completed"], ["backup", "upload", "slot_prepare", "slot_candidate_verify"])
+                result = controller.resume(plan["deployment_id"])
+            self.assertEqual(result["status"], "accepted")
+            self.assertEqual(result["deployment_id"], switched[0])
+            after = host.state(plan)
+            self.assertEqual(after["completed"], [*host.BEFORE_CUTOVER, *host.OVERLAP_STEPS])
+            self.assertEqual([item["status"] for item in after["cutover"]["timings"] if item["phase"] == "route_switch"],
+                             ["interrupted", "passed"])
+            self.assertEqual(adapter.calls.count("cutover"), 2)
+            self.assertFalse(host.LOCK.exists())
 
     def test_controller_and_host_complete_actual_file_transaction(self):
         with tempfile.TemporaryDirectory() as directory, self.transaction(Path(directory)) as (plan,controller,adapter,service):

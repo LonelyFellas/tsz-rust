@@ -5,7 +5,7 @@ extensions:
 
 receivers:
   journald/tsz-rust:
-    units: [tsz-rust.service]
+    units: [tsz-rust.service, tsz-rust-slot.service]
     grep: http_response|storage_presign_read_failed
     start_at: end
     convert_message_bytes: true
@@ -23,6 +23,7 @@ processors:
     error_mode: propagate
     log_statements:
       - set(log.cache["message"], log.body["MESSAGE"]) where IsMap(log.body)
+      - set(log.cache["unit"], log.body["_SYSTEMD_UNIT"]) where IsMap(log.body)
       - replace_pattern(log.cache["message"], "\\x1b\\[[0-?]*[ -/]*[@-~]", "") where IsString(log.cache["message"])
       - >-
         merge_maps(log.cache, ExtractPatterns(log.cache["message"],
@@ -37,6 +38,7 @@ processors:
         "\\}: tsz_rust::platform::storage::error: event=\"(?P<diagnostic>storage_presign_read_failed)\" stage=\"(?P<stage>oss_presign|oss_request|oss_sign|oss_signed_response|timeout)\" error_kind=\"(?P<kind>[A-Za-z]+)\" signer_kind=(?:Some\\((?P<signer_kind>[A-Za-z]+)\\)|None) retryable=(?P<retryable>true|false)$"),
         "upsert") where IsString(log.cache["message"])
       - keep_keys(log.attributes, [])
+      - set(log.attributes["systemd.unit"], log.cache["unit"]) where log.cache["unit"] == "tsz-rust.service" or log.cache["unit"] == "tsz-rust-slot.service"
       - set(log.attributes["request_id"], log.cache["request_id"]) where log.cache["request_id"] != nil
       - set(log.attributes["http.request.method"], log.cache["method"]) where log.cache["request_id"] != nil
       - set(log.attributes["http.route"], log.cache["route"]) where log.cache["route"] != nil and log.cache["route"] != "unmatched"

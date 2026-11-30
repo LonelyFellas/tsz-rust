@@ -48,6 +48,8 @@ GitHub 门禁要求受信工具所在 checkout 为干净 `main`，HEAD/tree 与�
 python3 ops/deploy_test.py --state-dir /absolute/state-dir plan --bundle /absolute/bundle --output /absolute/plan.json
 ```
 
+配套模板与过渡版本已落地时，按[无中断切换记录](../features/backend-graceful-cutover/README.md)验证精确兼容组合，并在 `plan` 子命令后追加 `--overlap-from <当前活动 SHA>`。
+
 有新增迁移时在 `plan` 子命令后追加 `--recovery-policy /absolute/recovery-policy.json`，审批文件格式见“中断与迁移恢复”。`apply` 必须具有本次发布授权；`resume` 须处于原事务恢复授权内：
 
 ```bash
@@ -82,7 +84,7 @@ python3 ops/deploy_test.py --state-dir /absolute/state-dir resume --deployment-i
 
 本地事务使用 writer flock；`<state-dir>/active/owner.json` 阻止同一状态目录并发发布。远端使用 `/opt/tsz-rust/deploy.lock` 的 owner、事务目录 `/opt/tsz-rust/deployment-transactions/<deployment-uuid>` 和 operation flock。危险子命令继承 operation 锁 fd，避免调用端消失后恢复流程与仍在执行的动作并行。远端锁同时约束使用其他本地状态目录的调用者。
 
-切换持有同一 owner 的 operation 锁，从 `stop` 执行到 `formal_start` 完成，中间逐步落盘 `pending` 与 `completed`。本地以 `pending: "cutover"` 记录请求中的状态，在收到结果或恢复观察后记录 `remote_progress`。远端只读检查在锁忙时也能读取最新的原子状态快照。
+受控停机切换持有同一 owner 的 operation 锁，从 `stop` 执行到 `formal_start` 完成，中间逐步落盘 `pending` 与 `completed`。本地以 `pending: "cutover"` 记录请求中的状态，在收到结果或恢复观察后记录 `remote_progress`。远端只读检查在锁忙时也能读取最新的原子状态快照。
 
 前向步骤固定为：
 

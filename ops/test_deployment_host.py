@@ -1,3 +1,4 @@
+import contextlib
 import copy
 import gzip
 import hashlib
@@ -23,11 +24,15 @@ from test_deploy_test import plan_fixture
 
 
 class HostOperationTests(unittest.TestCase):
+    @contextlib.contextmanager
     def environment(self, root):
-        return patch.multiple(host, ROOT=root / "server", LOCK=root / "server/deploy.lock",
+        with patch.object(host.slots, "SYSTEMD", root / "systemd"), patch.multiple(
+            host, ROOT=root / "server", LOCK=root / "server/deploy.lock",
                               CROSS_DEPLOY_LOCK=root / "server/cross.lock",
                               BINARY=root / "server/target/release/tsz-rust", MANIFEST=root / "api.json",
-                              TRANSACTIONS=root / "server/transactions")
+            TRANSACTIONS=root / "server/transactions",
+        ):
+            yield
 
     def prepare(self, root):
         plan, _, _ = plan_fixture(root)
@@ -343,7 +348,7 @@ class HostOperationTests(unittest.TestCase):
                 value["plan_sha256"] = identity_hash(plan)
                 host.atomic(host.state_path(plan), value)
                 current = host.BINARY.read_bytes()
-                with patch.object(host, "stop_candidate"), patch.object(host, "run", return_value=b""), patch.object(host, "cleanup_business"), patch.object(host, "ledger", return_value=advanced), patch.object(host.manifests, "restore_deployment") as restore:
+                with patch.object(host, "stop_candidate"), patch.object(host, "run", return_value=b"0"), patch.object(host, "cleanup_business"), patch.object(host, "ledger", return_value=advanced), patch.object(host.manifests, "restore_deployment") as restore:
                     with self.assertRaisesRegex(host.HostError, "manual_migration_recovery_required"):
                         host.dispatch("recover", plan, None)
                     restore.assert_not_called()
@@ -389,7 +394,7 @@ class HostOperationTests(unittest.TestCase):
                 plan['migration'].update(candidate_version=2, versions=[2], migrations=[{'up': added}])
                 self.acquire(plan)
                 with patch.object(host, 'stop_candidate'), patch.object(host, 'cleanup_business'), \
-                     patch.object(host, 'run') as command, \
+                     patch.object(host, 'run', return_value=b'0') as command, \
                      patch.object(host, 'ledger', return_value=plan['baseline']['postgresql']['migration_ledger'] + [added]), \
                      patch.object(host.manifests, 'restore_deployment') as restore:
                     with self.assertRaisesRegex(host.HostError, 'forward_only_schema_changed'):
@@ -424,7 +429,7 @@ class HostOperationTests(unittest.TestCase):
                 value['accepted'] = True
                 host.atomic(host.state_path(plan), value)
                 request = {'deployment_id': plan['deployment_id'], 'baseline': {
-                    'deployment_manifest': {'source': plan['source'], 'artifact': {'sha256': plan['artifact_sha256']},
+                    'deployment_manifest': {'source': plan['source'], 'artifact': {'sha256': plan['artifact_sha256'], 'path': host.manifests.EXPECTED_ARTIFACT_PATH},
                                             'ci': {'run_id': plan['ci']['run_id'], 'artifact_id': plan['ci']['artifact_id']}},
                     'service': {'file_sha256': plan['artifact_sha256']}}}
                 host.LOCK.rename(host.transaction(plan) / 'released-lock')
@@ -446,7 +451,7 @@ class HostOperationTests(unittest.TestCase):
                 self.acquire(failed)
                 host.LOCK.rename(host.transaction(failed) / 'released-lock')
                 request = {'deployment_id': failed['deployment_id'], 'baseline': {
-                    'deployment_manifest': {'source': failed['source'], 'artifact': {'sha256': failed['artifact_sha256']},
+                    'deployment_manifest': {'source': failed['source'], 'artifact': {'sha256': failed['artifact_sha256'], 'path': host.manifests.EXPECTED_ARTIFACT_PATH},
                                             'ci': {'run_id': failed['ci']['run_id'], 'artifact_id': failed['ci']['artifact_id']}},
                     'service': {'file_sha256': failed['artifact_sha256']}}}
                 with patch.object(host, 'baseline_matches'), patch.object(host.auth, 'check_formal'):
@@ -491,6 +496,15 @@ class HostOperationTests(unittest.TestCase):
                             self.assertFalse(host.accepted_identity(plan, manifest, dict(value, completed=invalid)))
                     manifest['ci']['verification_receipt_sha256'] = '0'*64
                     self.assertFalse(host.accepted_identity(plan,manifest,value))
+                    value['pending'] = 'accept'
+                    host.atomic(host.state_path(plan), value)
+                    with patch.object(host, 'formal_identity'):
+                        self.assertEqual(host.dispatch('finish_unlock', plan, None), {'unlocked': True})
+                    final = host.state(plan)
+                    self.assertTrue(final['accepted'])
+                    self.assertIsNone(final['pending'])
+                    self.assertEqual(final['completed'], [*steps, 'accept'])
+                    self.assertFalse(host.LOCK.exists())
 
     def test_running_and_file_configuration_must_match_before_mutation(self):
         with tempfile.TemporaryDirectory() as directory:
@@ -522,6 +536,32 @@ class HostOperationTests(unittest.TestCase):
                 with self.assertRaisesRegex(host.HostError, 'deployment_configuration_changed'):
                     host.process_environment(plan)
 
+    def test_controlled_stop_waits_for_inflight_worker_before_using_binary_path(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            with self.environment(root):
+                plan = self.prepare(root)
+                self.acquire(plan)
+                commands = []
+
+                def run(command, *, timeout=30):
+                    commands.append(command)
+                    if command[:2] == ["systemctl", "stop"]:
+                        self.assertGreater(timeout, 120)
+                        self.assertTrue(host.state(plan)["mutation_started"])
+                        return b""
+                    if command[:2] == ["systemctl", "show"]:
+                        return b"0"
+                    self.assertEqual(command, ["systemctl", "daemon-reload"])
+                    return b""
+
+                with patch.object(host, "baseline_matches"), patch.object(host, "run", side_effect=run):
+                    host.action("stop", plan, None, None)
+                self.assertEqual(commands[1], ["systemctl", "stop", host.slots.LEGACY.unit])
+                self.assertEqual(commands[2], ["systemctl", "show", host.slots.LEGACY.unit, "-p", "MainPID", "--value"])
+                config = root / "systemd/tsz-rust.service.d/90-deployment-drain.conf"
+                self.assertEqual(config.read_text(), "[Service]\nTimeoutStopSec=infinity\n")
+
     def test_formal_start_checks_configuration_source_and_drift_before_systemctl_start(self):
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
@@ -531,7 +571,7 @@ class HostOperationTests(unittest.TestCase):
                 settings = f'EnvironmentFiles={host.ROOT}/.env (ignore_errors=no)\nEnvironment=\nWorkingDirectory={host.ROOT}\n'.encode()
                 with patch.object(host, 'run', side_effect=[settings, b'']) as command:
                     host.start_formal(plan)
-                    self.assertEqual(command.call_args.args[0], ['systemctl', 'start', 'tsz-rust'])
+                    self.assertEqual(command.call_args.args[0], ['systemctl', 'start', 'tsz-rust.service'])
                 for changed, stage in [(settings.replace(str(host.ROOT / '.env').encode(), b'/other/.env'), 'unsupported_service_configuration'),
                                        (settings.replace(b'Environment=\n', b'Environment=DATABASE_URL=postgresql://other/database\n'), 'service_configuration_override')]:
                     with self.subTest(stage=stage), patch.object(host, 'run', return_value=changed) as command:

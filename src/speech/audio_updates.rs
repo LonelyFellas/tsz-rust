@@ -10,9 +10,10 @@ use crate::{
 };
 
 mod worker;
+pub(crate) use worker::run_worker;
+pub use worker::sweep;
 #[cfg(test)]
 pub(crate) use worker::sweep_in;
-pub use worker::{run_worker, sweep};
 
 #[derive(Debug, Serialize, ToSchema)]
 pub struct DubbingUpdateSettings {

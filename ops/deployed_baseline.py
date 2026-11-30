@@ -11,6 +11,8 @@ import subprocess
 import sys
 import urllib.parse
 
+import deployment_slots as slots
+
 
 class BaselineError(Exception):
     pass
@@ -40,8 +42,10 @@ def remote_snapshot():
     manifest_path = Path("/opt/tsz-deploy-manifests/api.json")
     manifest_bytes = manifest_path.read_bytes()
     manifest = json.loads(manifest_bytes)
-    pid = run(["systemctl", "show", "tsz-rust", "-p", "MainPID", "--value"]).strip()
-    if not pid.isdigit() or int(pid) <= 0:
+    slot = slots.slot_for_manifest(manifest)
+    slots.verify_route(run, slot)
+    pid = str(slots.pid(run, slot.unit))
+    if int(pid) <= 0:
         raise BaselineError("service_not_running")
     process = Path("/proc") / pid
     values = dict(item.split(b"=", 1) for item in (process / "environ").read_bytes().split(b"\0") if b"=" in item)
@@ -74,14 +78,16 @@ SELECT json_build_object(
 ROLLBACK;
 """
     metadata = json.loads(run(["psql", "-X", "-qAt", "-v", "ON_ERROR_STOP=1"], data=query, environment=environment))
-    binary = Path("/opt/tsz-rust/target/release/tsz-rust")
+    binary = slot.binary
     snapshot = {
         "schema_version": 1, "captured_at": datetime.datetime.now(datetime.timezone.utc).isoformat(),
         "target": "tshb-test", "deployment_manifest": manifest, "postgresql": metadata,
-        "service": {"file_sha256": file_digest(binary), "process_sha256": file_digest(process / "exe")},
-        "pid_stable": pid == run(["systemctl", "show", "tsz-rust", "-p", "MainPID", "--value"]).strip(),
+        "service": {"file_sha256": file_digest(binary), "process_sha256": file_digest(process / "exe"),
+                    "port": slot.port},
+        "pid_stable": pid == str(slots.pid(run, slot.unit)),
         "deployment_lock_present": Path("/opt/tsz-rust/deploy.lock").exists(),
     }
+    slots.verify_route(run, slot)
     if manifest_bytes != manifest_path.read_bytes() or not snapshot["pid_stable"] or snapshot["deployment_lock_present"]:
         raise BaselineError("deployment_changed_during_capture")
     expected = manifest["artifact"]["sha256"]
@@ -90,10 +96,19 @@ ROLLBACK;
     return snapshot
 
 
+def remote_program():
+    directory = Path(__file__).parent
+    slot_source = (directory / "deployment_slots.py").read_text()
+    return ("import sys, types\n"
+            "m = sys.modules['deployment_slots'] = types.ModuleType('deployment_slots')\n"
+            f"exec(compile({slot_source!r}, 'deployment_slots.py', 'exec'), m.__dict__)\n"
+            + (directory / "deployed_baseline.py").read_text())
+
+
 def capture(output):
     if output.exists():
         raise BaselineError("baseline_output_already_exists")
-    source = Path(__file__).read_text()
+    source = remote_program()
     text = run(["ssh", "-o", "BatchMode=yes", "-o", "ConnectTimeout=10", "-o", "StrictHostKeyChecking=yes",
                 "tshb-test", "python3 -I - --remote"], data=source)
     value = json.loads(text)
@@ -120,7 +135,7 @@ def main():
             value = capture(args.output)
             print(json.dumps({"status": "captured", "git_sha": value["deployment_manifest"]["source"]["git_sha"], "read_only": True}))
     except (BaselineError, OSError, ValueError, KeyError, subprocess.TimeoutExpired) as error:
-        print(json.dumps({"status": "failed", "stage": str(error) if isinstance(error, BaselineError) else type(error).__name__}))
+        print(json.dumps({"status": "failed", "stage": str(error) if isinstance(error, (BaselineError, slots.SlotError)) else type(error).__name__}))
         return 1
     return 0
 

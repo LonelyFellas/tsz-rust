@@ -10,11 +10,13 @@ import time
 
 from deploy_test import DeploymentError, FORWARD_TIMEOUT_SECONDS
 from migration_compatibility import migration_interval
+from deployed_baseline import remote_program
+from deployment_slots import slot_for_manifest
 
 
 ROOT = Path(__file__).resolve().parent
 REPOSITORY = "LonelyFellas/tsz-rust"
-MODULES = ("deployment_manifest", "deployment_auth_smoke", "deployment_business_smoke", "postgresql_backup_job", "deployment_host")
+MODULES = ("deployment_manifest", "deployment_auth_smoke", "deployment_business_smoke", "postgresql_backup_job", "deployment_slots", "deployment_host")
 REMOTE_UPLOAD_TIMEOUT_SECONDS = 30 * 60
 REMOTE_UPLOAD_KILL_GRACE_SECONDS = 5
 LOCAL_UPLOAD_GRACE_SECONDS = 30
@@ -194,16 +196,17 @@ class SshHost:
         import shlex
         remote_command = "python3 -I -c " + shlex.quote(bootstrap)
         timeout = 300
-        if action == "cutover":
-            if type(cutover_seconds) is not int or not 1 <= cutover_seconds <= FORWARD_TIMEOUT_SECONDS:
+        if action in {"cutover", "recover"}:
+            budget = cutover_seconds if action == "cutover" else FORWARD_TIMEOUT_SECONDS
+            if type(budget) is not int or not 1 <= budget <= FORWARD_TIMEOUT_SECONDS:
                 raise DeploymentError("invalid_cutover_budget")
             # The non-PTY worker ignores SIGHUP and only writes its reply after
             # persisting state. Keep a host deadline independent of the SSH client.
             remote_command = (
                 f"/usr/bin/timeout --preserve-status --signal=TERM "
-                f"--kill-after={CUTOVER_KILL_GRACE_SECONDS}s {cutover_seconds}s {remote_command}"
+                f"--kill-after={CUTOVER_KILL_GRACE_SECONDS}s {budget}s {remote_command}"
             )
-            timeout = cutover_seconds + CUTOVER_RESPONSE_GRACE_SECONDS
+            timeout = budget + CUTOVER_RESPONSE_GRACE_SECONDS
         if download is not None:
             payload["download"] = download
             remote_command = (
@@ -227,7 +230,7 @@ class SshHost:
 
     def baseline(self):
         # Reuse the standalone read-only stage-B collector; it does not create remote files.
-        source = (ROOT / "deployed_baseline.py").read_text()
+        source = remote_program()
         result = json.loads(command(["ssh", "-o", "BatchMode=yes", "-o", "ConnectTimeout=10", "-o",
                                      "StrictHostKeyChecking=yes", "tshb-test", "python3 -I - --remote"], data=source,
                                     failure_stages=("deployment_in_progress", "frontend_deployment_busy")))
@@ -248,13 +251,14 @@ class SshHost:
         folder.mkdir(mode=0o700, parents=True, exist_ok=False)
         value = self.request("baseline_artifact_manifest", {"baseline": baseline, "deployment_id": str(uuid.uuid4())})
         atomic_json(folder / "tsz-rust.manifest.json", value["manifest"])
+        manifest = baseline["deployment_manifest"]
+        binary = slot_for_manifest(manifest).binary
         with (folder / "tsz-rust").open("xb") as output:
             result = subprocess.run(["ssh", "-o", "BatchMode=yes", "-o", "ConnectTimeout=10", "-o",
-                                     "StrictHostKeyChecking=yes", "tshb-test", "cat /opt/tsz-rust/target/release/tsz-rust"],
+                                     "StrictHostKeyChecking=yes", "tshb-test", f"cat {binary}"],
                                     stdout=output, stderr=subprocess.PIPE, timeout=180, check=False)
         if result.returncode:
             raise DeploymentError("deployed_artifact_download_failed")
-        manifest = baseline["deployment_manifest"]
         verify_manifest(folder / "tsz-rust.manifest.json", folder / "tsz-rust",
                         expected_git_sha=manifest["source"]["git_sha"], expected_git_tree=manifest["source"]["git_tree"],
                         expected_run_id=manifest["ci"]["run_id"], expected_run_attempt=manifest["ci"]["run_attempt"])

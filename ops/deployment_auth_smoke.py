@@ -212,16 +212,16 @@ def run_smoke(base_url, health_port, credentials, *, context=None, loopback=Fals
         raise failure
 
 
-def check_candidate(lock):
+def check_candidate(lock, unit="tsz-rust", executable="/opt/tsz-rust/target/release/tsz-rust"):
     process = subprocess.run(
-        ["systemctl", "is-active", "--quiet", "tsz-rust"],
+        ["systemctl", "is-active", "--quiet", unit],
         stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=TIMEOUT, check=False,
     )
     require(process.returncode == 3, "formal_service_not_stopped")
     pid = int((lock / "candidate_pid").read_text().strip())
     require(pid > 0, "invalid_candidate_pid")
     process_path = pathlib.Path(f"/proc/{pid}")
-    require((process_path / "exe").samefile("/opt/tsz-rust/target/release/tsz-rust"), "candidate_binary_mismatch")
+    require((process_path / "exe").samefile(executable), "candidate_binary_mismatch")
     environment = (process_path / "environ").read_bytes().split(b"\0")
     require(all(value in environment for value in (
         b"BIND_IP=127.0.0.1", b"DEPLOYMENT_SMOKE_ONLY=true", b"PORT=18383",
@@ -239,15 +239,14 @@ def check_candidate(lock):
             and f"pid={pid}," in " ".join(fields[5:]), "candidate_listener")
 
 
-def check_formal(expected_digest):
+def check_formal(expected_digest, unit="tsz-rust", port=8383, executable="/opt/tsz-rust/target/release/tsz-rust"):
     require(re.fullmatch(r"[0-9a-f]{64}", expected_digest or ""), "expected_digest_required")
-    result = subprocess.run(["systemctl", "show", "tsz-rust", "-p", "MainPID", "--value"],
+    result = subprocess.run(["systemctl", "show", unit, "-p", "MainPID", "--value"],
                             capture_output=True, text=True, timeout=TIMEOUT, check=False)
     require(result.returncode == 0 and result.stdout.strip().isdigit(), "formal_pid_missing")
     pid = int(result.stdout.strip())
     require(pid > 0, "formal_pid_missing")
     process = pathlib.Path(f"/proc/{pid}")
-    executable = "/opt/tsz-rust/target/release/tsz-rust"
     require((process / "exe").samefile(executable), "formal_binary_mismatch")
     for path in (process / "exe", pathlib.Path(executable)):
         digest = hashlib.sha256()
@@ -258,11 +257,11 @@ def check_formal(expected_digest):
     environment = (process / "environ").read_bytes().split(b"\0")
     require(b"DEPLOYMENT_SMOKE_ONLY=true" not in environment, "formal_workers_disabled")
     require(b"COOKIE_SECURE=false" not in environment, "formal_cookie_insecure")
-    listener = subprocess.run(["ss", "-H", "-ltnp", "sport = :8383"], capture_output=True,
+    listener = subprocess.run(["ss", "-H", "-ltnp", f"sport = :{port}"], capture_output=True,
                               text=True, timeout=TIMEOUT, check=False)
     rows = listener.stdout.splitlines()
     require(listener.returncode == 0 and len(rows) == 1 and f"pid={pid}," in rows[0]
-            and rows[0].split()[3] == "127.0.0.1:8383", "formal_listener_mismatch")
+            and rows[0].split()[3] == f"127.0.0.1:{port}", "formal_listener_mismatch")
     return pid
 
 
@@ -303,16 +302,23 @@ def main():
         credentials = json.load(sys.stdin)
         require(isinstance(credentials, dict) and set(credentials) == {"identifier", "password"}
                 and all(isinstance(v, str) and v for v in credentials.values()), "invalid_credentials_input")
+        import deployment_slots as slots
+
+        slot = slots.configured_slot()
+        formal_args = (slot.unit, slot.port, slot.binary)
         if args.mode == "candidate":
-            check_candidate(lock)
+            check_candidate(lock, slot.unit, slot.binary)
             cert_dir = pathlib.Path("/etc/letsencrypt/live") / HOST
             with candidate_tls(18383, cert_dir / "fullchain.pem", cert_dir / "privkey.pem") as port:
                 run_smoke(f"https://{HOST}:{port}", 18383, credentials, loopback=True)
         else:
-            formal_pid = check_formal(args.expected_digest) if args.mode == "formal" else None
-            run_smoke(f"https://{HOST}", 8383, credentials)
+            expected = manifest["artifact"]["sha256"] if args.mode == "existing" else args.expected_digest
+            formal_pid = check_formal(expected, *formal_args) if expected is not None else None
+            if args.mode in {"formal", "existing"}:
+                require(formal_pid is not None, "formal_pid_missing")
+            run_smoke(f"https://{HOST}", slot.port, credentials)
             if formal_pid is not None:
-                require(check_formal(args.expected_digest) == formal_pid, "formal_process_changed")
+                require(check_formal(expected, *formal_args) == formal_pid, "formal_process_changed")
         if locked:
             require(owner_file.read_text().strip() == args.owner, "owner_changed")
         else:

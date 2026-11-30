@@ -30,6 +30,7 @@ import zipfile
 import deployment_auth_smoke as auth
 import deployment_business_smoke as business
 import deployment_manifest as manifests
+import deployment_slots as slots
 from postgresql_backup_job import inspect_status as inspect_backup_status
 
 
@@ -42,9 +43,14 @@ MANIFEST = Path("/opt/tsz-deploy-manifests/api.json")
 TRANSACTIONS = ROOT / "deployment-transactions"
 OPERATION_FDS = []
 STALE_TRANSACTION_SECONDS = 15 * 60
+CONTROLLED_STOP_SECONDS = 240
 MAX_ARTIFACT_BYTES = 512 * 1024 * 1024
 BEFORE_CUTOVER = ("backup", "upload")
 CUTOVER_STEPS = ("stop", "install", "candidate_start", "candidate_verify", "formal_start")
+OVERLAP_STEPS = (
+    "slot_prepare", "slot_candidate_verify", "route_switch", "formal_verify",
+    "business_verify", "request_drain", "slot_retire", "accept",
+)
 AFTER_CUTOVER = ("formal_verify", "business_verify", "accept", "unlock")
 STEPS = BEFORE_CUTOVER + CUTOVER_STEPS + AFTER_CUTOVER
 
@@ -53,12 +59,12 @@ class HostError(Exception):
     pass
 
 
-HOST_ERRORS = (HostError, auth.SmokeFailure, manifests.ManifestError, OSError, ValueError, KeyError,
+HOST_ERRORS = (HostError, slots.SlotError, auth.SmokeFailure, manifests.ManifestError, OSError, ValueError, KeyError,
                subprocess.SubprocessError, zipfile.BadZipFile)
 
 
 def failure_stage(error):
-    return str(error) if isinstance(error, (HostError, auth.SmokeFailure)) else type(error).__name__
+    return str(error) if isinstance(error, (HostError, slots.SlotError, auth.SmokeFailure)) else type(error).__name__
 
 
 def require(condition, stage):
@@ -283,31 +289,60 @@ def configuration_identity(cfg):
     return hashlib.sha256(json.dumps(selected, sort_keys=True).encode()).hexdigest()
 
 
-def check_service_configuration(plan=None):
+def baseline_slot(plan):
+    slot = slots.slot_for_manifest(plan["baseline"]["deployment_manifest"])
+    return slot._replace(binary=BINARY) if slot.port == slots.LEGACY.port else slot
+
+
+def candidate_slot(plan):
+    old = baseline_slot(plan)
+    if not plan.get("overlap_from"):
+        return old
+    return slots.SECONDARY if old.port == slots.LEGACY.port else slots.LEGACY._replace(binary=BINARY)
+
+
+def formal_identity(expected, slot):
+    if slot.port == slots.LEGACY.port:
+        return auth.check_formal(expected)
+    return auth.check_formal(expected, slot.unit, slot.port, slot.binary)
+
+
+def check_service_configuration(plan=None, *, slot=None):
+    slot = slot or slots.LEGACY
     cfg = configuration()
-    settings = dict(line.split('=', 1) for line in run([
-        'systemctl', 'show', 'tsz-rust', '-p', 'EnvironmentFiles', '-p', 'Environment', '-p', 'WorkingDirectory'
-    ]).decode().splitlines() if '=' in line)
-    require(settings.get('EnvironmentFiles') == str(ROOT / '.env') + ' (ignore_errors=no)'
+    settings = [line.split('=', 1) for line in run([
+        'systemctl', 'show', slot.unit, '-p', 'EnvironmentFiles', '-p', 'Environment',
+        '-p', 'WorkingDirectory', '-p', 'User', '-p', 'Group',
+    ]).decode().splitlines() if '=' in line]
+    environment_files = ' '.join(value for key, value in settings if key == 'EnvironmentFiles')
+    settings = dict(settings)
+    base_env = str(ROOT / '.env') + ' (ignore_errors=no)'
+    managed_env = base_env + f' {slots.override_file(slot)} (ignore_errors=no)'
+    require(environment_files in (base_env, managed_env)
             and settings.get('WorkingDirectory') == str(ROOT), 'unsupported_service_configuration')
     overrides = dict(item.split('=', 1) for item in shlex.split(settings.get('Environment', '')) if '=' in item)
     require(all(key not in overrides or overrides[key] == cfg.get(key, CONFIG_DEFAULTS.get(key, ''))
                 for key in CONFIG_KEYS), 'service_configuration_override')
     if plan is not None:
+        if plan.get("overlap_from"):
+            require(settings.get("User", "") in ("", "root") and settings.get("Group", "") in ("", "root"),
+                    "unsupported_overlap_service_user")
         require(configuration_identity(cfg) == state(plan)['configuration_sha256'], 'deployment_configuration_changed')
     return cfg
 
 
 def start_formal(plan):
-    check_service_configuration(plan)
-    run(['systemctl', 'start', 'tsz-rust'])
+    slot = baseline_slot(plan)
+    check_service_configuration(plan, slot=slot)
+    run(['systemctl', 'start', slot.unit])
 
 
-def check_running_configuration(plan=None):
-    cfg = check_service_configuration(plan if plan is not None and state_path(plan).exists() else None)
-    pid = int(run(["systemctl", "show", "tsz-rust", "-p", "MainPID", "--value"]).strip())
+def check_running_configuration(plan=None, *, slot=None):
+    slot = slot or slots.LEGACY
+    cfg = check_service_configuration(plan if plan is not None and state_path(plan).exists() else None, slot=slot)
+    pid = slots.pid(run, slot.unit)
     require(pid > 0, "formal_pid_missing")
-    running = dict(item.decode().split("=", 1) for item in Path(f"/proc/{pid}/environ").read_bytes().split(b"\0") if b"=" in item)
+    running = slots.environment(pid)
     configured = configuration_identity(cfg)
     require(configuration_identity(running) == configured, "running_configuration_mismatch")
     if plan is not None and state_path(plan).exists():
@@ -316,19 +351,38 @@ def check_running_configuration(plan=None):
 
 
 def baseline_matches(plan):
-    check_running_configuration(plan)
+    slot = baseline_slot(plan)
+    check_running_configuration(plan, slot=slot)
     expected = plan["baseline"]
     actual = json.loads(MANIFEST.read_text())
     require(actual == expected["deployment_manifest"], "baseline_manifest_changed")
-    require(sha(BINARY) == expected["service"]["file_sha256"], "baseline_binary_changed")
-    pid = int(run(["systemctl", "show", "tsz-rust", "-p", "MainPID", "--value"]).strip())
+    require(sha(slot.binary) == expected["service"]["file_sha256"], "baseline_binary_changed")
+    pid = slots.pid(run, slot.unit)
     require(pid > 0 and sha(Path(f"/proc/{pid}/exe")) == expected["service"]["process_sha256"], "baseline_process_changed")
     require(ledger() == expected["postgresql"]["migration_ledger"], "baseline_ledger_changed")
+    if slots.INCLUDE.exists() or "port" in expected["service"]:
+        slots.verify_route(run, slot._replace(binary=slots.SLOTS[slot.port].binary))
 
 
 def preflight(plan):
     require(not LOCK.exists(), "remote_deployment_busy")
     baseline_matches(plan)
+    if plan.get("overlap_from"):
+        require(slots.INCLUDE.is_file(), "api_upstream_include_required")
+        old = baseline_slot(plan)
+        worker_handoff_capable(old.binary)
+        require(slots.ready(old), "baseline_not_ready_for_overlap")
+        slots.verify_web_runtime(run)
+        try:
+            backup_version = run(["/usr/bin/python3", "-I", str(ROOT / "ops/postgresql_backup_job.py"), "api-slot-version"])
+        except HostError as error:
+            raise HostError("api_slot_backup_job_bootstrap_required") from error
+        require(backup_version.strip() == b"1", "api_slot_backup_job_bootstrap_required")
+        slots.nginx_workers(run)
+        require(not slots.pid(run, candidate_slot(plan).unit), "inactive_api_slot_running")
+        # A configured deadline can abort long responses while nginx is gracefully reloading.
+        require(not re.search(rb"(?m)^\s*worker_shutdown_timeout\s+(?!0[sm]?\s*;)", run(["nginx", "-T"])),
+                "nginx_worker_shutdown_timeout_enabled")
     business.check_auth_schema(lambda statement: sql(statement, readonly=True))
     business.random_credentials()
     auth.preflight()
@@ -341,7 +395,7 @@ def backup(plan):
         manifests.validate_backup(folder)
         return
     folder.mkdir(mode=0o700)
-    shutil.copy2(BINARY, folder / "tsz-rust")
+    shutil.copy2(baseline_slot(plan).binary, folder / "tsz-rust")
     shutil.copy2(MANIFEST, folder / "api.json")
     manifests.validate_backup(folder)
     for path in (folder / "tsz-rust", folder / "api.json", folder, folder.parent):
@@ -400,14 +454,15 @@ def process_environment(plan):
 
 
 def start_candidate(plan):
-    require(int(run(["systemctl", "show", "tsz-rust", "-p", "MainPID", "--value"]).strip()) == 0, "formal_service_not_stopped")
+    slot = baseline_slot(plan)
+    require(slots.pid(run, slot.unit) == 0, "formal_service_not_stopped")
     with socket.socket() as probe:
         probe.bind(("127.0.0.1", 18383))
     env = process_environment(plan)
     env.update(BIND_IP="127.0.0.1", PORT="18383", DEPLOYMENT_SMOKE_ONLY="true", TSZ_DEPLOYMENT_OWNER=plan["deployment_id"])
     log = transaction(plan) / "candidate.log"
     with log.open("ab") as output:
-        process = subprocess.Popen([str(BINARY)], cwd=ROOT, env=env, stdin=subprocess.DEVNULL,
+        process = subprocess.Popen([str(slot.binary)], cwd=ROOT, env=env, stdin=subprocess.DEVNULL,
                                    stdout=output, stderr=output, start_new_session=True)
     value = state(plan)
     value["candidate_pid"] = process.pid
@@ -427,17 +482,17 @@ def start_candidate(plan):
     raise HostError("candidate_readiness_timeout")
 
 
-def wait_formal(expected, milestone=None):
+def wait_formal(expected, milestone=None, *, slot=slots.LEGACY):
     for attempt in range(120):
         try:
-            auth.check_formal(expected)
+            formal_identity(expected, slot)
         except (OSError, ValueError, auth.SmokeFailure):
             pass
         else:
             if milestone is not None:
                 milestone("formal_listening")
             try:
-                with contextlib.closing(http.client.HTTPConnection("127.0.0.1", 8383, timeout=2)) as client:
+                with contextlib.closing(http.client.HTTPConnection("127.0.0.1", slot.port, timeout=2)) as client:
                     client.request("GET", "/readyz")
                     response = client.getresponse()
                     ready = response.status == 200 and json.loads(response.read(4096)) == {"status": "ready"}
@@ -507,8 +562,9 @@ def clean_fixture(plan, section, mode=None):
 
 def auth_smoke(plan, mode, credentials=None):
     require(configuration_identity(configuration()) == state(plan)["configuration_sha256"], "deployment_configuration_changed")
-    if mode != "candidate":
-        check_running_configuration(plan)
+    slot = baseline_slot(plan) if mode == "recovery" else candidate_slot(plan)
+    if mode != "candidate" or plan.get("overlap_from"):
+        check_running_configuration(plan, slot=slot)
     value = state(plan)
     owner = str(uuid.uuid5(uuid.UUID(plan["deployment_id"]), "auth-" + mode))
     resource = business.resources(owner)
@@ -526,27 +582,34 @@ def auth_smoke(plan, mode, credentials=None):
     atomic(state_path(plan), value)
     try:
         if mode == "candidate":
-            auth.check_candidate(LOCK)
+            if plan.get("overlap_from"):
+                formal_identity(plan["artifact_sha256"], slot)
+                upstream = slot.port
+            else:
+                auth.check_candidate(LOCK, slot.unit, slot.binary)
+                upstream = 18383
             cert = Path("/etc/letsencrypt/live") / auth.HOST
-            with auth.candidate_tls(18383, cert / "fullchain.pem", cert / "privkey.pem") as port:
-                auth.run_smoke(f"https://{auth.HOST}:{port}", 18383, fixture, loopback=True)
+            with auth.candidate_tls(upstream, cert / "fullchain.pem", cert / "privkey.pem") as port:
+                auth.run_smoke(f"https://{auth.HOST}:{port}", upstream, fixture, loopback=True)
         else:
             expected = plan["artifact_sha256"] if mode == "formal" else plan["baseline"]["service"]["file_sha256"]
-            pid = auth.check_formal(expected)
-            auth.run_smoke(f"https://{auth.HOST}", 8383, fixture)
-            require(auth.check_formal(expected) == pid, "formal_process_changed")
+            pid = formal_identity(expected, slot)
+            auth.run_smoke(f"https://{auth.HOST}", slot.port, fixture)
+            require(formal_identity(expected, slot) == pid, "formal_process_changed")
     finally:
         clean_fixture(plan, "auth_fixtures", mode)
 
 
 def business_smoke(plan):
-    check_running_configuration(plan)
+    check_running_configuration(plan, slot=candidate_slot(plan))
     business.check_schema(lambda statement: sql(statement, readonly=True))
     resource = business.resources(plan["deployment_id"])
     password, credential_hash = business.random_credentials()
     resource["credential_fingerprint"] = hashlib.md5(credential_hash.encode()).hexdigest()
     value = state(plan)
-    require(value.get("business") is None, "business_smoke_already_attempted")
+    require(value.get("business") is None or (
+        plan.get("overlap_from") and value["business"]["cleanup_complete"]
+    ), "business_smoke_already_attempted")
     business.assert_absent(sql, resource)
     value["business"] = {"resource": resource, "cleanup_complete": False, "started": True, "absent_before": True}
     atomic(state_path(plan), value)
@@ -601,11 +664,21 @@ def unlock(plan):
     LOCK.rename(released)
 
 
+def stop_controlled_slot(slot):
+    if slot.port == slots.LEGACY.port:
+        slots.allow_legacy_worker_drain(run)
+    # systemctl must wait for the graceful shutdown job, including its current
+    # worker task. The normal 30-second command budget is a metadata budget.
+    run(["systemctl", "stop", slot.unit], timeout=CONTROLLED_STOP_SECONDS)
+    require(slots.pid(run, slot.unit) == 0, "formal_service_not_stopped")
+
+
 def recover(plan, credentials):
     value = state(plan)
     require(configuration_identity(configuration()) == value["configuration_sha256"], "deployment_configuration_changed")
+    slot = baseline_slot(plan)
     stop_candidate(plan)
-    run(["systemctl", "stop", "tsz-rust"])
+    stop_controlled_slot(slot)
     cleanup_business(plan)
     actual = ledger()
     original = plan["baseline"]["postgresql"]["migration_ledger"]
@@ -621,14 +694,14 @@ def recover(plan, credentials):
         require(minimum < maximum <= plan["migration"]["candidate_version"], "migration_outside_recovery_interval")
         require((plan.get("recovery_policy") or {}).get("kind") != "forward_only", "forward_only_schema_changed")
         require((plan.get("recovery_policy") or {}).get("kind") == "verified_down", "manual_migration_recovery_required")
-        require(sha(BINARY) == plan["artifact_sha256"], "candidate_binary_required_for_recovery")
-        run([str(BINARY), "deploy-undo-migrations", str(minimum), str(maximum)], environment=process_environment(plan), timeout=120)
+        require(sha(slot.binary) == plan["artifact_sha256"], "candidate_binary_required_for_recovery")
+        run([str(slot.binary), "deploy-undo-migrations", str(minimum), str(maximum)], environment=process_environment(plan), timeout=120)
         require(ledger() == original, "recovery_ledger_mismatch")
-    manifests.restore_deployment(backup_dir=transaction(plan) / "backup", artifact=BINARY, manifest_path=MANIFEST)
+    manifests.restore_deployment(backup_dir=transaction(plan) / "backup", artifact=slot.binary, manifest_path=MANIFEST)
     start_formal(plan)
-    wait_formal(plan["baseline"]["service"]["file_sha256"])
+    wait_formal(plan["baseline"]["service"]["file_sha256"], slot=slot)
     auth_smoke(plan, "recovery", credentials)
-    manifests.verify_manifest(MANIFEST, BINARY)
+    manifests.verify_manifest(MANIFEST, slot.binary)
     value = state(plan)
     value.update(recovered=True, accepted=False, candidate_pid=None)
     atomic(state_path(plan), value)
@@ -637,31 +710,31 @@ def recover(plan, credentials):
 
 def action(name, plan, credentials, milestone):
     value = state(plan)
+    slot = candidate_slot(plan)
     if name == "backup":
         backup(plan)
     elif name == "stop":
         baseline_matches(plan)
         value["mutation_started"] = True
         atomic(state_path(plan), value)
-        run(["systemctl", "stop", "tsz-rust"])
-        require(int(run(["systemctl", "show", "tsz-rust", "-p", "MainPID", "--value"]).strip()) == 0, "formal_service_not_stopped")
+        stop_controlled_slot(slot)
     elif name == "install":
         require(sha(transaction(plan) / "incoming") == plan["artifact_sha256"], "uploaded_digest_mismatch")
         MANIFEST.unlink(missing_ok=True)
-        manifests._atomic_replace_file(transaction(plan) / "incoming", BINARY)
-        BINARY.chmod(0o755)
-        require(sha(BINARY) == plan["artifact_sha256"], "installed_digest_mismatch")
+        manifests._atomic_replace_file(transaction(plan) / "incoming", slot.binary)
+        slot.binary.chmod(0o755)
+        require(sha(slot.binary) == plan["artifact_sha256"], "installed_digest_mismatch")
     elif name == "candidate_start":
         start_candidate(plan)
     elif name == "candidate_verify":
         auth_smoke(plan, "candidate", credentials)
         require(ledger() == [{"version": row["version"], "checksum": row["checksum"], "success": True}
-                             for row in sorted(json.loads(run([str(BINARY), "deploy-info"]).decode())["migrations"], key=lambda r: r["version"])
+                             for row in sorted(json.loads(run([str(slot.binary), "deploy-info"]).decode())["migrations"], key=lambda r: r["version"])
                              if row["direction"] == "up"], "candidate_migration_ledger_mismatch")
     elif name == "formal_start":
         stop_candidate(plan)
         start_formal(plan)
-        wait_formal(plan["artifact_sha256"], milestone)
+        wait_formal(plan["artifact_sha256"], milestone, slot=slot)
     elif name == "formal_verify":
         auth_smoke(plan, "formal", credentials)
     elif name == "business_verify":
@@ -670,12 +743,12 @@ def action(name, plan, credentials, milestone):
         fixtures = state(plan).get("auth_fixtures", {})
         require(state(plan).get("business", {}).get("cleanup_complete")
                 and all(fixtures.get(mode, {}).get("cleanup_complete") for mode in ("candidate", "formal")), "business_cleanup_not_complete")
-        auth.check_formal(plan["artifact_sha256"])
+        formal_identity(plan["artifact_sha256"], slot)
         evidence = {key: plan["ci"][key] for key in ("run_attempt", "artifact_id", "verification_attempt", "verification_receipt_sha256")}
         evidence["artifact_sha256"] = plan["artifact_sha256"]
         manifests.create_manifest(component="api", repository="LonelyFellas/tsz-rust", git_sha=plan["source"]["git_sha"],
                                   git_tree=plan["source"]["git_tree"], ci_run_id=plan["ci"]["run_id"], ci_run_url=plan["ci"]["run_url"],
-                                  artifact=BINARY, artifact_path=manifests.EXPECTED_ARTIFACT_PATH, output=MANIFEST, release_evidence=evidence)
+                                  artifact=slot.binary, artifact_path=str(slots.SLOTS[slot.port].binary), output=MANIFEST, release_evidence=evidence)
         value = state(plan)
         value["accepted"] = True
         atomic(state_path(plan), value)
@@ -684,6 +757,225 @@ def action(name, plan, credentials, milestone):
         unlock(plan)
     else:
         raise HostError("unsupported_action")
+
+
+def worker_handoff_capable(binary):
+    try:
+        result = run([str(binary), "deploy-worker-handoff-version"])
+    except HostError as error:
+        raise HostError("api_worker_handoff_bootstrap_required") from error
+    require(result.strip() == b"1", "api_worker_handoff_bootstrap_required")
+
+
+def assert_overlap_ledger(plan):
+    original = plan["baseline"]["postgresql"]["migration_ledger"]
+    require(not plan["migration"]["versions"] and ledger() == original, "overlap_migration_ledger_changed")
+
+
+def prepare_overlap(plan, old, target):
+    baseline_matches(plan)
+    assert_overlap_ledger(plan)
+    value = state(plan)
+    value["mutation_started"] = True
+    atomic(state_path(plan), value)
+    slots.ensure_owner(old)
+    if old.port == slots.LEGACY.port:
+        # The bridge binary already supports draining all worker batches. Apply
+        # the stop policy now and the owner gate for its next startup.
+        slots.provision(run, slots.LEGACY)
+    current = slots.pid(run, target.unit)
+    if not current:
+        incoming = transaction(plan) / "incoming"
+        require(sha(incoming) == plan["artifact_sha256"], "uploaded_digest_mismatch")
+        target.binary.parent.mkdir(parents=True, exist_ok=True)
+        manifests._atomic_replace_file(incoming, target.binary)
+        target.binary.chmod(0o755)
+        worker_handoff_capable(target.binary)
+        embedded = json.loads(run([str(target.binary), "deploy-info"]))["migrations"]
+        candidate_ledger = [{"version": row["version"], "checksum": row["checksum"], "success": True}
+                            for row in sorted(embedded, key=lambda row: row["version"]) if row["direction"] == "up"]
+        require(candidate_ledger == plan["baseline"]["postgresql"]["migration_ledger"], "overlap_candidate_ledger_mismatch")
+        slots.provision(run, slots.SLOTS[target.port])
+        check_service_configuration(plan, slot=target)
+        value = state(plan)
+        value["candidate_start_intent"] = True
+        atomic(state_path(plan), value)
+        run(["systemctl", "start", target.unit])
+    wait_formal(plan["artifact_sha256"], slot=target)
+    pid = formal_identity(plan["artifact_sha256"], target)
+    require(slots.environment(pid).get("TSZ_WORKER_SLOT_FILE") == str(slots.OWNER), "candidate_worker_gate_missing")
+    check_running_configuration(plan, slot=target)
+    assert_overlap_ledger(plan)
+
+
+def check_live_route(slot):
+    try:
+        slots.verify_route(run, slot)
+    except (slots.SlotError, HostError):
+        return False
+    return True
+
+
+def switch_overlap_route(plan, target, *, key):
+    value = state(plan)
+    cutover = value["cutover"]
+    progress = cutover.setdefault(key, {"workers": {}, "reload_intent": False})
+    if progress["reload_intent"] and check_live_route(target):
+        # An earlier reload may have succeeded after the SSH response was lost.
+        progress["observed"] = slots.route(run)
+        atomic(state_path(plan), value)
+        return
+    progress["workers"].update(slots.nginx_workers(run))
+    atomic(state_path(plan), value)
+    slots.atomic_text(slots.INCLUDE, slots.upstream(target))
+    try:
+        run(["nginx", "-t"])
+    except HostError as error:
+        raise HostError("api_nginx_config_test_failed") from error
+    # Include generations created between the original snapshot and nginx -t.
+    progress["workers"].update(slots.nginx_workers(run))
+    progress["reload_intent"] = True
+    atomic(state_path(plan), value)
+    try:
+        run(["systemctl", "reload", "nginx"])
+    except HostError as error:
+        raise HostError("api_nginx_reload_failed") from error
+    slots.wait_until(lambda: check_live_route(target), "api_live_route_not_confirmed")
+    progress["observed"] = slots.route(run)
+    atomic(state_path(plan), value)
+
+
+def drain_overlap(plan, retiring, target, *, key):
+    progress = state(plan)["cutover"][key]
+    require(progress.get("observed") and set(progress["observed"].values()) == {target.port},
+            "api_route_evidence_missing")
+    slots.wait_until(lambda: slots.workers_drained(progress["workers"])
+                     and not slots.nginx_shutting_down(run)
+                     and slots.connections_drained(run, retiring), "api_drain_timeout", seconds=90)
+    slots.verify_route(run, target)
+
+
+def stop_overlap_slot(slot, *, require_clean=True):
+    # A stopped slot must stay stopped on reboot. Nonblocking stop keeps the
+    # transaction resumable if a worker batch needs longer than this SSH call.
+    run(["systemctl", "disable", slot.unit])
+    run(["systemctl", "stop", "--no-block", slot.unit])
+    slots.wait_until(lambda: not slots.pid(run, slot.unit), "api_worker_drain_timeout", seconds=90)
+    result = run(["systemctl", "show", slot.unit, "-p", "Result", "--value"]).strip()
+    require(not require_clean or result == b"success", "api_slot_stop_unclean")
+
+
+def overlap_action(name, plan, credentials):
+    old, target = baseline_slot(plan), candidate_slot(plan)
+    if name == "slot_prepare":
+        prepare_overlap(plan, old, target)
+    elif name == "slot_candidate_verify":
+        cleanup_business(plan)
+        auth_smoke(plan, "candidate", credentials)
+        assert_overlap_ledger(plan)
+    elif name == "route_switch":
+        formal_identity(plan["artifact_sha256"], target)
+        require(slots.ready(target), "candidate_not_ready_for_route_switch")
+        check_running_configuration(plan, slot=target)
+        assert_overlap_ledger(plan)
+        run(["systemctl", "enable", target.unit])
+        switch_overlap_route(plan, target, key="forward_route")
+    elif name in {"formal_verify", "business_verify"}:
+        slots.verify_route(run, target)
+        cleanup_business(plan)
+        action(name, plan, credentials, None)
+    elif name == "request_drain":
+        drain_overlap(plan, old, target, key="forward_route")
+    elif name == "slot_retire":
+        slots.verify_route(run, target)
+        formal_identity(plan["artifact_sha256"], target)
+        require(slots.ready(target), "candidate_not_ready_for_retirement")
+        owner = slots.OWNER.read_text().strip()
+        require(owner in {str(old.port), str(target.port)}, "api_worker_owner_mismatch")
+        value = state(plan)
+        value["cutover"]["retirement_started"] = True
+        atomic(state_path(plan), value)
+        stop_overlap_slot(old)
+        if owner != str(target.port):
+            require(not slots.worker_lock_held(), "previous_worker_lock_still_held")
+            slots.atomic_text(slots.OWNER, str(target.port) + "\n")
+        slots.wait_until(slots.worker_lock_held, "new_api_worker_owner_not_ready")
+    elif name == "accept":
+        slots.verify_route(run, target)
+        check_running_configuration(plan, slot=target)
+        assert_overlap_ledger(plan)
+        action(name, plan, credentials, None)
+    else:
+        raise HostError("unsupported_overlap_action")
+
+
+def finish_overlap_timing(value, status, **details):
+    timing = value["cutover"]["timings"][-1]
+    finished = timestamp()
+    timing.update(status=status, finished=finished,
+                  elapsed_seconds=(finished["monotonic_ns"] - timing["started"]["monotonic_ns"]) / 1e9,
+                  **details)
+
+
+def overlap_cutover(plan, credentials):
+    initial = state(plan)
+    require(initial["completed"][:2] == list(BEFORE_CUTOVER), "overlap_steps_out_of_order")
+    for name in OVERLAP_STEPS:
+        value = state(plan)
+        if name in value["completed"]:
+            continue
+        require(value["pending"] in (None, name), "overlap_pending_mismatch")
+        cutover = value.setdefault("cutover", {"timings": []})
+        require(not cutover.get("rollback_started"), "api_rollback_in_progress")
+        timing = {"phase": name, "started": timestamp(), "status": "running"}
+        if cutover["timings"] and cutover["timings"][-1]["status"] == "running":
+            cutover["timings"][-1]["status"] = "interrupted"
+        cutover["timings"].append(timing)
+        value["pending"] = name
+        atomic(state_path(plan), value)
+        try:
+            overlap_action(name, plan, credentials)
+        except HOST_ERRORS as error:
+            value = state(plan)
+            finish_overlap_timing(value, "failed", stage=failure_stage(error))
+            value["cutover"]["failure"] = {"phase": name, "stage": failure_stage(error)}
+            atomic(state_path(plan), value)
+            raise
+        value = state(plan)
+        finish_overlap_timing(value, "passed")
+        value["cutover"].pop("failure", None)
+        value["completed"].append(name)
+        value["pending"] = None
+        atomic(state_path(plan), value)
+    return forward_progress(state(plan))
+
+
+def recover_overlap(plan, credentials):
+    old, target = baseline_slot(plan), candidate_slot(plan)
+    value = state(plan)
+    require(not value["cutover"].get("retirement_started"), "api_retirement_started_resume_forward")
+    formal_identity(plan["baseline"]["service"]["file_sha256"], old)
+    require(slots.ready(old), "old_api_not_ready_for_rollback")
+    assert_overlap_ledger(plan)
+    value["cutover"]["rollback_started"] = True
+    atomic(state_path(plan), value)
+    forward = value["cutover"].get("forward_route", {})
+    if forward.get("reload_intent"):
+        switch_overlap_route(plan, old, key="rollback_route")
+        drain_overlap(plan, target, old, key="rollback_route")
+    else:
+        # A rejected configuration was never signalled to nginx.
+        slots.atomic_text(slots.INCLUDE, slots.upstream(old))
+        slots.verify_route(run, old)
+    if value.get("candidate_start_intent"):
+        stop_overlap_slot(target, require_clean=False)
+    cleanup_business(plan)
+    auth_smoke(plan, "recovery", credentials)
+    baseline_matches(plan)
+    value = state(plan)
+    value.update(recovered=True, accepted=False)
+    atomic(state_path(plan), value)
+    unlock(plan)
 
 
 def timestamp():
@@ -758,15 +1050,13 @@ def observe(plan):
             raise HostError("remote_operation_busy") from None
         value = state(plan)
         owner = (LOCK / "owner").read_text().strip() if LOCK.exists() else None
+        old = baseline_slot(plan)
         accepted = MANIFEST.exists() and json.loads(MANIFEST.read_text()).get("source", {}).get("git_sha") == plan["source"]["git_sha"]
         matches = False
         if accepted:
             try:
-                m = manifests.verify_manifest(MANIFEST, BINARY)
-                matches = accepted_identity(plan, m, value)
-                if matches:
-                    auth.check_formal(plan["artifact_sha256"])
-            except (OSError, ValueError, manifests.ManifestError, auth.SmokeFailure):
+                matches = observe_unlocked_acceptance(plan)
+            except HOST_ERRORS:
                 matches = False
         recovered = value.get("recovered", False)
         recovery_matches = False
@@ -774,12 +1064,24 @@ def observe(plan):
             try:
                 recovery_matches = (json.loads(MANIFEST.read_text()) == plan["baseline"]["deployment_manifest"]
                                     and ledger() == plan["baseline"]["postgresql"]["migration_ledger"])
-                auth.check_formal(plan["baseline"]["service"]["file_sha256"])
-            except (OSError, ValueError, HostError, auth.SmokeFailure):
+                formal_identity(plan["baseline"]["service"]["file_sha256"], old)
+                if plan.get("overlap_from"):
+                    slots.verify_route(run, old)
+            except HOST_ERRORS:
                 recovery_matches = False
-        return {"owner": owner, "accepted": accepted, "acceptance_matches": matches,
-                "recovered": recovered, "recovery_matches": recovery_matches,
-                "mutation_started": value["mutation_started"], **forward_progress(value)}
+        progress = {"owner": owner, "accepted": accepted, "acceptance_matches": matches,
+                    "recovered": recovered, "recovery_matches": recovery_matches,
+                    "mutation_started": value["mutation_started"], **forward_progress(value)}
+        if plan.get("overlap_from"):
+            try:
+                progress["live_slots"] = {
+                    "disk": slots.configured_slot().port,
+                    "routed": slots.route(run),
+                    "pids": {slot.port: slots.pid(run, slot.unit) for slot in (old, candidate_slot(plan))},
+                }
+            except HOST_ERRORS as error:
+                progress["live_slots_error"] = failure_stage(error)
+        return progress
 
 
 def dispatch(name, plan, credentials):
@@ -795,7 +1097,8 @@ def dispatch(name, plan, credentials):
                 raise HostError("frontend_deployment_busy") from None
             require(not LOCK.exists() and not FRONTEND_TRANSACTION.exists(), "remote_deployment_busy")
             baseline_matches(plan)
-            auth.check_formal(plan["baseline"]["service"]["file_sha256"])
+            slot = baseline_slot(plan)
+            formal_identity(plan["baseline"]["service"]["file_sha256"], slot)
             if name == "baseline_artifact_manifest":
                 for path in TRANSACTIONS.glob("*/plan.json"):
                     if path.is_symlink() or path.parent.is_symlink():
@@ -814,7 +1117,7 @@ def dispatch(name, plan, credentials):
                             return {"manifest": previous["artifact_manifest"]}
                 raise HostError("deployed_artifact_manifest_missing")
             for endpoint, expected in (("healthz", "ok"), ("readyz", "ready")):
-                body = json.loads(run(["curl", "--noproxy", "*", "-fsS", "-m", "8", "http://127.0.0.1:8383/" + endpoint]))
+                body = json.loads(run(["curl", "--noproxy", "*", "-fsS", "-m", "8", f"http://127.0.0.1:{slot.port}/" + endpoint]))
                 require(body.get("status") == expected, "existing_service_not_ready")
             status = run(["curl", "--noproxy", "*", "-sS", "-m", "8", "--resolve", auth.HOST + ":443:127.0.0.1",
                           "-o", "/dev/null", "-w", "%{http_code}", "https://" + auth.HOST + "/api/v1/auth/me"]).decode().strip()
@@ -840,7 +1143,7 @@ def dispatch(name, plan, credentials):
             require(not LOCK.exists(), "remote_deployment_busy")
             require(not FRONTEND_TRANSACTION.exists(), "frontend_deployment_busy")
             baseline_matches(plan)
-            configuration_sha256 = check_running_configuration()
+            configuration_sha256 = check_running_configuration(slot=baseline_slot(plan))
             transaction(plan).mkdir(mode=0o700, parents=True, exist_ok=False)
             (transaction(plan) / "operation.lock").touch(mode=0o600)
             atomic(transaction(plan) / "plan.json", plan)
@@ -856,7 +1159,7 @@ def dispatch(name, plan, credentials):
             return {"acquired": True}
     with operation(plan):
         if name == "recover":
-            recover(plan, credentials)
+            (recover_overlap if plan.get("overlap_from") else recover)(plan, credentials)
             return {"recovered": True}
         if name == "abort":
             require(not state(plan)["mutation_started"], "mutation_already_started")
@@ -866,18 +1169,38 @@ def dispatch(name, plan, credentials):
         if name == "finish_unlock":
             if state(plan).get("recovered"):
                 require(json.loads(MANIFEST.read_text()) == plan["baseline"]["deployment_manifest"], "recovery_manifest_mismatch")
-                auth.check_formal(plan["baseline"]["service"]["file_sha256"])
+                old = baseline_slot(plan)
+                formal_identity(plan["baseline"]["service"]["file_sha256"], old)
+                if plan.get("overlap_from"):
+                    slots.verify_route(run, old)
                 require(ledger() == plan["baseline"]["postgresql"]["migration_ledger"], "recovery_ledger_mismatch")
             else:
                 require(observe_unlocked_acceptance(plan), "acceptance_mismatch")
+                # A lost response can leave the manifest durable before the
+                # accepted receipt. Baseline artifact lookup relies on both.
+                value = state(plan)
+                if not value["accepted"] or value["pending"] == "accept":
+                    value["accepted"] = True
+                    if value["pending"] == "accept":
+                        if "accept" not in value["completed"]:
+                            value["completed"].append("accept")
+                        value["pending"] = None
+                    atomic(state_path(plan), value)
             unlock(plan)
             return {"unlocked": True}
         if name == "cutover":
+            if plan.get("overlap_from"):
+                return overlap_cutover(plan, credentials)
             cutover = {"timings": [], "milestones": {}}
             for step in CUTOVER_STEPS:
                 forward_step(step, plan, credentials, cutover)
             return forward_progress(state(plan))
-        require(name in ("backup", *AFTER_CUTOVER), "unsupported_action")
+        if plan.get("overlap_from") and name == "unlock":
+            require(observe_unlocked_acceptance(plan), "acceptance_mismatch")
+            unlock(plan)
+            return {"done": name}
+        allowed = ("backup",) if plan.get("overlap_from") else ("backup", *AFTER_CUTOVER)
+        require(name in allowed, "unsupported_action")
         return forward_step(name, plan, credentials)
 
 
@@ -888,7 +1211,7 @@ def accepted_identity(plan, manifest, value):
         {"version": row["up"]["version"], "checksum": row["up"]["checksum"], "success": True}
         for row in plan["migration"]["migrations"]]
     fixtures = value.get("auth_fixtures", {})
-    required_steps = STEPS[:STEPS.index("accept")]
+    required_steps = (*BEFORE_CUTOVER, *OVERLAP_STEPS[:-1]) if plan.get("overlap_from") else STEPS[:STEPS.index("accept")]
     return (manifest["schema_version"] == 2 and manifest["source"]["git_sha"] == plan["source"]["git_sha"]
             and manifest["source"]["git_tree"] == plan["source"]["git_tree"]
             and manifest["ci"] == evidence and manifest["artifact"]["sha256"] == plan["artifact_sha256"]
@@ -899,9 +1222,14 @@ def accepted_identity(plan, manifest, value):
 
 
 def observe_unlocked_acceptance(plan):
-    m = manifests.verify_manifest(MANIFEST, BINARY)
-    auth.check_formal(plan["artifact_sha256"])
-    return accepted_identity(plan, m, state(plan))
+    target = candidate_slot(plan)
+    manifest = manifests.verify_manifest(MANIFEST, target.binary)
+    if plan.get("overlap_from"):
+        slots.verify_route(run, target)
+        require(not slots.pid(run, baseline_slot(plan).unit) and slots.OWNER.read_text().strip() == str(target.port)
+                and slots.worker_lock_held(), "api_worker_handoff_incomplete")
+    formal_identity(plan["artifact_sha256"], target)
+    return manifest["artifact"]["path"] == str(slots.SLOTS[target.port].binary) and accepted_identity(plan, manifest, state(plan))
 
 
 def upload_state(plan):
@@ -1003,12 +1331,12 @@ def receive(plan, source, compression=None):
 def entry(payload):
     try:
         name = payload["action"]
-        if name == "cutover":
+        if name in {"cutover", "recover"}:
             # Set this in the worker: GNU timeout can reset inherited SIGHUP handling.
             signal.signal(signal.SIGHUP, signal.SIG_IGN)
-        if name in {"pull_artifact", "cutover"}:
+        if name in {"pull_artifact", "cutover", "recover"}:
             def timed_out(signum, frame):
-                raise HostError("deployment_deadline_exceeded" if name == "cutover" else "artifact_pull_failed")
+                raise HostError("artifact_pull_failed" if name == "pull_artifact" else "deployment_deadline_exceeded")
 
             signal.signal(signal.SIGTERM, timed_out)
         if name == "pull_artifact":

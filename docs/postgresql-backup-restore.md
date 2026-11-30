@@ -7,7 +7,7 @@
 开始前必须确认：
 
 - 当前操作目标不是生产环境；
-- 应用使用的环境文件路径来自 `systemctl show tsz-rust -p EnvironmentFiles --value`，不猜测主机或凭据；
+- 按活动 API 槽位确定 systemd unit，用 `systemctl show "$api_unit" -p EnvironmentFiles --value` 核实应用的环境文件；
 - 数据库服务端版本已通过只读 SQL 确认；
 - 宿主已缓存并审核 PostgreSQL 18 镜像，且使用不可变 digest；缺失时停止并申请镜像拉取授权；
 - 备份目录有足够空间，恢复目标名称、数据库名和清理动作均已显式记录。
@@ -67,7 +67,16 @@ image='postgres@sha256:d3e1620b530c944afa6e887d22eb899824da68e19c52024bf98f5220c
 stamp="$(date -u +%Y%m%dT%H%M%SZ)"
 backup_dir='/opt/tsz-rust/backups'
 base="j2-preflight-${stamp}"
-main_pid="$(systemctl show tsz-rust -p MainPID --value)"
+api_unit=tsz-rust.service
+api_include=/etc/nginx/tsz-api-upstream.inc
+if [[ -f "$api_include" ]]; then
+  case "$(cat "$api_include")" in
+    'proxy_pass http://127.0.0.1:8383;') ;;
+    'proxy_pass http://127.0.0.1:18384;') api_unit=tsz-rust-slot.service ;;
+    *) exit 1 ;;
+  esac
+fi
+main_pid="$(systemctl show "$api_unit" -p MainPID --value)"
 secret_dir="$(mktemp -d /tmp/tsz-backup.XXXXXX)"
 service_fifo="$secret_dir/pg_service.conf"
 password_fifo="$secret_dir/password"

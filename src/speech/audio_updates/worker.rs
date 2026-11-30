@@ -600,8 +600,21 @@ pub(crate) async fn sweep_in(
     storage: Option<Arc<dyn ObjectStore>>,
     state: Option<&crate::state::AppState>,
 ) -> Result<usize, AppError> {
+    sweep_until_shutdown(pool, provider, storage, state, || false).await
+}
+
+async fn sweep_until_shutdown(
+    pool: &PgPool,
+    provider: Option<Arc<dyn SpeechProvider>>,
+    storage: Option<Arc<dyn ObjectStore>>,
+    state: Option<&crate::state::AppState>,
+    shutting_down: impl Fn() -> bool,
+) -> Result<usize, AppError> {
     let mut count = 0;
     for _ in 0..8 {
+        if shutting_down() {
+            break;
+        }
         let Some(claim) = claim(pool).await? else {
             break;
         };
@@ -643,21 +656,24 @@ pub(crate) async fn sweep_in(
     Ok(count)
 }
 
-pub fn run_worker(state: crate::state::AppState) {
-    tokio::spawn(async move {
+pub(crate) fn run_worker(
+    state: crate::state::AppState,
+    workers: &mut crate::deployment_workers::Workers,
+) {
+    workers.spawn("speech/audio_updates", |mut stop| async move {
         let mut interval = tokio::time::interval(Duration::from_secs(3));
         interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
-        loop {
-            interval.tick().await;
+        while crate::deployment_workers::next(&mut stop, interval.tick()).await {
             let storage = state
                 .object_storage
                 .get(&"audio".parse().expect("constant space"))
                 .ok();
-            if let Err(error) = sweep_in(
+            if let Err(error) = sweep_until_shutdown(
                 &state.pool,
                 state.speech_provider.clone(),
                 storage,
                 Some(&state),
+                || *stop.borrow(),
             )
             .await
             {

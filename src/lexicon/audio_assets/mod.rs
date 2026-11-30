@@ -4,7 +4,8 @@ pub mod handler;
 mod repository;
 mod service;
 
-pub use cleanup::{reclaim_once, run_worker};
+pub use cleanup::reclaim_once;
+pub(crate) use cleanup::run_worker;
 
 /// 录音元数据由服务端决定，默认选择属于引用它的正文，不能被元数据回填清掉。
 pub(crate) fn hydrate_recordings(

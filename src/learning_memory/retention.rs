@@ -2,10 +2,13 @@ use chrono::{DateTime, Utc};
 use sqlx::PgPool;
 use uuid::Uuid;
 
-async fn sweep(pool: &PgPool) -> Result<(), sqlx::Error> {
+async fn sweep(pool: &PgPool, shutting_down: impl Fn() -> bool) -> Result<(), sqlx::Error> {
     let users:Vec<Uuid>=sqlx::query_scalar("SELECT DISTINCT user_id FROM ((SELECT user_id FROM learning_memory_events WHERE accepted_at<clock_timestamp()-interval '180 days' ORDER BY accepted_at LIMIT 500) UNION ALL (SELECT user_id FROM learning_review_sessions WHERE expires_at<clock_timestamp()-interval '180 days' ORDER BY expires_at LIMIT 100)) candidates LIMIT 20")
         .fetch_all(pool).await?;
     for user in users {
+        if shutting_down() {
+            break;
+        }
         let mut tx = pool.begin().await?;
         let locked: Option<Uuid> =
             sqlx::query_scalar("SELECT id FROM users WHERE id=$1 FOR UPDATE SKIP LOCKED")
@@ -34,13 +37,12 @@ async fn sweep(pool: &PgPool) -> Result<(), sqlx::Error> {
     }
     Ok(())
 }
-pub(crate) fn run_worker(pool: PgPool) {
-    crate::safe_log::spawn_worker("learning_memory/retention", async move {
+pub(crate) fn run_worker(pool: PgPool, workers: &mut crate::deployment_workers::Workers) {
+    workers.spawn("learning_memory/retention", |mut stop| async move {
         let mut interval = tokio::time::interval(std::time::Duration::from_secs(3600));
         interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
-        loop {
-            interval.tick().await;
-            if let Err(error) = sweep(&pool).await {
+        while crate::deployment_workers::next(&mut stop, interval.tick()).await {
+            if let Err(error) = sweep(&pool, || *stop.borrow()).await {
                 tracing::error!(
                     error_kind = crate::safe_log::error_kind(&error),
                     "learning memory retention failed"
@@ -62,8 +64,8 @@ mod tests {
             sqlx::query("INSERT INTO learning_memory_events(answer_id,user_id,memory_id,memory_epoch,previous_revision,resulting_revision,content_signature,scheduler_version,effect,is_correct,accepted_at) VALUES($1,$2,$3,1,0,1,decode(repeat('aa',32),'hex'),'memory_ladder_v1','initial_correct',true,clock_timestamp()-$4*interval '1 day')")
                 .bind(Uuid::now_v7()).bind(user).bind(memory).bind(days as f64).execute(&pool).await.unwrap();
         }
-        sweep(&pool).await.unwrap();
-        sweep(&pool).await.unwrap();
+        sweep(&pool, || false).await.unwrap();
+        sweep(&pool, || false).await.unwrap();
         assert_eq!(
             sqlx::query_scalar::<_, i64>(
                 "SELECT sum(attempt_count)::bigint FROM learning_memory_history_months"

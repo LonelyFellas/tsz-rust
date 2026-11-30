@@ -106,6 +106,16 @@ class GateTests(unittest.TestCase):
             with self.subTest(seconds=seconds), self.assertRaisesRegex(DeploymentError, 'invalid_cutover_budget'):
                 transport.SshHost().cutover({}, seconds=seconds)
 
+    def test_recovery_waits_for_remote_deadline_independently_of_ssh(self):
+        with patch.object(transport, 'command', return_value='{"ok":true,"result":{"recovered":true}}') as command:
+            transport.SshHost().recover({'source': 'synthetic'})
+        argv = command.call_args.args[0]
+        budget = transport.FORWARD_TIMEOUT_SECONDS
+        self.assertEqual(shlex.split(argv[-1])[:5], [
+            '/usr/bin/timeout', '--preserve-status', '--signal=TERM', '--kill-after=5s', f'{budget}s'
+        ])
+        self.assertEqual(command.call_args.kwargs['timeout'], budget + transport.CUTOVER_RESPONSE_GRACE_SECONDS)
+
     def test_upload_retries_remote_operation_busy(self):
         host = transport.SshHost()
         host._upload_once = Mock(
