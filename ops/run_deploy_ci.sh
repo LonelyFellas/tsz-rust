@@ -17,6 +17,19 @@ for retry in 1 2; do
   if [[ "$status" -eq 0 ]]; then
     exit 0
   fi
+  if [[ -f "$directory/plan.json" && -f "$directory/result.json" ]] &&
+    python3 -c 'import json,sys; sys.exit(not (json.load(open(sys.argv[1])).get("overlap_from") and json.load(open(sys.argv[2])).get("status") == "manual_required"))'       "$directory/plan.json" "$directory/result.json"; then
+    for delay in 5 15 30; do
+      sleep "$delay"
+      if python3 -u ops/deploy_ci.py resume         --sha "$DEPLOY_SHA" --run-id "$DEPLOY_CI_RUN" --attempt "$DEPLOY_CI_ATTEMPT"         --directory "$directory" "$@" 2>&1 | tee -a "$root/controller-$retry.log"; then
+        exit 0
+      fi
+      if ! python3 -c 'import json,sys; sys.exit(json.load(open(sys.argv[1])).get("status") != "manual_required")' "$directory/result.json"; then
+        break
+      fi
+    done
+    exit "$status"
+  fi
   recovery_error=""
   failed_stage=""
   if [[ -f "$directory/result.json" ]]; then

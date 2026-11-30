@@ -108,6 +108,18 @@ def write_status(path, value):
         os.close(descriptor)
 
 
+def api_service_unit(include=Path("/etc/nginx/tsz-api-upstream.inc")):
+    try:
+        upstream = include.read_text()
+    except FileNotFoundError:
+        return "tsz-rust.service"
+    if upstream == "proxy_pass http://127.0.0.1:8383;\n":
+        return "tsz-rust.service"
+    if upstream == "proxy_pass http://127.0.0.1:18384;\n":
+        return "tsz-rust-slot.service"
+    raise BackupError("invalid_api_upstream")
+
+
 def backup(config, *, environment=None):
     if config.get("environment") != "tshb-test":
         raise BackupError("invalid_backup_environment")
@@ -130,7 +142,7 @@ def backup(config, *, environment=None):
             if callable(environment):
                 environment = environment()
             if environment is None:
-                pid = command(["systemctl", "show", "tsz-rust", "-p", "MainPID", "--value"]).decode().strip()
+                pid = command(["systemctl", "show", api_service_unit(), "-p", "MainPID", "--value"]).decode().strip()
                 if not pid.isdigit() or int(pid) <= 0:
                     raise BackupError("service_not_running")
                 values = Path("/proc", pid, "environ").read_bytes().split(b"\0")
@@ -206,9 +218,14 @@ def main():
     signal.signal(signal.SIGTERM, interrupted)
     signal.signal(signal.SIGINT, interrupted)
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("command", choices=("run", "status"))
-    parser.add_argument("--config", type=Path, required=True)
+    parser.add_argument("command", choices=("run", "status", "api-slot-version"))
+    parser.add_argument("--config", type=Path)
     args = parser.parse_args()
+    if args.command == "api-slot-version":
+        print("1")
+        return 0
+    if args.config is None:
+        parser.error("--config is required")
     try:
         config = json.loads(args.config.read_text())
         result = backup(config) if args.command == "run" else inspect_status(config["directory"])

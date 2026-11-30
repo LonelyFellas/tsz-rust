@@ -19,7 +19,7 @@ import threading
 import uuid
 
 from artifact_test_runtime import VerificationError, digest
-from deployment_host import AFTER_CUTOVER, BEFORE_CUTOVER, CUTOVER_STEPS, STEPS
+from deployment_host import AFTER_CUTOVER, BEFORE_CUTOVER, CUTOVER_STEPS, OVERLAP_STEPS, STEPS
 from deployment_manifest import ManifestError, validate_manifest
 from release_artifact_manifest import verify_manifest
 from release_artifact_smoke import verify_artifact_record
@@ -33,7 +33,7 @@ FORWARD_TIMEOUT_SECONDS = 15 * 60
 FORWARD_ACTIONS = (*BEFORE_CUTOVER, "cutover", *AFTER_CUTOVER)
 TERMINAL = {"accepted", "recovered", "blocked"}
 TOOL_FILES = ("deploy_test.py", "deployment_transport.py", "deployment_host.py", "deployment_business_smoke.py",
-              "deployment_manifest.py", "deployment_auth_smoke.py", "deployed_baseline.py",
+              "deployment_manifest.py", "deployment_auth_smoke.py", "deployment_slots.py", "deployed_baseline.py",
               "release_artifact_manifest.py", "release_artifact_smoke.py", "migration_compatibility.py",
               "artifact_test_runtime.py", "ci_fingerprint.py", "postgresql_backup_job.py")
 
@@ -128,6 +128,12 @@ def check_plan(plan):
         raise DeploymentError("baseline_version_mismatch")
     if plan["migration"]["candidate_version"] < plan["migration"]["baseline_version"]:
         raise DeploymentError("candidate_schema_older_than_baseline")
+    if plan.get("overlap_from") is not None and (
+        plan["overlap_from"] != baseline["deployment_manifest"]["source"]["git_sha"]
+        or plan["migration"]["versions"]
+        or plan["migration"]["candidate_version"] != plan["migration"]["baseline_version"]
+    ):
+        raise DeploymentError("overlap_requires_exact_compatible_baseline_and_no_migrations")
     if plan["migration"]["candidate_version"] != plan["migration"]["baseline_version"]:
         evidence = json.loads(Path(plan["migration_receipt_path"]).read_text())
         policy = plan.get("recovery_policy") or {}
@@ -166,7 +172,7 @@ def check_plan(plan):
     return manifest
 
 
-def build_plan(bundle, gate, host, *, recovery_policy=None):
+def build_plan(bundle, gate, host, *, recovery_policy=None, overlap_from=None):
     """Bundle contains downloaded files only. Gate and host perform fresh read-only queries."""
     folder = Path(bundle).resolve()
     manifest_path = folder / "tsz-rust.manifest.json"
@@ -198,6 +204,8 @@ def build_plan(bundle, gate, host, *, recovery_policy=None):
         "migration_receipt_path": str(folder / "migration-receipt.json"),
         "recovery_policy": recovery_policy,
     }
+    if overlap_from is not None:
+        plan["overlap_from"] = overlap_from
     check_plan(plan)
     with measured_phase("github_gate", timings):
         gate.check(plan)
@@ -299,7 +307,7 @@ class Controller:
             raise DeploymentError("state_plan_mismatch")
         if state["plan"].get("tools") != tools_identity():
             raise DeploymentError("recovery_tools_changed")
-        if state["phase"] not in {*STEPS, "preflight", "locked", "recovering", "recovered", "accepted", "manual_required", "blocked"}:
+        if state["phase"] not in {*STEPS, *OVERLAP_STEPS, "preflight", "locked", "recovering", "recovered", "accepted", "manual_required", "blocked"}:
             raise DeploymentError("unknown_state_phase")
 
     def forward(self, state):
@@ -318,7 +326,8 @@ class Controller:
             self.host.acquire(plan)
             state.update(phase="locked", pending=None)
             self.save(state, "locked")
-            for step in FORWARD_ACTIONS:
+            forward_actions = (*BEFORE_CUTOVER, "cutover", "unlock") if plan.get("overlap_from") else FORWARD_ACTIONS
+            for step in forward_actions:
                 if time.monotonic() >= deadline:
                     raise DeploymentError("deployment_deadline_exceeded")
                 if step == "cutover":
@@ -334,12 +343,7 @@ class Controller:
                 self.save(state, "intent")
                 with measured_phase(step, timings):
                     if step == "cutover":
-                        progress = self.host.cutover(plan, seconds=seconds)
-                        if (progress.get("completed") != list(BEFORE_CUTOVER + CUTOVER_STEPS)
-                                or progress["pending"] is not None):
-                            raise DeploymentError("remote_cutover_incomplete")
-                        state["remote_progress"] = progress
-                        state["completed"].extend(CUTOVER_STEPS)
+                        self.cutover(state, seconds=seconds)
                     else:
                         self.host.action(step, plan)
                         state["completed"].append(step)
@@ -356,6 +360,31 @@ class Controller:
             return self.recover(state)
         return state
 
+    def cutover(self, state, *, seconds):
+        plan = state["plan"]
+        cutover_steps = OVERLAP_STEPS if plan.get("overlap_from") else CUTOVER_STEPS
+        progress = self.host.cutover(plan, seconds=seconds)
+        completed = list(BEFORE_CUTOVER + cutover_steps)
+        if progress.get("completed") != completed or progress["pending"] is not None:
+            raise DeploymentError("remote_cutover_incomplete")
+        state["remote_progress"] = progress
+        state["completed"] = completed
+
+    def resume_overlap(self, state, observed):
+        cutover = observed.get("cutover") or {}
+        failure = cutover.get("failure", {})
+        retiring = cutover.get("retirement_started")
+        retryable = failure.get("stage") in {
+            "deployment_deadline_exceeded", "api_drain_timeout", "api_worker_drain_timeout",
+        }
+        if cutover.get("rollback_started") or (failure and not retiring and not retryable):
+            self.host.recover(state["plan"])
+            state.update(status="recovered", phase="recovered", pending=None)
+            return
+        self.cutover(state, seconds=FORWARD_TIMEOUT_SECONDS)
+        self.host.finish_unlock(state["plan"])
+        state.update(status="accepted", phase="accepted", pending=None)
+
     def recover(self, state):
         plan = state["plan"]
         try:
@@ -363,7 +392,7 @@ class Controller:
             if observed.get("owner") not in (None, state["deployment_id"]):
                 raise DeploymentError("remote_owner_mismatch")
             if "completed" in observed:
-                state["remote_progress"] = {key: observed[key] for key in ("pending", "completed", "cutover")
+                state["remote_progress"] = {key: observed[key] for key in ("pending", "completed", "cutover", "live_slots", "live_slots_error")
                                             if key in observed}
             if observed.get("recovered"):
                 if not observed.get("recovery_matches"):
@@ -381,8 +410,11 @@ class Controller:
             else:
                 state.update(phase="recovering", status="recovering")
                 self.save(state, "recovery_intent")
-                self.host.recover(plan)
-                state.update(status="recovered", phase="recovered", pending=None)
+                if plan.get("overlap_from"):
+                    self.resume_overlap(state, observed)
+                else:
+                    self.host.recover(plan)
+                    state.update(status="recovered", phase="recovered", pending=None)
             self.save(state, state["status"])
             self.active(state["deployment_id"], False)
         except (DeploymentError, OSError, ValueError, KeyError) as error:
@@ -432,6 +464,7 @@ def main():
     plan.add_argument("--bundle", type=Path, required=True)
     plan.add_argument("--output", type=Path, required=True)
     plan.add_argument("--recovery-policy", type=Path)
+    plan.add_argument("--overlap-from", metavar="VERIFIED_BASELINE_SHA")
     apply = commands.add_parser("apply")
     apply.add_argument("--plan", type=Path, required=True)
     for name in ("status", "resume"):
@@ -446,7 +479,8 @@ def main():
             if args.output.exists():
                 raise DeploymentError("plan_already_exists")
             result = build_plan(args.bundle, controller.gate, controller.host,
-                                recovery_policy=json.loads(args.recovery_policy.read_text()) if args.recovery_policy else None)
+                                recovery_policy=json.loads(args.recovery_policy.read_text()) if args.recovery_policy else None,
+                                overlap_from=args.overlap_from)
             atomic_json(args.output, result)
             print(json.dumps({"status": "planned", "deployment_id": result["deployment_id"], "remote_written": False}))
         elif args.command == "status":

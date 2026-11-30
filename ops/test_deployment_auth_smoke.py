@@ -276,12 +276,15 @@ class DeploymentAuthSmokeTests(unittest.TestCase):
                     self.smoke.check_formal(expected)
 
     def test_formal_mode_requires_lock_and_rechecks_process_after_https_chain(self):
+        import deployment_slots as slots
+
         output = io.StringIO()
         owner = "11111111-1111-4111-8111-111111111111"
         with mock.patch.object(self.smoke.sys, "argv", [str(SCRIPT), "--mode", "formal", "--owner", owner, "--expected-digest", "a"*64]), \
              mock.patch.object(self.smoke.sys, "stdin", io.StringIO('{"identifier":"fixture","password":"secret"}')), \
              mock.patch.object(pathlib.Path, "exists", return_value=True), \
              mock.patch.object(pathlib.Path, "read_text", return_value=owner), \
+             mock.patch.object(slots, "configured_slot", return_value=slots.LEGACY), \
              mock.patch.object(self.smoke, "check_formal", return_value=123) as check, \
              mock.patch.object(self.smoke, "run_smoke") as chain, contextlib.redirect_stdout(output):
             self.assertEqual(self.smoke.main(), 0)

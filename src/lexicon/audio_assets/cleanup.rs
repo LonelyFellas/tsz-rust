@@ -27,14 +27,20 @@ const DELETE_TIMEOUT: Duration = Duration::from_secs(30);
 /// `ObjectStore` 没有 `list`（`docs/object-storage-design.md` §4），`assets/` 前缀又不能挂
 /// 按年龄回收的生命周期规则（那会误删正式资产），于是它成为永久且不可发现的垃圾。
 /// 反过来先删对象、行没删掉，下一轮会重来一次：`delete` 是幂等的，重复删只是一次 no-op。
-pub fn run_worker(pool: PgPool, storage: Option<Arc<dyn ObjectStore>>) {
+pub(crate) fn run_worker(
+    pool: PgPool,
+    storage: Option<Arc<dyn ObjectStore>>,
+    workers: &mut crate::deployment_workers::Workers,
+) {
     let Some(storage) = storage else {
         // 没配 audio 空间的环境根本不会产生资产，跑这个 worker 只是白占一个任务。
         return;
     };
-    crate::safe_log::spawn_worker("lexicon/audio_assets/cleanup", async move {
-        loop {
-            match reclaim_once(&pool, &storage).await {
+    workers.spawn("lexicon/audio_assets/cleanup", |mut stop| async move {
+        let mut delay = std::time::Duration::ZERO;
+        while crate::deployment_workers::next(&mut stop, tokio::time::sleep(delay)).await {
+            delay = INTERVAL;
+            match reclaim_until_shutdown(&pool, &storage, || *stop.borrow()).await {
                 Ok(0) => {}
                 Ok(deleted) => tracing::info!(deleted, "audio assets reclaimed"),
                 Err(error) => tracing::error!(
@@ -43,7 +49,6 @@ pub fn run_worker(pool: PgPool, storage: Option<Arc<dyn ObjectStore>>) {
                     "audio asset cleanup failed"
                 ),
             }
-            tokio::time::sleep(INTERVAL).await;
         }
     });
 }
@@ -60,11 +65,22 @@ pub async fn reclaim_once(
     pool: &PgPool,
     storage: &Arc<dyn ObjectStore>,
 ) -> Result<usize, sqlx::Error> {
+    reclaim_until_shutdown(pool, storage, || false).await
+}
+
+async fn reclaim_until_shutdown(
+    pool: &PgPool,
+    storage: &Arc<dyn ObjectStore>,
+    shutting_down: impl Fn() -> bool,
+) -> Result<usize, sqlx::Error> {
     let mut deleted = 0;
     // 删不掉的行会被 rollback 放回候选集，不记下来就会在同一轮里被反复选中，
     // 一个坏对象足以把这一轮的名额全部耗光、挡住其余资产的回收。
     let mut skipped: Vec<Uuid> = Vec::new();
     for _ in 0..BATCH {
+        if shutting_down() {
+            break;
+        }
         let mut tx = pool.begin().await?;
         let row = sqlx::query(
             r#"

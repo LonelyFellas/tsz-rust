@@ -21,6 +21,7 @@ ACCEPTED_AT_RE = re.compile(
 )
 EXPECTED_REPOSITORY = "LonelyFellas/tsz-rust"
 EXPECTED_ARTIFACT_PATH = "/opt/tsz-rust/target/release/tsz-rust"
+SECONDARY_ARTIFACT_PATH = "/opt/tsz-rust/slots/18384/tsz-rust"
 
 
 class ManifestError(ValueError):
@@ -119,7 +120,7 @@ def validate_manifest(manifest: Any) -> dict[str, Any]:
     )
     if artifact["kind"] != "file":
         raise ManifestError("artifact.kind must be file")
-    if artifact["path"] != EXPECTED_ARTIFACT_PATH:
+    if artifact["path"] not in (EXPECTED_ARTIFACT_PATH, SECONDARY_ARTIFACT_PATH):
         raise ManifestError("artifact.path does not match api")
     if not isinstance(artifact["sha256"], str) or not SHA256_RE.fullmatch(
         artifact["sha256"]

@@ -316,7 +316,15 @@ def deploy(repo, host, sha, run_id, attempt, directory):
     candidate = repo.candidate(sha, run_id, attempt)
     if candidate["status"] != "current":
         return candidate
-    plan = build_plan(bundle, repo, host, recovery_policy={"kind": "forward_only"})
+    options = {"recovery_policy": {"kind": "forward_only"}}
+    overlap = os.environ.get("TSZ_TEST_API_OVERLAP_PAIR", "")
+    if overlap:
+        require(re.fullmatch(r"[0-9a-f]{40}:[0-9a-f]{40}", overlap), "invalid_api_overlap_pair")
+        declared_baseline, declared_candidate = overlap.split(":")
+        if declared_candidate == sha:
+            require(declared_baseline == accepted_sha, "api_overlap_baseline_changed")
+            options["overlap_from"] = declared_baseline
+    plan = build_plan(bundle, repo, host, **options)
     atomic_json(Path(directory) / "plan.json", plan)
     controller = Controller(Path(directory) / "state", repo, host)
     result = controller.apply(plan)
@@ -349,7 +357,7 @@ def main(argv=None):
     signal.signal(signal.SIGTERM, interrupted)
     signal.signal(signal.SIGINT, interrupted)
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("command", choices=("check", "deploy"))
+    parser.add_argument("command", choices=("check", "deploy", "resume"))
     parser.add_argument("--sha", required=True)
     parser.add_argument("--run-id", required=True, type=int)
     parser.add_argument("--attempt", required=True, type=int)
@@ -363,7 +371,19 @@ def main(argv=None):
             result = repo.candidate(args.sha, args.run_id, args.attempt)
         else:
             host = SshHost(artifact_pull=repo.artifact_pull if args.pull_from_github else None)
-            result = deploy(repo, host, args.sha, args.run_id, args.attempt, args.directory)
+            if args.command == "resume":
+                plan = json.loads((args.directory / "plan.json").read_text())
+                require(plan.get("overlap_from") and plan["source"]["git_sha"] == args.sha
+                        and plan["ci"]["run_id"] == args.run_id
+                        and plan["ci"]["verification_attempt"] == args.attempt, "resume_ci_identity_mismatch")
+                controller = Controller(args.directory / "state", repo, host)
+                current = controller.resume(plan["deployment_id"])
+                result = {"status": current["status"], "candidate_sha": args.sha, "deployment_id": plan["deployment_id"],
+                          "accepted_sha": args.sha if current["status"] == "accepted" else None,
+                          "failed_stage": current.get("failed_stage"), "recovery_error": current.get("recovery_error"),
+                          "server_build": 0}
+            else:
+                result = deploy(repo, host, args.sha, args.run_id, args.attempt, args.directory)
     except (DeploymentError, VerificationError, ArtifactManifestError, OSError, ValueError, KeyError,
             subprocess.TimeoutExpired, zipfile.BadZipFile) as error:
         result = {"status": "failed", "candidate_sha": args.sha,

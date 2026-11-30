@@ -78,19 +78,19 @@ pub fn exit_on_error(stage: &'static str, result: anyhow::Result<()>) -> std::pr
     }
 }
 
-/// A detached maintenance loop must leave an observable failure if it stops.
-pub fn spawn_worker(
+/// Preserve a worker's panic diagnostics without logging the panic payload.
+pub(crate) async fn supervise_worker(
     name: &'static str,
-    future: impl std::future::Future<Output = ()> + Send + 'static,
+    future: impl std::future::Future<Output = ()>,
 ) {
     use futures_util::FutureExt;
-    tokio::spawn(async move {
-        let panicked = std::panic::AssertUnwindSafe(future)
-            .catch_unwind()
-            .await
-            .is_err();
-        tracing::error!(event = "worker_stopped", worker = name, panicked);
-    });
+    if std::panic::AssertUnwindSafe(future)
+        .catch_unwind()
+        .await
+        .is_err()
+    {
+        tracing::error!(event = "worker_stopped", worker = name, panicked = true);
+    }
 }
 
 #[cfg(test)]
@@ -140,7 +140,9 @@ mod tests {
             "worker" => {
                 let runtime = tokio::runtime::Runtime::new().unwrap();
                 runtime.block_on(async {
-                    spawn_worker("synthetic_worker", async { panic!("{SECRET}") });
+                    tokio::spawn(supervise_worker("synthetic_worker", async {
+                        panic!("{SECRET}")
+                    }));
                     tokio::time::sleep(std::time::Duration::from_millis(50)).await;
                 });
             }

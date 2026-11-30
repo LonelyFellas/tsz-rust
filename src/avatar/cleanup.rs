@@ -90,14 +90,13 @@ async fn retry(pool: &PgPool, task: &CleanupClaim, code: &str) -> Result<(), App
     Ok(())
 }
 
-pub fn run_worker(state: AppState) {
+pub(crate) fn run_worker(state: AppState, workers: &mut crate::deployment_workers::Workers) {
     if store(&state).is_err() {
         return;
     }
-    crate::safe_log::spawn_worker("avatar/cleanup", async move {
+    workers.spawn("avatar/cleanup", |mut stop| async move {
         let mut interval = tokio::time::interval(std::time::Duration::from_secs(60));
-        loop {
-            interval.tick().await;
+        while crate::deployment_workers::next(&mut stop, interval.tick()).await {
             if sweep(&state).await.is_err() {
                 tracing::warn!("avatar cleanup pass failed; will retry");
             }

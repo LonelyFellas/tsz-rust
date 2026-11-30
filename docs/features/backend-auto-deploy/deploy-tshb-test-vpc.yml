@@ -67,6 +67,7 @@ jobs:
         env:
           GH_TOKEN: ${{ secrets.TSHB_TEST_SOURCE_READ_TOKEN }}
           EVIDENCE_PATH: ${{ steps.evidence.outputs.path }}
+          TSZ_TEST_API_OVERLAP_PAIR: ${{ vars.TSZ_TEST_API_OVERLAP_PAIR }}
         run: bash ops/run_deploy_ci.sh "$EVIDENCE_PATH"
 
       - name: Preserve transaction evidence

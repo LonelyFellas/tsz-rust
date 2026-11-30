@@ -115,6 +115,18 @@ class FakeHost:
 
 
 class ControllerTests(unittest.TestCase):
+    def test_overlap_is_bound_to_exact_baseline_and_empty_migration_interval(self):
+        with tempfile.TemporaryDirectory() as directory:
+            plan, _, _ = plan_fixture(Path(directory))
+            plan["overlap_from"] = plan["baseline"]["deployment_manifest"]["source"]["git_sha"]
+            check_plan(plan)
+            for changes in ({"overlap_from": "0" * 40},
+                            {"migration": {**plan["migration"], "versions": [1]}}):
+                with self.subTest(changes=changes), self.assertRaisesRegex(
+                    DeploymentError, "overlap_requires_exact_compatible_baseline_and_no_migrations"
+                ):
+                    check_plan({**plan, **changes})
+
     def test_success_persists_intent_result_and_accepts_only_after_cleanup(self):
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)

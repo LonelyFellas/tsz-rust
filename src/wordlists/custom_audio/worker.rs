@@ -201,10 +201,20 @@ async fn finish(state: &AppState, attempt: &Attempt, success: bool) -> Result<()
 
 /// Bounded batches and durable leases keep interrupted requests recoverable.
 pub async fn sweep(state: &AppState) -> Result<usize, AppError> {
+    sweep_until_shutdown(state, || false).await
+}
+
+async fn sweep_until_shutdown(
+    state: &AppState,
+    shutting_down: impl Fn() -> bool,
+) -> Result<usize, AppError> {
     let candidates: Vec<(Uuid, Uuid, Uuid)> = sqlx::query_as("SELECT id,user_id,wordlist_id FROM wordlist_audio_jobs WHERE state IN ('queued','processing','refunding') AND next_attempt_at<=clock_timestamp() AND (state<>'processing' OR lease_until<=clock_timestamp()) ORDER BY next_attempt_at,id LIMIT 8")
         .fetch_all(&state.pool).await.map_err(AppError::internal)?;
     let mut completed = 0;
     for (id, user, list) in candidates {
+        if shutting_down() {
+            break;
+        }
         match claim(state, id, user, list).await {
             Ok(Some(attempt)) => {
                 let result =
@@ -232,9 +242,19 @@ pub async fn sweep(state: &AppState) -> Result<usize, AppError> {
 }
 
 pub async fn cleanup(state: &AppState) -> Result<(), AppError> {
+    cleanup_until_shutdown(state, || false).await
+}
+
+async fn cleanup_until_shutdown(
+    state: &AppState,
+    shutting_down: impl Fn() -> bool,
+) -> Result<(), AppError> {
     let candidates: Vec<CleanupCandidate> = sqlx::query_as("SELECT o.job_id,o.attempt_token,j.user_id,j.wordlist_id,o.object_key,j.test_run FROM wordlist_audio_objects o JOIN wordlist_audio_jobs j ON j.id=o.job_id WHERE o.cleanup_after<=clock_timestamp() AND NOT (o.attempt_token=j.lease_token AND ((j.state='processing' AND j.lease_until>clock_timestamp()) OR (j.state='ready' AND ((j.is_current AND EXISTS(SELECT 1 FROM wordlist_items i JOIN wordlists w ON w.id=i.wordlist_id WHERE i.wordlist_id=j.wordlist_id AND i.item_id=j.item_id AND btrim(i.custom_word->>'word')=j.word AND (w.deleted_at IS NULL OR EXISTS(SELECT 1 FROM wordlist_library_nodes n WHERE n.wordlist_id=w.id AND n.user_id=j.user_id AND n.space='owned')))) OR EXISTS(SELECT 1 FROM wordlist_audio_review_refs r WHERE r.job_id=j.id))))) ORDER BY o.cleanup_after LIMIT 100")
         .fetch_all(&state.pool).await.map_err(AppError::internal)?;
     for (job, token, user, list, key, run) in candidates {
+        if shutting_down() {
+            break;
+        }
         let mut tx = state.pool.begin().await.map_err(AppError::internal)?;
         lock_owner_list(&mut tx, user, list).await?;
         super::reconcile_in(&mut tx, list).await?;
@@ -267,14 +287,13 @@ pub async fn cleanup(state: &AppState) -> Result<(), AppError> {
     Ok(())
 }
 
-pub fn run_worker(state: AppState) {
+pub(crate) fn run_worker(state: AppState, workers: &mut crate::deployment_workers::Workers) {
     let cleanup_state = state.clone();
-    crate::safe_log::spawn_worker("wordlists/custom_audio_cleanup", async move {
+    workers.spawn("wordlists/custom_audio_cleanup", |mut stop| async move {
         let mut interval = tokio::time::interval(Duration::from_secs(60));
         interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
-        loop {
-            interval.tick().await;
-            if let Err(error) = cleanup(&cleanup_state).await {
+        while crate::deployment_workers::next(&mut stop, interval.tick()).await {
+            if let Err(error) = cleanup_until_shutdown(&cleanup_state, || *stop.borrow()).await {
                 tracing::error!(
                     error_kind = crate::safe_log::error_kind(&error),
                     "custom audio cleanup failed"
@@ -282,12 +301,11 @@ pub fn run_worker(state: AppState) {
             }
         }
     });
-    crate::safe_log::spawn_worker("wordlists/custom_audio", async move {
+    workers.spawn("wordlists/custom_audio", |mut stop| async move {
         let mut interval = tokio::time::interval(Duration::from_secs(3));
         interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
-        loop {
-            interval.tick().await;
-            if let Err(error) = sweep(&state).await {
+        while crate::deployment_workers::next(&mut stop, interval.tick()).await {
+            if let Err(error) = sweep_until_shutdown(&state, || *stop.borrow()).await {
                 tracing::error!(
                     error_kind = crate::safe_log::error_kind(&error),
                     "custom audio worker failed"
