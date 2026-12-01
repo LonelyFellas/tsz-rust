@@ -30,7 +30,7 @@ async fn fixture(state: &AppState, pool: &PgPool, actor: Uuid) -> (String, Value
     assert_eq!(status, StatusCode::OK, "{saved}");
     (path, saved)
 }
-async fn full_call(
+pub(super) async fn full_call(
     state: &AppState,
     actor: Uuid,
     method: &str,
@@ -59,6 +59,9 @@ async fn full_call(
         "levels",
     ] {
         req = req.header(format!("x-tsz-next-{header}"), "v1");
+    }
+    if !path.ends_with("?legacy-links") {
+        req = req.header("x-tsz-next-grammar-form-links", "v1");
     }
     if !path.ends_with("?legacy-questions") {
         req = req.header("x-tsz-next-form-questions", "v1");
@@ -261,6 +264,112 @@ async fn phrase_form_groups_round_trip_and_publish(pool: PgPool) {
     .await;
     assert_eq!(status, StatusCode::OK, "{saved}");
     assert_form_type_in_use(&state, actor, plural_id).await;
+}
+
+#[sqlx::test]
+async fn removed_grammar_variants_lose_current_links_and_keep_publication(pool: PgPool) {
+    let actor = admin(&pool, PUBLISH).await;
+    let state = AppState::for_test(pool.clone());
+    let (_, target) = fixture(&state, &pool, actor).await;
+    let (path, source) = fixture(&state, &pool, actor).await;
+    let mut content = source["draft"].clone();
+    let pos = &target["draft"]["form_editor"]["pos"][0];
+    let form = &pos["forms"][0];
+    let variants: Vec<_> = [("en-GB", "uk"), ("en-US", "us")]
+        .iter()
+        .map(|(locale, dialect)| json!({
+            "id":Uuid::now_v7(), "locale":locale, "content":{"version":2,"text":"centre","annotations":[]},
+            "form_links":[{
+                "id":Uuid::now_v7(),"source_segments":[{"start":0,"end":6,"surface":"centre"}],
+                "target_source":"lexicon_next","target_word_id":target["id"],"target_pos_id":pos["pos_id"],
+                "target_form_id":form["id"],"target_variant_id":form["regional_bindings"][*dialect]["id"],
+                "target_dialect":dialect
+            }]
+        }))
+        .collect();
+    content["grammar_structures"] = json!([{
+        "id":Uuid::now_v7(),"part_of_speech":"noun","sub_pos":content["senses"][0]["sub_pos"],"variants":variants
+    }]);
+    let save = |path, revision, draft| {
+        full_call(
+            &state,
+            actor,
+            "PUT",
+            path,
+            json!({"expected_revision":revision,"draft":draft}),
+        )
+    };
+    let (status, saved) = save(&path, 2, content).await;
+    assert_eq!(status, StatusCode::OK, "{saved}");
+    let preview = checked(&state, actor, &path, 3, 1).await;
+    assert_eq!(preview["can_publish"], true, "{preview}");
+    let (status, published) = full_call(
+        &state,
+        actor,
+        "POST",
+        &format!("{path}/publications"),
+        command(&preview),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{published}");
+    let frozen = &published["snapshot"]["draft"]["grammar_structures"];
+    assert_eq!(frozen, &saved["draft"]["grammar_structures"]);
+
+    let legacy_path = format!("{path}?legacy-links");
+    let (status, legacy) = full_call(&state, actor, "GET", &legacy_path, Value::Null).await;
+    assert_eq!(status, StatusCode::OK);
+    let mut edited = legacy["draft"].clone();
+    let grammar = edited["grammar_structures"][0].clone();
+    assert!(grammar["variants"][0].get("form_links").is_none());
+    edited["grammar_structures"][0]["variants"]
+        .as_array_mut()
+        .unwrap()
+        .remove(0);
+    let (status, result) = save(&legacy_path, 3, edited).await;
+    assert_eq!(status, StatusCode::OK, "{result}");
+    let (_, reopened) = full_call(&state, actor, "GET", &path, Value::Null).await;
+    assert_eq!(
+        reopened["draft"]["grammar_structures"][0]["variants"][0]["form_links"],
+        frozen[0]["variants"][1]["form_links"]
+    );
+    let source_id: Uuid = source["id"].as_str().unwrap().parse().unwrap();
+    let count_current = || {
+        sqlx::query_scalar::<_, i64>(
+            "SELECT count(*) FROM lexicon_next.grammar_form_links WHERE entry_id=$1",
+        )
+        .bind(source_id)
+        .fetch_one(&pool)
+    };
+    assert_eq!(
+        count_current().await.unwrap(),
+        1,
+        "deleting one variant must remove its current link"
+    );
+
+    let mut cleared = reopened["draft"].clone();
+    cleared["grammar_structures"] = json!([]);
+    let (status, result) = save(&path, 4, cleared).await;
+    assert_eq!(status, StatusCode::OK, "{result}");
+    assert_eq!(
+        count_current().await.unwrap(),
+        0,
+        "clearing all grammar must remove the remaining link"
+    );
+    let mut restored = result["draft"].clone();
+    restored["grammar_structures"] = json!([grammar]);
+    let (status, result) = save(&path, 5, restored).await;
+    assert_eq!(status, StatusCode::OK, "{result}");
+    let (_, reopened) = full_call(&state, actor, "GET", &path, Value::Null).await;
+    assert_eq!(reopened["draft"]["grammar_structures"], json!([grammar]));
+    let (_, history) = full_call(
+        &state,
+        actor,
+        "GET",
+        &format!("{path}/publication"),
+        Value::Null,
+    )
+    .await;
+    assert_eq!(history["current"], published);
 }
 
 #[sqlx::test]
@@ -1944,4 +2053,176 @@ async fn republish_requires_new_assessment_and_closed_forms_remain_readable(pool
         .await
         .is_err()
     );
+}
+
+#[sqlx::test]
+async fn rich_text_repair_appends_audited_revision_and_preserves_publication(pool: PgPool) {
+    use tsz_rust::lexicon::rich_text_repair_scan::{apply, dry_run};
+
+    let actor = admin(&pool, PUBLISH).await;
+    let maintenance = admin(&pool, &[]).await;
+    let state = AppState::for_test(pool.clone());
+    let (path, saved) = fixture(&state, &pool, actor).await;
+    let id: Uuid = serde_json::from_value(saved["id"].clone()).unwrap();
+    let taxonomy = equivalent_taxonomy(&pool, "domains", "repair").await;
+    let retained = definition_recording(&pool, actor, "en-GB").await;
+    let mut draft = saved["draft"].clone();
+    let uk = "/form_editor/contents/0/regional_variants/uk";
+    draft.pointer_mut(uk).unwrap()["pronunciations"][0]["audio_assets"] = json!([retained]);
+    draft["senses"][0]["equivalents"][0]["metadata"] =
+        json!({"register_ids":[],"domain_ids":[taxonomy],"commonness":[]});
+    let (status, saved) = full_call(
+        &state,
+        actor,
+        "PUT",
+        &path,
+        json!({
+            "expected_revision":2,"draft":draft, "dialect_changes":[{
+                "sense_id":draft["senses"][0]["id"], "usage":"en-GB", "no_equivalent":true,
+                "note":"已核实"
+            }]
+        }),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{saved}");
+    let removed = definition_recording(&pool, actor, "en-GB").await;
+    let speech = json!({"content":{"version":2,"text":"centre","annotations":[]},"voice_profile":{"voices":[{
+        "voice_id":"legacy","enabled":false,"rate_percent":0,"version_id":Uuid::now_v7(),
+        "version_name":"legacy","locale":"en-GB","audio_asset_id":removed["id"]
+    }]}});
+    sqlx::query("UPDATE lexicon_next.draft_revisions SET document=jsonb_set(document,'{form_editor,contents,0,regional_variants,uk,spelling_speech}',$2) WHERE entry_id=$1 AND revision=3")
+        .bind(id).bind(speech).execute(&pool).await.unwrap();
+    let removed_id: Uuid = serde_json::from_value(removed["id"].clone()).unwrap();
+    sqlx::query("INSERT INTO lexicon_next.audio_asset_references(entry_id,asset_id) VALUES($1,$2)")
+        .bind(id)
+        .bind(removed_id)
+        .execute(&pool)
+        .await
+        .unwrap();
+    let preview = checked(&state, actor, &path, 3, 1).await;
+    assert_eq!(preview["can_publish"], true, "{preview}");
+    let (status, published) = full_call(
+        &state,
+        actor,
+        "POST",
+        &format!("{path}/publications"),
+        command(&preview),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{published}");
+
+    // Current publish validation rejects stale speech. Simulate a previously published
+    // revision by changing just this stored field after the real publication has frozen it.
+    let old: Value = sqlx::query_scalar(
+        "UPDATE lexicon_next.draft_revisions SET document=jsonb_set(document,'{form_editor,contents,0,regional_variants,uk,spelling_speech,content,text}',to_jsonb('wrong'::text)) WHERE entry_id=$1 AND revision=3 RETURNING document"
+    ).bind(id).fetch_one(&pool).await.unwrap();
+    let scope = format!("{path}/publication");
+    let (_, before) = full_call(&state, actor, "GET", &scope, Value::Null).await;
+    assert_eq!(before["has_unpublished_changes"], false);
+
+    let scan = dry_run(&pool).await.unwrap();
+    assert_eq!(scan.affected, 1, "{scan:?}");
+    assert!(
+        apply(&pool, "wrong-manifest", Some(maintenance))
+            .await
+            .unwrap_err()
+            .to_string()
+            .contains("manifest_mismatch")
+    );
+    assert!(
+        apply(&pool, &scan.manifest_digest, None)
+            .await
+            .unwrap_err()
+            .to_string()
+            .contains("MIGRATION_ADMIN_ID")
+    );
+    let applied = apply(&pool, &scan.manifest_digest, Some(maintenance))
+        .await
+        .unwrap();
+    assert_eq!(applied.applied, 1);
+
+    let (status, reopened) = full_call(&state, actor, "GET", &path, Value::Null).await;
+    assert_eq!(status, StatusCode::OK, "{reopened}");
+    assert_eq!(reopened["revision"], 4);
+    assert_eq!(reopened["dialect_senses"], saved["dialect_senses"]);
+    assert_eq!(
+        reopened["draft"].pointer(uk).unwrap()["spelling_speech"]["content"]["text"],
+        "centre"
+    );
+    let (status, after) = full_call(&state, actor, "GET", &scope, Value::Null).await;
+    assert_eq!(status, StatusCode::OK, "{after}");
+    assert_eq!(after["has_unpublished_changes"], true);
+    assert_eq!(after["current"], published);
+    let (status, conflict) = full_call(
+        &state,
+        actor,
+        "PUT",
+        &path,
+        json!({"expected_revision":3,"draft":old}),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CONFLICT, "{conflict}");
+    assert_eq!(conflict["code"], "revision_conflict");
+    let previous: Value = sqlx::query_scalar(
+        "SELECT document FROM lexicon_next.draft_revisions WHERE entry_id=$1 AND revision=3",
+    )
+    .bind(id)
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    assert_eq!(previous, old);
+    let recorded: Uuid = sqlx::query_scalar(
+        "SELECT actor_id FROM lexicon_next.draft_revisions WHERE entry_id=$1 AND revision=4",
+    )
+    .bind(id)
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    assert_eq!(recorded, maintenance);
+    let refs: Vec<i64> = sqlx::query_scalar("SELECT revision FROM lexicon_next.equivalent_taxonomy_refs WHERE entry_id=$1 AND taxonomy_id=$2 ORDER BY revision")
+        .bind(id).bind(taxonomy).fetch_all(&pool).await.unwrap();
+    assert_eq!(refs, [3, 4]);
+    let current_assets: Vec<Uuid> = sqlx::query_scalar(
+        "SELECT asset_id FROM lexicon_next.audio_asset_references WHERE entry_id=$1",
+    )
+    .bind(id)
+    .fetch_all(&pool)
+    .await
+    .unwrap();
+    let retained_id: Uuid = serde_json::from_value(retained["id"].clone()).unwrap();
+    assert_eq!(current_assets, [retained_id]);
+    let published_assets: Vec<Uuid> = sqlx::query_scalar(
+        "SELECT asset_id FROM lexicon_next.publication_audio_references WHERE resource_id=$1",
+    )
+    .bind(id)
+    .fetch_all(&pool)
+    .await
+    .unwrap();
+    assert_eq!(
+        std::collections::HashSet::from_iter(published_assets),
+        std::collections::HashSet::from([retained_id, removed_id])
+    );
+
+    assert!(
+        apply(&pool, &scan.manifest_digest, Some(maintenance))
+            .await
+            .unwrap_err()
+            .to_string()
+            .contains("manifest_mismatch")
+    );
+    let clean = dry_run(&pool).await.unwrap();
+    assert_eq!(
+        apply(&pool, &clean.manifest_digest, None)
+            .await
+            .unwrap()
+            .applied,
+        0
+    );
+    let revisions: i64 =
+        sqlx::query_scalar("SELECT count(*) FROM lexicon_next.draft_revisions WHERE entry_id=$1")
+            .bind(id)
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+    assert_eq!(revisions, 4);
 }

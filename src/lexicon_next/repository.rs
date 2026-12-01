@@ -51,7 +51,7 @@ impl EntryRow {
 }
 const SELECT_ENTRY: &str = "SELECT e.id,e.target_language,e.medium_locale,e.kind,e.owner_id,e.revision,e.updated_at,e.creation_detection,r.document FROM lexicon_next.entries e JOIN lexicon_next.draft_revisions r ON r.entry_id=e.id AND r.revision=e.revision WHERE e.id=$1";
 
-pub(super) async fn lock_list_writers(conn: &mut PgConnection) -> Result<(), AppError> {
+pub(crate) async fn lock_list_writers(conn: &mut PgConnection) -> Result<(), AppError> {
     sqlx::query("SELECT pg_advisory_xact_lock(hashtextextended('lexicon_next.list-writer',0))")
         .execute(conn)
         .await
@@ -75,11 +75,7 @@ pub async fn list(pool: &PgPool, query: NextListQuery) -> Result<NextEntryList, 
     super::workspace::validate(&query)?;
     let page = query.page.unwrap_or(1);
     let size = query.page_size.unwrap_or(20);
-    let mut tx = pool.begin().await.map_err(AppError::internal)?;
-    sqlx::query("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ READ ONLY")
-        .execute(&mut *tx)
-        .await
-        .map_err(AppError::internal)?;
+    let mut tx = read_snapshot(pool).await?;
     let mut count = sqlx::QueryBuilder::new("SELECT count(*) FROM lexicon_next.entries e");
     super::workspace::filter(&mut count, &query);
     let total = count
@@ -105,18 +101,14 @@ pub async fn list(pool: &PgPool, query: NextListQuery) -> Result<NextEntryList, 
     })
 }
 
-pub async fn get(pool: &PgPool, id: Uuid) -> Result<NextEntry, AppError> {
-    let mut conn = pool.acquire().await.map_err(AppError::internal)?;
-    let mut entry = sqlx::query_as::<_, EntryRow>(SELECT_ENTRY)
-        .bind(id)
-        .fetch_optional(&mut *conn)
+pub(super) async fn read_snapshot(
+    pool: &PgPool,
+) -> Result<sqlx::Transaction<'static, sqlx::Postgres>, AppError> {
+    pool.begin_with("BEGIN ISOLATION LEVEL REPEATABLE READ READ ONLY")
         .await
-        .map_err(AppError::internal)?
-        .ok_or_else(|| AppError::not_found("lexicon-next entry not found"))?
-        .entry()?;
-    super::grammar::hydrate(&mut conn, id, &mut entry.draft).await?;
-    Ok(entry)
+        .map_err(AppError::internal)
 }
+
 pub(super) async fn get_on(conn: &mut PgConnection, id: Uuid) -> Result<NextEntry, AppError> {
     let mut entry = sqlx::query_as::<_, EntryRow>(SELECT_ENTRY)
         .bind(id)

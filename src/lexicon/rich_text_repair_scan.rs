@@ -37,6 +37,7 @@ struct Candidate {
     source: &'static str,
     entry_id: Uuid,
     node_id: Option<Uuid>,
+    base_revision: Option<i64>,
     old: Value,
     new: Value,
     counts: RepairCounts,
@@ -60,6 +61,8 @@ struct CandidateManifest {
     source: String,
     entry_id: Uuid,
     node_id: Option<Uuid>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    base_revision: Option<i64>,
     old_digest: String,
     new_digest: String,
     counts: RepairCounts,
@@ -73,6 +76,7 @@ fn candidate_manifest(candidates: &[Candidate]) -> anyhow::Result<Vec<CandidateM
                 source: candidate.source.to_owned(),
                 entry_id: candidate.entry_id,
                 node_id: candidate.node_id,
+                base_revision: candidate.base_revision,
                 old_digest: digest_bytes(&candidate.old)?,
                 new_digest: digest_bytes(&candidate.new)?,
                 counts: candidate.counts.clone(),
@@ -158,10 +162,47 @@ async fn remove_v3_removed_audio_refs(
     Ok(())
 }
 
-async fn remove_next_removed_audio_refs(
+async fn append_next_repair(
     tx: &mut Transaction<'_, Postgres>,
     candidate: &Candidate,
+    revision: i64,
+    actor: Uuid,
 ) -> anyhow::Result<()> {
+    // Only form-editor rich text and its audio bindings change. The previous
+    // revision remains the source of the dialect bindings and taxonomy dependencies.
+    let next: i64 = sqlx::query_scalar(
+        r#"INSERT INTO lexicon_next.draft_revisions(entry_id,revision,actor_id,document,dialect_senses)
+           SELECT e.id,e.revision+1,$4,$5,r.dialect_senses
+           FROM lexicon_next.entries e
+           JOIN lexicon_next.draft_revisions r ON (r.entry_id,r.revision)=(e.id,e.revision)
+           WHERE e.id=$1 AND e.revision=$2 AND r.document=$3
+           RETURNING revision"#,
+    )
+    .bind(candidate.entry_id)
+    .bind(revision)
+    .bind(&candidate.old)
+    .bind(actor)
+    .bind(&candidate.new)
+    .fetch_optional(&mut **tx)
+    .await?
+    .with_context(|| format!("rich_text_repair_candidate_changed:{}:{}", candidate.source, candidate.entry_id))?;
+    sqlx::query(
+        r#"INSERT INTO lexicon_next.equivalent_taxonomy_refs(entry_id,revision,taxonomy_id)
+           SELECT entry_id,$3,taxonomy_id FROM lexicon_next.equivalent_taxonomy_refs
+           WHERE entry_id=$1 AND revision=$2"#,
+    )
+    .bind(candidate.entry_id)
+    .bind(revision)
+    .bind(next)
+    .execute(&mut **tx)
+    .await?;
+    sqlx::query(
+        "UPDATE lexicon_next.entries SET revision=$2,updated_at=clock_timestamp() WHERE id=$1",
+    )
+    .bind(candidate.entry_id)
+    .bind(next)
+    .execute(&mut **tx)
+    .await?;
     let old_ids = audio_asset_ids(&candidate.old);
     let new_ids = audio_asset_ids(&candidate.new);
     let removed = old_ids.difference(&new_ids).copied().collect::<Vec<_>>();
@@ -219,6 +260,7 @@ async fn candidates(
             source: "lexicon.v3_form_contents",
             entry_id,
             node_id: Some(content_id),
+            base_revision: None,
             old,
             new: serde_json::to_value(content)?,
             counts,
@@ -252,15 +294,16 @@ async fn candidates(
             source: "lexicon.entry_editor_projection",
             entry_id,
             node_id: None,
+            base_revision: None,
             old,
             new: serde_json::to_value(representation)?,
             counts,
         });
     }
 
-    let rows = sqlx::query_as::<_, (Uuid, Value)>(
+    let rows = sqlx::query_as::<_, (Uuid, i64, Value)>(
         r#"
-        SELECT entries.id, revisions.document
+        SELECT entries.id, entries.revision, revisions.document
         FROM lexicon_next.entries entries
         JOIN lexicon_next.draft_revisions revisions
           ON revisions.entry_id = entries.id
@@ -270,7 +313,7 @@ async fn candidates(
     )
     .fetch_all(&mut **tx)
     .await?;
-    for (entry_id, old) in rows {
+    for (entry_id, revision, old) in rows {
         let mut draft: NextDraft = match deserialize_legacy_compatible(old.clone()) {
             Ok(value) => value,
             Err(error) => {
@@ -290,12 +333,15 @@ async fn candidates(
         if counts.total() == 0 {
             continue;
         }
+        let mut new = old.clone();
+        new["form_editor"] = serde_json::to_value(editor)?;
         candidates.push(Candidate {
             source: "lexicon_next.draft_revisions",
             entry_id,
             node_id: None,
+            base_revision: Some(revision),
             old,
-            new: serde_json::to_value(draft)?,
+            new,
             counts,
         });
     }
@@ -304,19 +350,35 @@ async fn candidates(
 }
 
 pub async fn dry_run(pool: &PgPool) -> anyhow::Result<RepairScanReport> {
-    run(pool, None).await
+    run(pool, None, None).await
 }
 
 pub async fn apply(
     pool: &PgPool,
     expected_manifest_digest: &str,
+    maintenance_admin: Option<Uuid>,
 ) -> anyhow::Result<RepairScanReport> {
-    run(pool, Some(expected_manifest_digest)).await
+    run(pool, Some(expected_manifest_digest), maintenance_admin).await
+}
+
+/// Both maintenance CLI entry points use the same manifest and operator inputs.
+pub async fn apply_from_env(pool: &PgPool) -> anyhow::Result<RepairScanReport> {
+    let digest = std::env::var("MIGRATION_MANIFEST_DIGEST")
+        .context("MIGRATION_MANIFEST_DIGEST is required")?;
+    let actor = match std::env::var("MIGRATION_ADMIN_ID") {
+        Ok(value) => {
+            Some(Uuid::parse_str(&value).context("MIGRATION_ADMIN_ID must be an admin UUID")?)
+        }
+        Err(std::env::VarError::NotPresent) => None,
+        Err(error) => return Err(error.into()),
+    };
+    apply(pool, &digest, actor).await
 }
 
 async fn run(
     pool: &PgPool,
     expected_manifest_digest: Option<&str>,
+    maintenance_admin: Option<Uuid>,
 ) -> anyhow::Result<RepairScanReport> {
     let apply = expected_manifest_digest.is_some();
     let mut tx = pool.begin().await?;
@@ -343,7 +405,17 @@ async fn run(
     }
     let mut applied = 0;
     if apply {
+        if candidates.iter().any(|c| c.base_revision.is_some()) {
+            crate::lexicon_next::lock_list_writers(&mut tx).await?;
+        }
         for candidate in &candidates {
+            if let Some(revision) = candidate.base_revision {
+                let actor = maintenance_admin
+                    .context("MIGRATION_ADMIN_ID is required for lexicon-next draft repairs")?;
+                append_next_repair(&mut tx, candidate, revision, actor).await?;
+                applied += 1;
+                continue;
+            }
             let result = match candidate.source {
                 "lexicon.v3_form_contents" => {
                     sqlx::query(
@@ -366,24 +438,6 @@ async fn run(
                     .execute(&mut *tx)
                     .await?
                 }
-                "lexicon_next.draft_revisions" => {
-                    sqlx::query(
-                        r#"
-                        UPDATE lexicon_next.draft_revisions revisions
-                        SET document=$2
-                        FROM lexicon_next.entries entries
-                        WHERE revisions.entry_id=$1
-                          AND revisions.entry_id=entries.id
-                          AND revisions.revision=entries.revision
-                          AND revisions.document=$3
-                        "#,
-                    )
-                    .bind(candidate.entry_id)
-                    .bind(&candidate.new)
-                    .bind(&candidate.old)
-                    .execute(&mut *tx)
-                    .await?
-                }
                 source => anyhow::bail!("unknown repair source: {source}"),
             };
             ensure!(
@@ -392,14 +446,8 @@ async fn run(
                 candidate.source,
                 candidate.entry_id
             );
-            match candidate.source {
-                "lexicon.entry_editor_projection" => {
-                    remove_v3_removed_audio_refs(&mut tx, candidate).await?;
-                }
-                "lexicon_next.draft_revisions" => {
-                    remove_next_removed_audio_refs(&mut tx, candidate).await?;
-                }
-                _ => {}
+            if candidate.source == "lexicon.entry_editor_projection" {
+                remove_v3_removed_audio_refs(&mut tx, candidate).await?;
             }
             applied += 1;
         }

@@ -8,7 +8,14 @@ use axum::{
 use futures_util::FutureExt;
 use std::{panic::AssertUnwindSafe, time::Duration};
 
-pub async fn boundary(request: Request, next: Next) -> Response {
+// A generation step may use 43 seconds inside the Agent. Bound the preparation,
+// refresh/advance calls and their response bodies together, leaving time for the
+// post-dispatch access and revision checks before the HTTP boundary expires.
+const GENERATION_AGENT_SECONDS: u64 = 50;
+#[derive(Clone, Copy)]
+pub(crate) struct GenerationAgentDeadline(pub tokio::time::Instant);
+
+pub async fn boundary(mut request: Request, next: Next) -> Response {
     let route = request
         .extensions()
         .get::<MatchedPath>()
@@ -16,6 +23,13 @@ pub async fn boundary(request: Request, next: Next) -> Response {
         .unwrap_or("");
     let seconds = if route == "/readyz" {
         4
+    } else if route == "/api/v1/admin/lexicon-next/entries/{id}/generation"
+        && request.method() == axum::http::Method::POST
+    {
+        request.extensions_mut().insert(GenerationAgentDeadline(
+            tokio::time::Instant::now() + Duration::from_secs(GENERATION_AGENT_SECONDS),
+        ));
+        GENERATION_AGENT_SECONDS + 5
     } else if route.contains("/speech/")
         || route.contains("/audio")
         || route.contains("/avatar")

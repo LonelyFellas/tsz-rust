@@ -20,6 +20,7 @@ pub mod publications;
 mod relation_candidates;
 mod relations;
 mod repository;
+pub(crate) use repository::lock_list_writers;
 mod sentence_details;
 mod sentence_drafts;
 pub mod sentence_model;
@@ -352,25 +353,31 @@ pub async fn read(
     ApiPath(id): ApiPath<Uuid>,
     headers: axum::http::HeaderMap,
 ) -> Result<Json<NextEntry>, AppError> {
-    permissions::load(&state, &auth)
-        .await?
-        .require("words.access")?;
-    let mut entry = repository::get(&state.pool, id).await?;
-    if supports_pairs(&headers) {
-        let mut conn = state.pool.acquire().await.map_err(AppError::internal)?;
-        entry.dialect_senses =
-            Some(dialect_pairs::project(&mut conn, id, entry.revision, false).await?);
-    }
-    if supports_sentence_drafts(&headers)
-        && permissions::load(&state, &auth)
-            .await?
-            .has("sentences.access")
-    {
-        let mut conn = state.pool.acquire().await.map_err(AppError::internal)?;
-        entry.sentence_resources = Some(sentence_drafts::resources(&mut conn, &entry.draft).await?);
-    }
+    let access = permissions::load(&state, &auth).await?;
+    access.require("words.access")?;
+    let mut tx = repository::read_snapshot(&state.pool).await?;
+    let mut entry = repository::get_on(&mut tx, id).await?;
+    load_editor_resources(&mut tx, &mut entry, &headers, &access).await?;
+    tx.commit().await.map_err(AppError::internal)?;
     Ok(Json(entry_for_client(entry, &headers)))
 }
+
+async fn load_editor_resources(
+    conn: &mut sqlx::PgConnection,
+    entry: &mut NextEntry,
+    headers: &axum::http::HeaderMap,
+    access: &permissions::AdminAuthorization,
+) -> Result<(), AppError> {
+    if supports_pairs(headers) {
+        entry.dialect_senses =
+            Some(dialect_pairs::project(conn, entry.id, entry.revision, false).await?);
+    }
+    if supports_sentence_drafts(headers) && access.has("sentences.access") {
+        entry.sentence_resources = Some(sentence_drafts::resources(conn, &entry.draft).await?);
+    }
+    Ok(())
+}
+
 #[utoipa::path(put, path="/api/v1/admin/lexicon-next/entries/{id}", tag="admin-lexicon-next", security(("bearer_auth"=[])), params(("X-TSZ-Test-Run"=Option<String>, Header, description="专用测试管理员的独占批次"),("x-tsz-next-component-usages"=Option<String>,Header,description="v1 includes phrase component word links by sense."),("x-tsz-next-form-questions"=Option<String>,Header,description="v1 exposes concrete form question eligibility"),("x-tsz-next-creation-snapshot"=Option<String>,Header,description="v1 negotiates the immutable create-step detection snapshot"),("x-tsz-next-dialect-pairs"=Option<String>,Header,description="v1: reciprocal sense pairs and atomic dialect_changes"),("x-tsz-next-relations"=Option<String>, Header, description="v1 negotiates V1 relation editing; omission hides and preserves relations on existing senses."), ("x-tsz-next-sentence-drafts"=Option<String>, Header, description="v1 negotiates inline sentence drafts: optional sentence_resources and atomic sentence_changes saved with the complete word draft. Requires sentences/details v1."),("x-tsz-next-definitions"=Option<String>, Header, description="v1 negotiates definition_details: per-definition level, explicit unbound grammar, English rich content and audio. Omission returns legacy fields and preserves hidden metadata by stable ID on save."), ("id"=Uuid, Path)), request_body=SaveNextDraft, responses((status=200, body=NextEntry), (status=401), (status=403), (status=404), (status=409, description="Draft conflict, including stable_node_id_changed and entry_archived. For revision_conflict, field expected_revision identifies a stale entry revision, and meta.code speech_recommendation_changed means voice recommendations must be resolved and audio regenerated."), (status=422)))]
 pub async fn save(
     State(state): State<AppState>,
@@ -492,7 +499,7 @@ pub async fn save(
         &headers,
     )))
 }
-#[utoipa::path(get, path="/api/v1/admin/lexicon-next/entries/{id}/view", tag="admin-lexicon-next", security(("bearer_auth"=[])), params(("x-tsz-next-component-usages"=Option<String>,Header,description="v1 includes phrase component word links by sense."),("x-tsz-next-dialect-pairs"=Option<String>,Header,description="v1: reciprocal sense pairs in the draft view"),("x-tsz-next-relations"=Option<String>, Header, description="v1 negotiates V1 relation editing; omission hides and preserves relations on existing senses."), ("x-tsz-next-sentence-drafts"=Option<String>, Header, description="v1 negotiates inline sentence drafts: optional sentence_resources and atomic sentence_changes saved with the complete word draft. Requires sentences/details v1."),("x-tsz-next-definitions"=Option<String>, Header, description="v1 negotiates definition_details: per-definition level, explicit unbound grammar, English rich content and audio. Omission returns legacy fields and preserves hidden metadata by stable ID on save."), ("id"=Uuid, Path), NextViewQuery), responses((status=200, body=NextEntryView), (status=401), (status=403), (status=404), (status=422, description="capability_unavailable")))]
+#[utoipa::path(get, path="/api/v1/admin/lexicon-next/entries/{id}/view", tag="admin-lexicon-next", security(("bearer_auth"=[])), params(("x-tsz-next-grammar-form-links"=Option<String>,Header,description="v1 includes grammar form links when grammar is negotiated."),("x-tsz-next-sentence-associations"=Option<String>,Header,description="v1 includes associations within negotiated inline sentence drafts."),("x-tsz-next-component-usages"=Option<String>,Header,description="v1 includes phrase component word links by sense."),("x-tsz-next-dialect-pairs"=Option<String>,Header,description="v1: reciprocal sense pairs in the draft view"),("x-tsz-next-relations"=Option<String>, Header, description="v1 negotiates V1 relation editing; omission hides and preserves relations on existing senses."), ("x-tsz-next-sentence-drafts"=Option<String>, Header, description="v1 negotiates inline sentence drafts: optional sentence_resources and atomic sentence_changes saved with the complete word draft. Requires sentences/details v1."),("x-tsz-next-definitions"=Option<String>, Header, description="v1 negotiates definition_details: per-definition level, explicit unbound grammar, English rich content and audio. Omission returns legacy fields and preserves hidden metadata by stable ID on save."), ("id"=Uuid, Path), NextViewQuery), responses((status=200, body=NextEntryView), (status=401), (status=403), (status=404), (status=422, description="capability_unavailable")))]
 pub async fn view(
     State(state): State<AppState>,
     auth: AdminAuth,
@@ -500,11 +507,11 @@ pub async fn view(
     headers: axum::http::HeaderMap,
     ApiQuery(query): ApiQuery<NextViewQuery>,
 ) -> Result<Json<NextEntryView>, AppError> {
-    permissions::load(&state, &auth)
-        .await?
-        .require("words.access")?;
+    let access = permissions::load(&state, &auth).await?;
+    access.require("words.access")?;
     language::require_medium(&query.medium_locale)?;
-    let entry = repository::get(&state.pool, id).await?;
+    let mut tx = repository::read_snapshot(&state.pool).await?;
+    let mut entry = repository::get_on(&mut tx, id).await?;
     if supports_medium_ownership(&headers)
         && entry.medium_locale.as_deref() != Some(query.medium_locale.as_str())
     {
@@ -513,93 +520,32 @@ pub async fn view(
         ));
     }
     let parents = if supports_grammar(&headers) && entry.draft.grammar_structures.is_some() {
-        let mut conn = state.pool.acquire().await.map_err(AppError::internal)?;
-        grammar::catalog(&mut conn).await?
+        grammar::catalog(&mut tx).await?
     } else {
         Default::default()
     };
-    let mut view = language::view(&entry, query, &parents, supports_definitions(&headers))?;
-    if supports_pairs(&headers) {
-        let mut conn = state.pool.acquire().await.map_err(AppError::internal)?;
-        view.dialect_senses =
-            Some(dialect_pairs::project(&mut conn, id, entry.revision, false).await?);
-    }
-    if !supports_components(&headers) {
-        for sense in &mut view.senses {
-            sense.component_usages = None;
-        }
-    }
-    if !supports_relations(&headers) {
-        for sense in &mut view.senses {
-            sense.relations = None;
-        }
-    }
-    if !supports_sentences(&headers) {
-        for sense in &mut view.senses {
-            sense.sentence_ids = None;
-        }
-    }
-    if supports_grammar(&headers) {
-        view.grammar_issues = entry
+    load_editor_resources(&mut tx, &mut entry, &headers, &access).await?;
+    tx.commit().await.map_err(AppError::internal)?;
+
+    // Diagnose the stored draft before projecting fields for the negotiated client.
+    let grammar_issues = if supports_grammar(&headers) {
+        entry
             .draft
             .grammar_structures
             .as_ref()
-            .map(|_| grammar::issues(&entry.draft, &parents));
+            .map(|_| grammar::issues(&entry.draft, &parents))
     } else {
-        view.grammar_structures = None;
-        for sense in &mut view.senses {
-            for definition in sense
-                .target_definitions
-                .iter_mut()
-                .chain(sense.medium_definitions.iter_mut())
-            {
-                definition.grammar_structure_id = None;
-            }
-        }
-    }
-    if !supports_grammar_audio(&headers) {
-        grammar::strip_audio(view.grammar_structures.as_mut());
-    }
-    if !supports_sense_groups(&headers) {
-        view.sense_groups = None;
-        for sense in &mut view.senses {
-            sense.sense_group_id = None;
-        }
-    }
-    if !supports_sense_metadata(&headers) {
-        for sense in &mut view.senses {
-            sense.level = None;
-            sense.frequency = None;
-            sense.depends_on_context = None;
-        }
-    }
+        None
+    };
+    let entry = entry_for_client(entry, &headers);
+    let mut view = language::view(&entry, query, &parents, supports_definitions(&headers))?;
+    view.grammar_issues = grammar_issues;
+    view.dialect_senses = entry.dialect_senses;
+    view.sentence_resources = entry.sentence_resources;
     if !supports_equivalent_metadata(&headers) {
         for sense in &mut view.senses {
             sense.no_equivalents = None;
-            sense.missing_equivalents = sense.equivalents.is_empty();
-            for row in &mut sense.equivalents {
-                row.metadata = None;
-            }
         }
-    }
-    if !supports_definitions(&headers) {
-        for sense in &mut view.senses {
-            for row in sense
-                .target_definitions
-                .iter_mut()
-                .chain(&mut sense.medium_definitions)
-            {
-                definitions::strip(row);
-            }
-        }
-    }
-    if supports_sentence_drafts(&headers)
-        && permissions::load(&state, &auth)
-            .await?
-            .has("sentences.access")
-    {
-        let mut conn = state.pool.acquire().await.map_err(AppError::internal)?;
-        view.sentence_resources = Some(sentence_drafts::resources(&mut conn, &entry.draft).await?);
     }
     Ok(Json(view))
 }
