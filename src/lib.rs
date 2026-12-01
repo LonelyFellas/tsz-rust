@@ -364,7 +364,9 @@ pub async fn run(config: Config, pool: PgPool, redis: deadpool_redis::Pool) -> a
     };
 
     let (stop, shutdown) = tokio::sync::watch::channel(false);
-    let workers = (!config.deployment_smoke_only).then(|| {
+    let (workers_done, workers_exited) = tokio::sync::oneshot::channel();
+    let supervise_workers = !config.deployment_smoke_only;
+    let workers = supervise_workers.then(|| {
         let worker_state = state.clone();
         let port = config.port.get();
         let owner = std::env::var_os("TSZ_WORKER_SLOT_FILE").map(Into::into);
@@ -377,6 +379,7 @@ pub async fn run(config: Config, pool: PgPool, redis: deadpool_redis::Pool) -> a
                     error_kind = safe_log::error_kind(error.as_ref())
                 );
             }
+            let _ = workers_done.send(());
             result
         })
     });
@@ -388,7 +391,12 @@ pub async fn run(config: Config, pool: PgPool, redis: deadpool_redis::Pool) -> a
         router(state).into_make_service_with_connect_info::<std::net::SocketAddr>(),
     )
     .with_graceful_shutdown(async move {
-        shutdown_signal().await;
+        // A failed supervisor cannot take ownership later. Drain HTTP so the
+        // deployment controller sees the failure and systemd can restart us.
+        tokio::select! {
+            _ = shutdown_signal() => {}
+            _ = workers_exited, if supervise_workers => {}
+        }
         let _ = notify_workers.send(true);
     })
     .await;
