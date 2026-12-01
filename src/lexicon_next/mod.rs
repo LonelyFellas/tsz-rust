@@ -6,6 +6,7 @@ pub(crate) mod components;
 mod definitions;
 pub mod detection;
 pub mod dialect_pairs;
+mod draft_projection;
 pub mod entry_matches;
 mod equivalents;
 mod forms;
