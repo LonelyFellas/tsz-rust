@@ -2725,6 +2725,41 @@ async fn workspace_list_with_names(state: &AppState, actor: Uuid, query: &str) -
 }
 
 #[sqlx::test]
+async fn workspace_pages_project_readable_entries_and_find_off_page_homonyms(pool: PgPool) {
+    let actor = admin(&pool, EDIT).await;
+    let state = AppState::for_test(pool.clone());
+    let entries = [create(&state, actor).await, create(&state, actor).await];
+    let mut ids = entries.map(|entry| serde_json::from_value::<Uuid>(entry["id"].clone()).unwrap());
+    ids.sort();
+    sqlx::query("UPDATE lexicon_next.entries SET created_at='2025-01-01' WHERE id=ANY($1)")
+        .bind(&ids[..])
+        .execute(&pool)
+        .await
+        .unwrap();
+    // The historical list count includes an entry with a missing current revision.
+    // It cannot be rendered and must not consume a position in a page of readable rows.
+    let stale = create(&state, actor).await;
+    sqlx::query(
+        "UPDATE lexicon_next.entries SET revision=revision+1,headword='unreadable' WHERE id=$1",
+    )
+    .bind(serde_json::from_value::<Uuid>(stale["id"].clone()).unwrap())
+    .execute(&pool)
+    .await
+    .unwrap();
+
+    for (page, id) in [(1, ids[1]), (2, ids[0])] {
+        let list =
+            workspace_list_with_names(&state, actor, &format!("?page_size=1&page={page}")).await;
+        assert_eq!(list["pagination"]["total"], 3);
+        let items = list["items"].as_array().unwrap();
+        assert_eq!(items.len(), 1);
+        assert_eq!(items[0]["id"], json!(id));
+        assert_eq!(items[0]["annotation_visible"], true);
+        assert_eq!(items[0]["name_variants"][0]["text"], "centre");
+    }
+}
+
+#[sqlx::test]
 async fn workspace_names_use_saved_base_forms_and_deduplicate_shared_spellings(pool: PgPool) {
     let actor = admin(&pool, EDIT).await;
     let state = AppState::for_test(pool);

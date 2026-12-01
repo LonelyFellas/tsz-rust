@@ -360,7 +360,12 @@ async fn migration_preserves_historical_conflicts_and_validates_document_types(p
     let second = create(&state, actor).await;
     let id: Uuid = serde_json::from_value(first["id"].clone()).unwrap();
     let second_id: Uuid = serde_json::from_value(second["id"].clone()).unwrap();
-    for sql in [VALIDATE_DOWN, CONTRACTS_DOWN] {
+    for sql in [
+        include_str!("../../migrations/20261202090100_lexicon_next_form_match_key.down.sql"),
+        include_str!("../../migrations/20261202090000_lexicon_next_workspace_lookup.down.sql"),
+        VALIDATE_DOWN,
+        CONTRACTS_DOWN,
+    ] {
         sqlx::raw_sql(sql).execute(&pool).await.unwrap();
     }
     // The old schema accepted both a duplicate active annotation and malformed version values.

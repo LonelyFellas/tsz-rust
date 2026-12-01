@@ -1,0 +1,1 @@
+DROP INDEX lexicon_next.active_entry_headword_idx;
