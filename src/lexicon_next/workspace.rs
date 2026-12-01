@@ -228,11 +228,18 @@ pub async fn list(
         .await
         .map_err(AppError::internal)?;
     let mut rows = select_with_name_source(query.medium_locale.as_deref(), include_name_variants);
+    // Page readable entries before projecting names, homonyms, forms and glosses.
+    rows.push(
+        " JOIN (SELECT e.id FROM lexicon_next.entries e
+                JOIN lexicon_next.draft_revisions page_revision
+                  ON page_revision.entry_id=e.id AND page_revision.revision=e.revision",
+    );
     filter(&mut rows, &query);
     rows.push(" ORDER BY e.created_at DESC,e.id DESC LIMIT ")
         .push_bind(i64::from(size))
         .push(" OFFSET ")
-        .push_bind(i64::from(page - 1) * i64::from(size));
+        .push_bind(i64::from(page - 1) * i64::from(size))
+        .push(") page ON page.id=e.id ORDER BY e.created_at DESC,e.id DESC");
     let items = if include_name_variants {
         rows.build_query_as::<WorkspaceNameRow>()
             .fetch_all(&mut *tx)
