@@ -66,6 +66,6 @@ SQLX_OFFLINE=true cargo test --locked --all-features --lib lexicon_next
 
 第一批四项已在隔离环境完成验收。详情和语言视图在并发保存时返回同一快照，删除语法变体会同步清理当前链接。生成路由共享 50 秒准备及下游调用预算，并为返回前检查预留 5 秒。受控 Agent 在第 25 秒返回成功，预算耗尽返回 503，同一运行标识可续跑。
 
-富文本维修会追加带维护管理员身份的修订，保留旧修订和发布快照。修复新版词库前须使用当前二进制重新执行 `dry-run`，以其摘要设置 `MIGRATION_MANIFEST_DIGEST`。运行 `apply` 时用 `MIGRATION_ADMIN_ID` 指定实际维护管理员。重复扫描和应用修复后，新增修订数应为零。
+富文本维修会追加带维护管理员身份的修订，保留旧修订和发布快照。修复新版词库前须使用当前二进制重新执行 `dry-run`，以其摘要设置 `MIGRATION_MANIFEST_DIGEST`。运行 `apply` 时用 `MIGRATION_ADMIN_ID` 指定实际维护管理员。通过 GitHub 维护工作流执行时，在 `maintenance_admin_id` 输入栏填写其 UUID。重复扫描和应用修复后，新增修订数应为零。
 
 隔离 PostgreSQL 16 和 Redis 上通过 79 项词库集成测试、18 项词库单测、2 项维修单测和 5 项请求边界测试。Admin API client 经本地 HTTP 完成保存、重新读取、发布和维修后回读。历史性能样本用于后续复测，线上流量表现和存量异常数量仍待测量。

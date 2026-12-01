@@ -1029,6 +1029,49 @@ async fn generation_slow_step_and_compatibility_retry_share_time_budget(pool: Pg
         operations,
         ["advance", "refresh", "advance", "advance"].map(|op| (op.to_owned(), run.clone()))
     );
+    // A blocked preparation query must release the request at the Agent deadline,
+    // even when the database remains blocked during the HTTP boundary's grace period.
+    let mut gate = state.pool.begin().await.unwrap();
+    sqlx::query("LOCK TABLE lexicon_next.entries IN ACCESS EXCLUSIVE MODE")
+        .execute(&mut *gate)
+        .await
+        .unwrap();
+    let (finished, observed) = tokio::sync::oneshot::channel();
+    let request = async {
+        let result = call(&state, Some(actor), "POST", &path, input.clone()).await;
+        finished.send(()).unwrap();
+        result
+    };
+    let delayed_prepare = async {
+        tokio::time::timeout(Duration::from_secs(5), async {
+            loop {
+                let waiting: bool = sqlx::query_scalar(
+                    "SELECT EXISTS(SELECT FROM pg_locks
+                     WHERE relation='lexicon_next.entries'::regclass AND NOT granted
+                       AND database=(SELECT oid FROM pg_database WHERE datname=current_database()))",
+                )
+                .fetch_one(&mut *gate)
+                .await
+                .unwrap();
+                if waiting {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .expect("generation must reach the blocked entry read");
+        agent_delay(51).await;
+        tokio::time::timeout(Duration::from_secs(2), observed)
+            .await
+            .expect("preparation must expire before releasing the table lock")
+            .unwrap();
+        gate.rollback().await.unwrap();
+    };
+    let ((status, output), ()) = tokio::join!(request, delayed_prepare);
+    assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE, "{output}");
+    assert_eq!(output["detail"], "词库生成服务暂不可用，草稿已保留");
+    assert_eq!(calls.lock().unwrap().len(), operations.len());
     // Perform a real save and then a permission revocation while the Agent is responding.
     for expected in [StatusCode::CONFLICT, StatusCode::FORBIDDEN] {
         input["run_id"] = json!(Uuid::new_v4());

@@ -16,6 +16,10 @@ on:
         description: "apply 使用 dry-run 返回的 manifest_digest"
         required: false
         type: string
+      maintenance_admin_id:
+        description: "修复新版词库草稿时填写实际维护管理员 UUID"
+        required: false
+        type: string
       confirm_apply:
         description: "仅 apply 必须明确确认"
         required: true
@@ -40,6 +44,7 @@ jobs:
       OPERATION: ${{ inputs.operation }}
       EXPECTED_SHA: ${{ inputs.expected_sha }}
       MANIFEST_DIGEST: ${{ inputs.manifest_digest }}
+      MAINTENANCE_ADMIN_ID: ${{ inputs.maintenance_admin_id }}
       CONFIRM_APPLY: ${{ inputs.confirm_apply }}
     steps:
       - name: Check out maintenance tools
@@ -57,6 +62,9 @@ jobs:
           if [[ "$OPERATION" == apply ]]; then
             [[ "$CONFIRM_APPLY" == true ]]
             [[ "$MANIFEST_DIGEST" =~ ^[0-9a-f]{64}$ ]]
+            if [[ -n "$MAINTENANCE_ADMIN_ID" ]]; then
+              [[ "$MAINTENANCE_ADMIN_ID" =~ ^[0-9a-fA-F]{8}-([0-9a-fA-F]{4}-){3}[0-9a-fA-F]{12}$ ]] || exit 1
+            fi
           fi
           [[ "$DEPLOY_HOST" =~ ^[a-zA-Z0-9.:-]+$ ]]
           [[ "$DEPLOY_USER" =~ ^[a-z_][a-z0-9_-]*$ ]]
@@ -85,6 +93,9 @@ jobs:
           remote="cd /opt/tsz-rust && set -a && . ./.env && set +a &&"
           if [[ "$OPERATION" == apply ]]; then
             remote="$remote export MIGRATION_MANIFEST_DIGEST=$MANIFEST_DIGEST &&"
+            if [[ -n "$MAINTENANCE_ADMIN_ID" ]]; then
+              remote="$remote export MIGRATION_ADMIN_ID=$MAINTENANCE_ADMIN_ID &&"
+            fi
           fi
           remote="$remote ./target/release/tsz-rust lexicon-rich-text-repair $OPERATION"
           ssh tshb-test "$remote" | tee repair-report.json

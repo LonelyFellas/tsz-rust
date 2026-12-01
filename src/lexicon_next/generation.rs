@@ -677,9 +677,12 @@ pub(crate) async fn advance(
     headers: HeaderMap,
     ApiJson(input): ApiJson<NextAgentInput>,
 ) -> Result<Json<NextAgentResult>, AppError> {
-    let entry = editable(&state, &auth, id, input.base_revision, &input.sections).await?;
-    let (config, body, grammar_sub_pos, medium) =
-        prepare(&state, &auth, id, &input, entry, &headers).await?;
+    let (config, body, grammar_sub_pos, medium) = tokio::time::timeout_at(deadline.0, async {
+        let entry = editable(&state, &auth, id, input.base_revision, &input.sections).await?;
+        prepare(&state, &auth, id, &input, entry, &headers).await
+    })
+    .await
+    .map_err(|_| unavailable())??;
     let shared_candidates =
         supports_section_candidates(&headers) && reusable_section(&input.sections, true).is_some();
     let remaining = || {
