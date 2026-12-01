@@ -936,6 +936,132 @@ async fn generation_checks_ownership_revision_and_archive_before_agent_dispatch(
 }
 
 #[sqlx::test]
+async fn generation_slow_step_and_compatibility_retry_share_time_budget(pool: PgPool) {
+    use std::sync::{Arc, Mutex};
+    use std::time::Duration;
+
+    // Move only the Agent wait forward. Database I/O and HTTP parsing use real sockets.
+    async fn agent_delay(seconds: u64) {
+        tokio::time::pause();
+        tokio::time::advance(Duration::from_secs(seconds)).await;
+        tokio::time::resume();
+        tokio::time::sleep(Duration::from_millis(2)).await;
+    }
+
+    let slow_run = Uuid::new_v4();
+    let (started, mut paused) = tokio::sync::mpsc::unbounded_channel();
+    let calls = Arc::new(Mutex::new(Vec::new()));
+    let upstream = axum::Router::new().route(
+        "/v2/lexicon/{operation}",
+        axum::routing::post({
+            let calls = calls.clone();
+            move |axum::extract::Path(operation): axum::extract::Path<String>,
+                  axum::Json(body): axum::Json<Value>| {
+                let started = started.clone();
+                let calls = calls.clone();
+                async move {
+                    use axum::response::IntoResponse;
+                    let scope = &body["scope"];
+                    calls
+                        .lock()
+                        .unwrap()
+                        .push((operation.clone(), scope["run_id"].clone()));
+                    if operation == "refresh" {
+                        agent_delay(27).await;
+                        return StatusCode::NOT_FOUND.into_response();
+                    }
+                    assert_eq!(operation, "advance");
+                    if scope["run_id"] != json!(slow_run) {
+                        let (release, wait) = tokio::sync::oneshot::channel();
+                        started.send(release).unwrap();
+                        wait.await.unwrap();
+                    }
+                    agent_delay(25).await;
+                    axum::Json(json!({
+                        "run_id":scope["run_id"], "base_revision":scope["base_revision"],
+                        "snapshot_id":scope["snapshot_id"], "done":true,
+                        "requires_human_review":true, "steps":[], "sources":[],
+                        "proposals":{"forms":[],"senses":[],"groups":[],"grammar":[],
+                            "definitions":[],"equivalents":[],"relations":[],"examples":[],
+                            "dialect":[],"translations":[]}
+                    }))
+                    .into_response()
+                }
+            }
+        }),
+    );
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let base_url = format!("http://{}", listener.local_addr().unwrap());
+    let server = tokio::spawn(async move { axum::serve(listener, upstream).await.unwrap() });
+
+    let actor = admin(&pool, EDIT).await;
+    let mut state = AppState::for_test(pool);
+    state.vocabulary_agent = Some(Arc::new(tsz_rust::question_bank::worker::AgentConfig {
+        base_url,
+        outbound_token: "local-test-service-token-000000000".into(),
+        client: reqwest::Client::new(),
+    }));
+    let entry = create(&state, actor).await;
+    let entry_path = format!("/entries/{}", entry["id"].as_str().unwrap());
+    let path = format!("{entry_path}/generation");
+    let run = json!(slow_run);
+    let mut input = json!({
+        "run_id":run,"base_revision":entry["revision"],"snapshot_id":"a".repeat(64),
+        "headword":"centre","target":"en-GB","sections":["forms"],"senses":[],
+        "existing_pos":[],"examples":[],
+    });
+    let (status, output) = call(&state, Some(actor), "POST", &path, input.clone()).await;
+    assert_eq!(status, StatusCode::OK, "25-second Agent step: {output}");
+    assert_eq!(output["run_id"], run);
+
+    input["force_refresh"] = json!(true);
+    let (status, output) = call(&state, Some(actor), "POST", &path, input.clone()).await;
+    // The Agent budget expires at 50 seconds; the outer HTTP timeout has a
+    // different problem detail and would still allow this 27 + 25 second wait.
+    assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE, "{output}");
+    assert_eq!(output["detail"], "词库生成服务暂不可用，草稿已保留");
+    input["force_refresh"] = json!(false);
+    let (status, resumed) = call(&state, Some(actor), "POST", &path, input.clone()).await;
+    assert_eq!(status, StatusCode::OK, "{resumed}");
+    assert_eq!(resumed["run_id"], run);
+    let operations = calls.lock().unwrap().clone();
+    assert_eq!(
+        operations,
+        ["advance", "refresh", "advance", "advance"].map(|op| (op.to_owned(), run.clone()))
+    );
+    // Perform a real save and then a permission revocation while the Agent is responding.
+    for expected in [StatusCode::CONFLICT, StatusCode::FORBIDDEN] {
+        input["run_id"] = json!(Uuid::new_v4());
+        let request = call(&state, Some(actor), "POST", &path, input.clone());
+        let mutation = async {
+            let release = tokio::time::timeout(Duration::from_secs(5), paused.recv())
+                .await
+                .unwrap()
+                .unwrap();
+            if expected == StatusCode::CONFLICT {
+                let (status, saved) = call(
+                    &state,
+                    Some(actor),
+                    "PUT",
+                    &entry_path,
+                    json!({"expected_revision":entry["revision"], "draft":draft()}),
+                )
+                .await;
+                assert_eq!(status, StatusCode::OK, "{saved}");
+                input["base_revision"] = saved["revision"].clone();
+            } else {
+                sqlx::query("DELETE FROM admin_permission_grants WHERE admin_id=$1 AND permission_key='words.edit'")
+                    .bind(actor).execute(&state.pool).await.unwrap();
+            }
+            release.send(()).unwrap();
+        };
+        let ((status, output), ()) = tokio::join!(request, mutation);
+        assert_eq!(status, expected, "{output}");
+    }
+    server.abort();
+}
+
+#[sqlx::test]
 async fn candidate_lookup_and_dictionary_reference_check_edit_access_and_revision(pool: PgPool) {
     use std::sync::{Arc, Mutex};
 
@@ -6729,3 +6855,6 @@ mod wordlists_support;
 
 #[path = "lexicon_next/components.rs"]
 mod components;
+
+#[path = "lexicon_next/read_snapshot.rs"]
+mod read_snapshot;
