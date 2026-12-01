@@ -830,6 +830,19 @@ async fn concurrent_saves_and_permanent_node_identity_are_atomic(pool: PgPool) {
     .await;
     assert_eq!(status, StatusCode::CONFLICT, "{error}");
     assert_eq!(error["code"], "stable_node_id_changed");
+    // New children must not turn a foreign parent identity into a database FK error.
+    let mut foreign_parent = draft();
+    foreign_parent["senses"][0]["id"] = content["senses"][0]["id"].clone();
+    let (status, error) = call(
+        &state,
+        Some(actor),
+        "PUT",
+        &other_path,
+        json!({"expected_revision":1,"draft":foreign_parent}),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CONFLICT, "{error}");
+    assert_eq!(error["code"], "stable_node_id_changed");
     assert_eq!(
         call(&state, Some(actor), "GET", &other_path, Value::Null)
             .await

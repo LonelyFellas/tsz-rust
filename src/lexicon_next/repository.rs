@@ -422,51 +422,7 @@ pub async fn save(
             .await
             .map_err(AppError::internal)?;
     }
-    for group in draft.sense_groups.as_deref().unwrap_or_default() {
-        node(conn, group.id, id, "sense_group", None).await?;
-    }
-    for (order, form) in super::forms::projection(draft)?.iter().enumerate() {
-        node(conn, form.id, id, "form", None).await?;
-        sqlx::query(
-            "INSERT INTO lexicon_next.forms(id,locale,text,sort_order) VALUES($1,$2,$3,$4)",
-        )
-        .bind(form.id)
-        .bind(&form.locale)
-        .bind(&form.text)
-        .bind(order as i32)
-        .execute(&mut *conn)
-        .await
-        .map_err(AppError::internal)?;
-    }
-    for (order, sense) in draft.senses.iter().enumerate() {
-        node(conn, sense.id, id, "sense", None).await?;
-        sqlx::query(
-            "INSERT INTO lexicon_next.senses(id,part_of_speech,sort_order) VALUES($1,$2,$3)",
-        )
-        .bind(sense.id)
-        .bind(&sense.part_of_speech)
-        .bind(order as i32)
-        .execute(&mut *conn)
-        .await
-        .map_err(AppError::internal)?;
-        for relation in sense.relations.iter().flatten() {
-            node(conn, relation.id, id, "relation", Some(sense.id)).await?;
-        }
-        for (order, definition) in sense.definitions.iter().enumerate() {
-            node(conn, definition.id, id, "definition", Some(sense.id)).await?;
-            let style = match definition.style {
-                NextDefinitionStyle::Definition => "definition",
-                NextDefinitionStyle::Sentence => "sentence",
-            };
-            sqlx::query("INSERT INTO lexicon_next.definitions(id,sense_id,locale,text,style,sort_order) VALUES($1,$2,$3,$4,$5,$6)")
-                .bind(definition.id).bind(sense.id).bind(&definition.locale).bind(&definition.text).bind(style).bind(order as i32).execute(&mut *conn).await.map_err(AppError::internal)?;
-        }
-        for (order, equivalent) in sense.equivalents.iter().enumerate() {
-            node(conn, equivalent.id, id, "equivalent", Some(sense.id)).await?;
-            sqlx::query("INSERT INTO lexicon_next.equivalents(id,sense_id,locale,text,sort_order,metadata) VALUES($1,$2,$3,$4,$5,$6)")
-                .bind(equivalent.id).bind(sense.id).bind(&equivalent.locale).bind(&equivalent.text).bind(order as i32).bind(equivalent.metadata.as_ref().map(serde_json::to_value).transpose().map_err(AppError::internal)?).execute(&mut *conn).await.map_err(AppError::internal)?;
-        }
-    }
+    super::draft_projection::insert(conn, id, draft).await?;
     let next_revision = revision.checked_add(1).ok_or_else(language::invalid)?;
     super::sentences::persist_references(&mut tx, actor, id, &language, draft, &previous.draft)
         .await?;
