@@ -196,8 +196,8 @@ pub async fn create(
     };
     snapshot(&mut tx, id, 1, auth.subject, &draft, &[]).await?;
     if let Some((key, hash)) = receipt {
-        sqlx::query("INSERT INTO lexicon_next.create_commands(actor_id,request_id,request_hash,entry_id) VALUES($1,$2,$3,$4)")
-            .bind(auth.subject).bind(key).bind(hash).bind(id)
+        sqlx::query("INSERT INTO lexicon_next.create_commands(actor_id,request_id,request_hash,entry_id,test_entry_id) VALUES($1,$2,$3,$4,$5)")
+            .bind(auth.subject).bind(key).bind(hash).bind(id).bind(test_run.map(|_| id))
             .execute(&mut *tx).await.map_err(AppError::internal)?;
     }
     let result = initial_entry(&mut tx, id, auth.subject).await?;

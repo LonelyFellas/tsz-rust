@@ -27,7 +27,11 @@ CREATE TABLE lexicon_next.create_commands (
     request_id uuid NOT NULL,
     request_hash bytea NOT NULL CHECK (octet_length(request_hash) = 32),
     entry_id uuid REFERENCES lexicon_next.entries(id) ON DELETE SET NULL,
+    -- A fixture's registration owns its receipt, including during mixed-version purges.
+    test_entry_id uuid REFERENCES lexicon_next.test_resource_entries(entry_id) ON DELETE CASCADE,
     PRIMARY KEY (actor_id, request_id)
 );
+CREATE INDEX create_commands_test_entry_idx ON lexicon_next.create_commands (test_entry_id)
+    WHERE test_entry_id IS NOT NULL;
 CREATE UNIQUE INDEX create_commands_entry_idx ON lexicon_next.create_commands (entry_id)
     WHERE entry_id IS NOT NULL;

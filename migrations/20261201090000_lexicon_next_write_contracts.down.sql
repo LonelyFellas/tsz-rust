@@ -1,3 +1,4 @@
+LOCK TABLE lexicon_next.create_commands IN ACCESS EXCLUSIVE MODE;
 DO $$
 BEGIN
     IF EXISTS (SELECT FROM lexicon_next.create_commands) THEN
