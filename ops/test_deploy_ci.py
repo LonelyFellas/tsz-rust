@@ -412,27 +412,80 @@ class WorkflowScriptTests(unittest.TestCase):
                                     "ConnectTimeout=10", "tshb-test", "true"])
 
     def test_runner_retries_only_known_transport_failures(self):
-        (self.directory / "ops").mkdir()
         self.fake("sleep", "")
-        self.fake("python3", "from pathlib import Path\n"
-                             "if sys.argv[1] == '-c':\n"
-                             "    os.execv(sys.executable, [sys.executable, *sys.argv[1:]])\n"
-                             "directory = Path(sys.argv[sys.argv.index('--directory') + 1])\n"
-                             "if directory.name == 'attempt-1':\n"
-                             "    (directory / 'result.json').write_text(os.environ['FAKE_RESULT'])\n"
-                             "    sys.exit(12)\n")
-        for evidence, retry in (({"recovery_error": "remote_operation_busy"}, True),
-                                ({"failed_stage": "artifact_upload_failed"}, True),
-                                ({"failed_stage": "artifact_pull_failed"}, True),
-                                ({"failed_stage": "artifact_pull_digest_mismatch"}, False),
-                                ({"failed_stage": "postflight_failed"}, False)):
-            with self.subTest(evidence=evidence):
-                result, calls = self.run_script("run_deploy_ci.sh", str(self.directory / "evidence"),
-                                                FAKE_RESULT=json.dumps(evidence))
-                self.assertEqual(result.returncode, 0 if retry else 12, result.stderr)
-                controller_calls = [call for call in calls if call[:3] == ["-u", "ops/deploy_ci.py", "deploy"]]
-                self.assertEqual([Path(call[-1]).name for call in controller_calls],
-                                 ["attempt-1", "attempt-2"] if retry else ["attempt-1"])
+        self.fake("python3", """from pathlib import Path
+if sys.argv[1] == '-c':
+    os.execv(sys.executable, [sys.executable, *sys.argv[1:]])
+directory = Path(sys.argv[sys.argv.index('--directory') + 1])
+if directory.name == 'attempt-1':
+    (directory / 'result.json').write_text(os.environ['FAKE_RESULT'])
+    sys.exit(12)
+sys.exit(int(os.environ.get('SECOND_EXIT', '0')))
+""")
+        pull = ["--pull-from-github"]
+        blocked_pull = {"status": "blocked", "failed_stage": "artifact_pull_failed"}
+        cases = [
+            (blocked_pull, pull, [pull, []], 0),
+            (blocked_pull, pull, [pull, []], 23),
+            ({"status": "blocked", "failed_stage": "artifact_upload_failed"}, [], [[], []], 0),
+            ({"status": "manual_required", "recovery_error": "remote_operation_busy"}, [], [[], []], 0),
+            ({"status": "manual_required", "failed_stage": "artifact_pull_failed",
+              "recovery_error": "remote_operation_busy"}, pull, [pull], 0),
+            ({"failed_stage": "artifact_pull_failed"}, pull, [pull], 0),
+            ({"status": "recovered", "failed_stage": "artifact_pull_failed"}, pull, [pull], 0),
+            ({"status": "blocked", "failed_stage": "artifact_pull_digest_mismatch"}, pull, [pull], 0),
+            ({"status": "failed", "failed_stage": "postflight_failed"}, [], [[]], 0),
+        ]
+        for index, (evidence, arguments, transports, second_exit) in enumerate(cases):
+            with self.subTest(evidence=evidence, arguments=arguments, second_exit=second_exit):
+                root = self.directory / f"evidence-{index}"
+                result, calls = self.run_script("run_deploy_ci.sh", str(root), *arguments,
+                                                FAKE_RESULT=json.dumps(evidence), SECOND_EXIT=str(second_exit))
+                deploy_calls = [call for call in calls if call[:3] == ["-u", "ops/deploy_ci.py", "deploy"]]
+                self.assertEqual(deploy_calls, [
+                    ["-u", "ops/deploy_ci.py", "deploy", "--sha", self.env["DEPLOY_SHA"],
+                     "--run-id", "17", "--attempt", "2", "--directory", str(root / f"attempt-{n}"), *flags]
+                    for n, flags in enumerate(transports, 1)
+                ])
+                if len(transports) == 1:
+                    self.assertEqual(result.returncode, 12, result.stderr)
+                elif second_exit:
+                    self.assertNotEqual(result.returncode, 0, result.stderr)
+                else:
+                    self.assertEqual(result.returncode, 0, result.stderr)
+
+
+    def test_overlap_waits_for_same_owner_before_switching_to_ssh(self):
+        self.fake("sleep", "")
+        self.fake("python3", """from pathlib import Path
+if sys.argv[1] == '-c':
+    os.execv(sys.executable, [sys.executable, *sys.argv[1:]])
+directory = Path(sys.argv[sys.argv.index('--directory') + 1])
+if directory.name == 'attempt-1':
+    (directory / 'plan.json').write_text(json.dumps({'overlap_from': 'b' * 40}))
+    status = os.environ['RESUME_STATUS'] if sys.argv[3] == 'resume' else 'manual_required'
+    (directory / 'result.json').write_text(json.dumps({
+        'status': status, 'failed_stage': 'artifact_pull_failed',
+        'recovery_error': 'remote_operation_busy' if status == 'manual_required' else None,
+    }))
+    sys.exit(12)
+""")
+        for outcome in ("blocked", "manual_required"):
+            with self.subTest(outcome=outcome):
+                root = self.directory / outcome
+                result, calls = self.run_script("run_deploy_ci.sh", str(root), "--pull-from-github",
+                                                RESUME_STATUS=outcome)
+                commands = [call for call in calls if call[:2] == ["-u", "ops/deploy_ci.py"]]
+                resumes = [call for call in commands if call[2] == "resume"]
+                for call in resumes:
+                    self.assertEqual(call[call.index("--directory") + 1], str(root / "attempt-1"))
+                if outcome == "blocked":
+                    self.assertEqual([call[2] for call in commands], ["deploy", "resume", "deploy"])
+                    self.assertNotIn("--pull-from-github", commands[-1])
+                    self.assertEqual(result.returncode, 0, result.stderr)
+                else:
+                    self.assertEqual([call[2] for call in commands], ["deploy", "resume", "resume", "resume"])
+                    self.assertNotEqual(result.returncode, 0)
 
 
 if __name__ == "__main__":
