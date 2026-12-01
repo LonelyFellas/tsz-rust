@@ -116,11 +116,7 @@ pub async fn find(
         let mut rows = super::workspace::select(input.medium_locale.as_deref());
         rows.push(" WHERE e.status<>'archived' AND e.target_language=")
             .push_bind(&input.target_language)
-            .push(
-                r#" AND lower(translate(btrim(regexp_replace(normalize(e.headword,NFKC) COLLATE "und-x-icu",
-                    '[[:space:]]+',' ','g')), '‘’ʼ‐‑‒–—−',repeat(chr(39),3)||repeat('-',6)) COLLATE "und-x-icu")
-                    = lower("#,
-            )
+            .push(r#" AND lexicon_next.headword_key(e.headword) COLLATE "und-x-icu" = lower("#)
             .push_bind(&surface.key)
             .push(" COLLATE \"und-x-icu\")");
         if let Some(locale) = &input.medium_locale {

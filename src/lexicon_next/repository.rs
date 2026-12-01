@@ -132,6 +132,34 @@ pub async fn create(
     let mut tx = pool.begin().await.map_err(AppError::internal)?;
     permissions::lock_session(&mut tx, auth, "words.create").await?;
     lock_list_writers(&mut tx).await?;
+    if let Some(run) = test_run {
+        crate::test_resources::lock_run(&mut tx, auth.subject, run).await?;
+    }
+    let request_key = input.idempotency_key.take();
+    let receipt = if let Some(key) = request_key {
+        let hash = crate::lexicon::normalization::sha256_json(&(&input, test_run))
+            .map_err(AppError::internal)?;
+        let prior: Option<(Vec<u8>, Option<Uuid>)> = sqlx::query_as(
+            "SELECT request_hash,entry_id FROM lexicon_next.create_commands WHERE actor_id=$1 AND request_id=$2",
+        )
+        .bind(auth.subject).bind(key).fetch_optional(&mut *tx).await.map_err(AppError::internal)?;
+        if let Some((old_hash, entry)) = prior {
+            let conflict =
+                || AppError::conflict(ErrorCode::IdempotencyConflict, None, "幂等键已用于其他请求");
+            if old_hash != hash {
+                return Err(conflict());
+            }
+            let entry = entry.ok_or_else(conflict)?;
+            let registered = crate::test_resources::entry_run(&mut tx, entry).await?;
+            crate::test_resources::require_same_run(test_run, registered.as_deref())?;
+            let result = initial_entry(&mut tx, entry, auth.subject).await?;
+            tx.commit().await.map_err(AppError::internal)?;
+            return Ok(result);
+        }
+        Some((key, hash))
+    } else {
+        None
+    };
     let id = Uuid::now_v7();
     let creation_detection = input
         .creation_detection
@@ -146,7 +174,6 @@ pub async fn create(
     sqlx::query("INSERT INTO lexicon_next.entries(id,target_language,medium_locale,kind,headword,owner_id,revision,creation_detection) VALUES($1,$2,$3,$4,$5,$6,1,$7)")
         .bind(id).bind(&input.target_language).bind(&input.medium_locale).bind(kind).bind(&input.headword).bind(auth.subject).bind(creation_detection).execute(&mut *tx).await.map_err(AppError::internal)?;
     if let Some(run) = test_run {
-        crate::test_resources::lock_run(&mut tx, auth.subject, run).await?;
         crate::test_resources::register_entry(&mut tx, run, auth.subject, id).await?;
     }
     let draft = NextDraft {
@@ -160,15 +187,28 @@ pub async fn create(
         form_question_eligibility: Default::default(),
     };
     snapshot(&mut tx, id, 1, auth.subject, &draft, &[]).await?;
-    let result = sqlx::query_as::<_, EntryRow>(SELECT_ENTRY)
-        .bind(id)
-        .fetch_one(&mut *tx)
-        .await
-        .map_err(AppError::internal)?
-        .entry()?;
+    if let Some((key, hash)) = receipt {
+        sqlx::query("INSERT INTO lexicon_next.create_commands(actor_id,request_id,request_hash,entry_id,test_entry_id) VALUES($1,$2,$3,$4,$5)")
+            .bind(auth.subject).bind(key).bind(hash).bind(id).bind(test_run.map(|_| id))
+            .execute(&mut *tx).await.map_err(AppError::internal)?;
+    }
+    let result = initial_entry(&mut tx, id, auth.subject).await?;
     tx.commit().await.map_err(AppError::internal)?;
     Ok(result)
 }
+
+async fn initial_entry(
+    conn: &mut PgConnection,
+    id: Uuid,
+    owner: Uuid,
+) -> Result<NextEntry, AppError> {
+    // Include only the immutable creation revision, even after edits or archival.
+    sqlx::query_as::<_, EntryRow>("SELECT e.id,e.target_language,e.medium_locale,e.kind,e.owner_id,r.revision,e.created_at AS updated_at,e.creation_detection,r.document
+        FROM lexicon_next.entries e JOIN lexicon_next.draft_revisions r ON r.entry_id=e.id AND r.revision=1 WHERE e.id=$1 AND e.owner_id=$2")
+        .bind(id).bind(owner).fetch_optional(conn).await.map_err(AppError::internal)?
+        .ok_or_else(|| AppError::not_found("lexicon-next entry not found"))?.entry()
+}
+
 pub(super) async fn snapshot(
     conn: &mut PgConnection,
     id: Uuid,
@@ -442,7 +482,7 @@ pub async fn save(
         .transpose()
         .map_err(AppError::internal)?;
     sqlx::query("UPDATE lexicon_next.entries SET headword=$2,revision=$3,updated_at=clock_timestamp(),creation_detection=COALESCE(creation_detection,$4) WHERE id=$1")
-        .bind(id).bind(&draft.headword).bind(next_revision).bind(legacy_detection).execute(&mut *conn).await.map_err(AppError::internal)?;
+        .bind(id).bind(&draft.headword).bind(next_revision).bind(legacy_detection).execute(&mut *conn).await.map_err(super::workspace::annotation_write_error)?;
     let mut result = sqlx::query_as::<_, EntryRow>(SELECT_ENTRY)
         .bind(id)
         .fetch_one(&mut *conn)

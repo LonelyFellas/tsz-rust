@@ -6835,6 +6835,9 @@ async fn next_sentence_association_roundtrips_to_a_next_entry_target(pool: PgPoo
         StatusCode::FORBIDDEN
     );
 }
+#[path = "lexicon_next/write_contracts.rs"]
+mod write_contracts;
+
 #[path = "lexicon_next/relations.rs"]
 mod relations;
 
