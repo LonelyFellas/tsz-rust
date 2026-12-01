@@ -294,13 +294,19 @@ async fn direct_and_inline_sentences_require_their_exact_batch_to_purge(pool: Pg
             StatusCode::FORBIDDEN,
         )
         .await;
+    let request_key = Uuid::now_v7();
+    let mut entry_body = entry_input(word);
+    entry_body["idempotency_key"] = json!(request_key);
     let entry = owner
         .call(
             Method::POST,
             "/entries",
-            entry_input(word),
+            entry_body.clone(),
             StatusCode::CREATED,
         )
+        .await;
+    other_batch
+        .call(Method::POST, "/entries", entry_body, StatusCode::CONFLICT)
         .await;
     let entry_id = id(&entry);
     let entry_path = format!("/entries/{entry_id}");
@@ -427,18 +433,21 @@ async fn direct_and_inline_sentences_require_their_exact_batch_to_purge(pool: Pg
             StatusCode::OK,
         )
         .await;
-    let leftover: (i64, i64, i64) = sqlx::query_as(
+    let leftover: (i64, i64, i64, i64) = sqlx::query_as(
         "SELECT
         (SELECT count(*) FROM lexicon_next.test_resource_entries WHERE run_id=$1),
         (SELECT count(*) FROM lexicon_next.test_resource_sentences WHERE run_id=$1),
-        (SELECT count(*) FROM lexicon_next.sentence_references WHERE sentence_id=ANY($2))",
+        (SELECT count(*) FROM lexicon_next.sentence_references WHERE sentence_id=ANY($2)),
+        (SELECT count(*) FROM lexicon_next.create_commands WHERE actor_id=$3 AND request_id=$4)",
     )
     .bind(RUN)
     .bind(&ids)
+    .bind(actor)
+    .bind(request_key)
     .fetch_one(&pool)
     .await
     .unwrap();
-    assert_eq!(leftover, (0, 0, 0));
+    assert_eq!(leftover, (0, 0, 0, 0));
 }
 
 #[sqlx::test]

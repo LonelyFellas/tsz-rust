@@ -596,6 +596,7 @@ async fn delete_database(
     .await
     .map_err(AppError::internal)?;
     for sql in [
+        "DELETE FROM lexicon_next.create_commands WHERE entry_id=ANY($1)",
         "DELETE FROM lexicon_next.equivalents WHERE id IN (SELECT id FROM lexicon_next.nodes WHERE entry_id=ANY($1))",
         "DELETE FROM lexicon_next.definitions WHERE id IN (SELECT id FROM lexicon_next.nodes WHERE entry_id=ANY($1))",
         "DELETE FROM lexicon_next.senses WHERE id IN (SELECT id FROM lexicon_next.nodes WHERE entry_id=ANY($1))",

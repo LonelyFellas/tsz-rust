@@ -24,6 +24,7 @@ pub(super) fn valid_pos(code: &str) -> bool {
 }
 pub fn capabilities() -> NextCapabilities {
     NextCapabilities {
+        create_idempotency: None,
         sense_component_usages: None,
         creation_snapshot: None,
         sentence_drafts: None,

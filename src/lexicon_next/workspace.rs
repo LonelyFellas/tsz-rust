@@ -15,10 +15,8 @@ use uuid::Uuid;
 // Inflected or regional forms can still appear in match results, but they do
 // not create an annotation conflict by themselves.
 const SAME_NAME: &str = r#"e.status<>'archived' AND other.status<>'archived' AND other.target_language=e.target_language AND other.medium_locale=e.medium_locale AND other.kind=e.kind AND other.id<>e.id
- AND lower(translate(btrim(regexp_replace(normalize(other.headword,NFKC) COLLATE "und-x-icu",
-     '[[:space:]]+',' ','g')), '‘’ʼ‐‑‒–—−',repeat(chr(39),3)||repeat('-',6)) COLLATE "und-x-icu")
-     = lower(translate(btrim(regexp_replace(normalize(e.headword,NFKC) COLLATE "und-x-icu",
-     '[[:space:]]+',' ','g')), '‘’ʼ‐‑‒–—−',repeat(chr(39),3)||repeat('-',6)) COLLATE "und-x-icu")"#;
+ AND lexicon_next.headword_key(other.headword) COLLATE "und-x-icu"
+    = lexicon_next.headword_key(e.headword) COLLATE "und-x-icu""#;
 
 pub(super) fn select(medium_locale: Option<&str>) -> QueryBuilder<Postgres> {
     select_with_name_source(medium_locale, false)
@@ -313,6 +311,23 @@ pub async fn updaters(
         .await
         .map_err(AppError::internal)
 }
+fn annotation_conflict() -> AppError {
+    AppError::conflict(
+        ErrorCode::AnnotationConflict,
+        Some("annotation"),
+        "同名词条的标注必须填写，且不能重复",
+    )
+}
+
+pub(super) fn annotation_write_error(error: sqlx::Error) -> AppError {
+    if error.as_database_error().and_then(|db| db.constraint())
+        == Some("active_entry_annotation_unique")
+    {
+        return annotation_conflict();
+    }
+    AppError::internal(error)
+}
+
 pub async fn annotation(
     pool: &PgPool,
     auth: &AdminAuth,
@@ -352,27 +367,24 @@ pub async fn annotation(
             "标注已变化，请重新打开后确认",
         ));
     }
-    let others: Vec<Option<String>> = QueryBuilder::<Postgres>::new(
-        "SELECT other.annotation FROM lexicon_next.entries e JOIN lexicon_next.entries other ON ",
-    )
-    .push(SAME_NAME)
-    .push(" WHERE e.id=")
-    .push_bind(id)
-    .build_query_scalar()
-    .fetch_all(&mut *tx)
-    .await
-    .map_err(AppError::internal)?;
-    if !others.is_empty()
-        && (annotation.is_none() || others.iter().any(|v| v.as_deref() == annotation))
-    {
-        return Err(AppError::conflict(
-            ErrorCode::AnnotationConflict,
-            Some("annotation"),
-            "同名词条的标注必须填写，且不能重复",
-        ));
+    if annotation.is_none() {
+        let has_homonym: bool = QueryBuilder::<Postgres>::new(
+            "SELECT EXISTS(SELECT FROM lexicon_next.entries e JOIN lexicon_next.entries other ON ",
+        )
+        .push(SAME_NAME)
+        .push(" WHERE e.id=")
+        .push_bind(id)
+        .push(")")
+        .build_query_scalar()
+        .fetch_one(&mut *tx)
+        .await
+        .map_err(AppError::internal)?;
+        if has_homonym {
+            return Err(annotation_conflict());
+        }
     }
     let annotation_revision = sqlx::query_scalar("UPDATE lexicon_next.entries SET annotation=$2,annotation_revision=annotation_revision+CASE WHEN annotation IS DISTINCT FROM $2 THEN 1 ELSE 0 END WHERE id=$1 RETURNING annotation_revision")
-        .bind(id).bind(annotation).fetch_one(&mut *tx).await.map_err(AppError::internal)?;
+        .bind(id).bind(annotation).fetch_one(&mut *tx).await.map_err(annotation_write_error)?;
     tx.commit().await.map_err(AppError::internal)?;
     Ok(NextAnnotationResult {
         entry_id: id,
@@ -547,7 +559,7 @@ pub async fn command(
                     "draft"
                 };
                 sqlx::query("UPDATE lexicon_next.entries SET status=$2,lifecycle_revision=lifecycle_revision+1 WHERE id=$1")
-                    .bind(target.entry_id).bind(next).execute(&mut *tx).await.map_err(AppError::internal)?;
+                    .bind(target.entry_id).bind(next).execute(&mut *tx).await.map_err(annotation_write_error)?;
             }
             NextListAction::Delete => {
                 // Only new-language drafts exist here; FK checks remain enabled.

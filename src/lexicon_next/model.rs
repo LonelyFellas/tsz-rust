@@ -69,7 +69,7 @@ pub struct NextDefinition {
     #[serde(
         default,
         skip_serializing_if = "Option::is_none",
-        deserialize_with = "non_null_group_id"
+        deserialize_with = "non_null_uuid"
     )]
     #[schema(nullable = false)]
     pub grammar_structure_id: Option<Uuid>,
@@ -108,7 +108,7 @@ pub struct NextEquivalentScore {
     #[serde(
         default,
         skip_serializing_if = "Option::is_none",
-        deserialize_with = "non_null_group_id"
+        deserialize_with = "non_null_uuid"
     )]
     #[schema(nullable = false)]
     pub domain_id: Option<Uuid>,
@@ -185,7 +185,7 @@ pub struct NextSense {
     #[serde(
         default,
         skip_serializing_if = "Option::is_none",
-        deserialize_with = "non_null_group_id"
+        deserialize_with = "non_null_uuid"
     )]
     #[schema(nullable = false)]
     pub sense_group_id: Option<Uuid>,
@@ -335,9 +335,18 @@ pub struct NextEntry {
     pub draft: NextDraft,
 }
 
-#[derive(Deserialize, ToSchema)]
+#[derive(Serialize, Deserialize, ToSchema)]
 #[serde(deny_unknown_fields)]
 pub struct CreateNextEntry {
+    /// Optional creation intent, also accepted as Idempotency-Key. Both must match when present.
+    /// Including the body field makes older strict servers reject a keyed request before writing.
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "non_null_uuid"
+    )]
+    #[schema(nullable = false)]
+    pub idempotency_key: Option<Uuid>,
     pub target_language: String,
     /// Old clients default to Simplified Chinese; ownership does not change on save.
     #[serde(default = "default_medium_locale")]
@@ -378,6 +387,9 @@ pub struct NextLanguageCapability {
 #[derive(Serialize, ToSchema)]
 #[serde(deny_unknown_fields)]
 pub struct NextCapabilities {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    #[schema(nullable = false)]
+    pub create_idempotency: Option<bool>,
     #[serde(skip_serializing_if = "Option::is_none")]
     #[schema(nullable = false)]
     pub sense_component_usages: Option<bool>,
@@ -577,7 +589,7 @@ fn non_null_form_editor<'de, D: serde::Deserializer<'de>>(
     crate::lexicon::dto::SharedFormsStepContentV3::deserialize(deserializer).map(Some)
 }
 
-fn non_null_group_id<'de, D: serde::Deserializer<'de>>(
+fn non_null_uuid<'de, D: serde::Deserializer<'de>>(
     deserializer: D,
 ) -> Result<Option<Uuid>, D::Error> {
     Uuid::deserialize(deserializer).map(Some)
