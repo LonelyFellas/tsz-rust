@@ -302,6 +302,34 @@ def wait_for_baseline(host, *, seconds=15 * 60):
             time.sleep(10)
 
 
+def transfer_retry(plan, state):
+    status = state["status"]
+    stage = state.get("failed_stage")
+    if status == "manual_required":
+        if plan.get("overlap_from"):
+            return "resume"
+        # Resume only the unconfirmed staging operation. The host must still confirm
+        # its owner and pre-cutover state before aborting and releasing the lock.
+        if (stage in ("artifact_pull_failed", "artifact_upload_failed")
+                and state.get("mutation_started") is False and state.get("pending") == "upload"
+                and state.get("recovery_error") in ("remote_operation_busy", "transport_failed", "transport_unavailable")):
+            return "resume"
+    if status == "blocked":
+        if stage == "artifact_pull_failed":
+            return "ssh_upload"
+        if stage == "artifact_upload_failed":
+            return "retry_upload"
+    return None
+
+
+def controller_result(plan, state):
+    sha = plan["source"]["git_sha"]
+    return {"status": state["status"], "candidate_sha": sha, "deployment_id": plan["deployment_id"],
+            "accepted_sha": sha if state["status"] == "accepted" else None,
+            "failed_stage": state.get("failed_stage"), "recovery_error": state.get("recovery_error"),
+            "retry_action": transfer_retry(plan, state), "server_build": 0}
+
+
 def deploy(repo, host, sha, run_id, attempt, directory):
     candidate = repo.candidate(sha, run_id, attempt)
     if candidate["status"] != "current":
@@ -328,10 +356,7 @@ def deploy(repo, host, sha, run_id, attempt, directory):
     atomic_json(Path(directory) / "plan.json", plan)
     controller = Controller(Path(directory) / "state", repo, host)
     result = controller.apply(plan)
-    return {**candidate, "status": result["status"], "deployment_id": plan["deployment_id"],
-            "accepted_sha": sha if result["status"] == "accepted" else None,
-            "failed_stage": result.get("failed_stage"), "recovery_error": result.get("recovery_error"),
-            "server_build": 0}
+    return {**candidate, **controller_result(plan, result)}
 
 
 def write_result(directory, result, started):
@@ -373,15 +398,15 @@ def main(argv=None):
             host = SshHost(artifact_pull=repo.artifact_pull if args.pull_from_github else None)
             if args.command == "resume":
                 plan = json.loads((args.directory / "plan.json").read_text())
-                require(plan.get("overlap_from") and plan["source"]["git_sha"] == args.sha
-                        and plan["ci"]["run_id"] == args.run_id
+                require(plan["source"]["git_sha"] == args.sha and plan["ci"]["run_id"] == args.run_id
                         and plan["ci"]["verification_attempt"] == args.attempt, "resume_ci_identity_mismatch")
                 controller = Controller(args.directory / "state", repo, host)
-                current = controller.resume(plan["deployment_id"])
-                result = {"status": current["status"], "candidate_sha": args.sha, "deployment_id": plan["deployment_id"],
-                          "accepted_sha": args.sha if current["status"] == "accepted" else None,
-                          "failed_stage": current.get("failed_stage"), "recovery_error": current.get("recovery_error"),
-                          "server_build": 0}
+                state = controller.status(plan["deployment_id"])
+                retry = transfer_retry(plan, state)
+                require(state["plan"] == plan and (plan.get("overlap_from") or retry in
+                        ("resume", "ssh_upload", "retry_upload")), "resume_ci_state_not_retryable")
+                current = controller.resume(plan["deployment_id"], abort_only=not plan.get("overlap_from"))
+                result = controller_result(plan, current)
             else:
                 result = deploy(repo, host, args.sha, args.run_id, args.attempt, args.directory)
     except (DeploymentError, VerificationError, ArtifactManifestError, OSError, ValueError, KeyError,

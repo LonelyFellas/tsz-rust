@@ -1284,7 +1284,10 @@ def pull_artifact(plan, download):
                             remaining -= len(block)
                             require(remaining >= 0, "artifact_pull_size_mismatch")
                             digest.update(block)
-                            archive.write(block)
+                            try:
+                                archive.write(block)
+                            except OSError:
+                                raise HostError("artifact_archive_write_failed") from None
                 except (OSError, http.client.HTTPException):
                     raise HostError("artifact_pull_failed") from None
                 require(remaining == 0, "artifact_pull_size_mismatch")

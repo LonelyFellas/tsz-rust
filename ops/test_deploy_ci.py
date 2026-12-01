@@ -167,6 +167,43 @@ class DeploymentTests(unittest.TestCase):
                 self.assertEqual(host.actions.count("install"), 1)
                 self.assertFalse((root / "deployment/state/active").exists())
 
+    def test_ci_resumes_only_an_unmutated_upload_after_a_busy_observation(self):
+        for remote_mutated in (False, True):
+            with self.subTest(remote_mutated=remote_mutated), tempfile.TemporaryDirectory() as directory:
+                root = Path(directory)
+                plan, host, gate = plan_fixture(root)
+                ci.atomic_json(root / "plan.json", plan)
+                action = host.action
+
+                def fail_pull(step, plan):
+                    if step == "upload":
+                        raise DeploymentError("artifact_pull_failed")
+                    action(step, plan)
+
+                controller = ci.Controller(root / "state", gate, host)
+                with patch.object(host, "action", side_effect=fail_pull), \
+                     patch.object(host, "observe", side_effect=DeploymentError("remote_operation_busy")):
+                    first = controller.apply(plan)
+                self.assertEqual(ci.controller_result(plan, first)["retry_action"], "resume")
+                self.assertEqual(host.owner, plan["deployment_id"])
+                host.mutated = remote_mutated
+                with patch.object(ci, "SshHost", return_value=host), patch.object(ci, "Github", return_value=gate), \
+                     patch("signal.signal"), contextlib.redirect_stdout(io.StringIO()):
+                    ci.main(["resume", "--sha", plan["source"]["git_sha"], "--run-id", str(plan["ci"]["run_id"]),
+                             "--attempt", str(plan["ci"]["verification_attempt"]), "--directory", str(root)])
+                result = json.loads((root / "result.json").read_text())
+                self.assertEqual(result["deployment_id"], plan["deployment_id"])
+                self.assertFalse(host.recovered)
+                if remote_mutated:
+                    self.assertEqual(result["status"], "manual_required")
+                    self.assertIsNone(result["retry_action"])
+                    self.assertEqual(host.owner, plan["deployment_id"])
+                else:
+                    self.assertEqual(result["status"], "blocked")
+                    self.assertEqual(result["retry_action"], "ssh_upload")
+                    self.assertIsNone(host.owner)
+                    self.assertFalse((root / "state/active").exists())
+
     def test_archive_rejects_paths_links_and_duplicate_files(self):
         for kind in ("traversal", "link", "duplicate"):
             with self.subTest(kind=kind), tempfile.TemporaryDirectory() as directory:
@@ -416,9 +453,15 @@ class WorkflowScriptTests(unittest.TestCase):
         self.fake("python3", """from pathlib import Path
 if sys.argv[1] == '-c':
     os.execv(sys.executable, [sys.executable, *sys.argv[1:]])
+sys.path.insert(0, os.environ['OPS'])
+from deploy_ci import controller_result
 directory = Path(sys.argv[sys.argv.index('--directory') + 1])
 if directory.name == 'attempt-1':
-    (directory / 'result.json').write_text(os.environ['FAKE_RESULT'])
+    state = json.loads(os.environ['FAKE_RESULT'])
+    plan = {'deployment_id': 'fixture', 'source': {'git_sha': os.environ['DEPLOY_SHA']}}
+    if 'status' in state:
+        state = controller_result(plan, state)
+    (directory / 'result.json').write_text(json.dumps(state))
     sys.exit(12)
 sys.exit(int(os.environ.get('SECOND_EXIT', '0')))
 """)
@@ -428,7 +471,7 @@ sys.exit(int(os.environ.get('SECOND_EXIT', '0')))
             (blocked_pull, pull, [pull, []], 0),
             (blocked_pull, pull, [pull, []], 23),
             ({"status": "blocked", "failed_stage": "artifact_upload_failed"}, [], [[], []], 0),
-            ({"status": "manual_required", "recovery_error": "remote_operation_busy"}, [], [[], []], 0),
+            ({"status": "manual_required", "recovery_error": "remote_operation_busy"}, [], [[]], 0),
             ({"status": "manual_required", "failed_stage": "artifact_pull_failed",
               "recovery_error": "remote_operation_busy"}, pull, [pull], 0),
             ({"failed_stage": "artifact_pull_failed"}, pull, [pull], 0),
@@ -440,6 +483,7 @@ sys.exit(int(os.environ.get('SECOND_EXIT', '0')))
             with self.subTest(evidence=evidence, arguments=arguments, second_exit=second_exit):
                 root = self.directory / f"evidence-{index}"
                 result, calls = self.run_script("run_deploy_ci.sh", str(root), *arguments,
+                                                OPS=str(WorkflowTests.root / "ops"),
                                                 FAKE_RESULT=json.dumps(evidence), SECOND_EXIT=str(second_exit))
                 deploy_calls = [call for call in calls if call[:3] == ["-u", "ops/deploy_ci.py", "deploy"]]
                 self.assertEqual(deploy_calls, [
@@ -455,37 +499,41 @@ sys.exit(int(os.environ.get('SECOND_EXIT', '0')))
                     self.assertEqual(result.returncode, 0, result.stderr)
 
 
-    def test_overlap_waits_for_same_owner_before_switching_to_ssh(self):
+    def test_runner_resumes_the_staging_transaction_before_switching_to_ssh(self):
         self.fake("sleep", "")
         self.fake("python3", """from pathlib import Path
 if sys.argv[1] == '-c':
     os.execv(sys.executable, [sys.executable, *sys.argv[1:]])
+sys.path.insert(0, os.environ['OPS'])
+from deploy_ci import controller_result
 directory = Path(sys.argv[sys.argv.index('--directory') + 1])
 if directory.name == 'attempt-1':
-    (directory / 'plan.json').write_text(json.dumps({'overlap_from': 'b' * 40}))
+    plan = {'deployment_id':'fixture','source':{'git_sha':os.environ['DEPLOY_SHA']},
+            'overlap_from':os.environ['OVERLAP']}
     status = os.environ['RESUME_STATUS'] if sys.argv[3] == 'resume' else 'manual_required'
-    (directory / 'result.json').write_text(json.dumps({
-        'status': status, 'failed_stage': 'artifact_pull_failed',
-        'recovery_error': 'remote_operation_busy' if status == 'manual_required' else None,
-    }))
+    state = {'status':status, 'failed_stage':'artifact_pull_failed', 'mutation_started':False, 'pending':'upload',
+             'recovery_error':'remote_operation_busy' if status == 'manual_required' else None}
+    (directory / 'result.json').write_text(json.dumps(controller_result(plan, state)))
     sys.exit(12)
 """)
-        for outcome in ("blocked", "manual_required"):
-            with self.subTest(outcome=outcome):
-                root = self.directory / outcome
-                result, calls = self.run_script("run_deploy_ci.sh", str(root), "--pull-from-github",
-                                                RESUME_STATUS=outcome)
-                commands = [call for call in calls if call[:2] == ["-u", "ops/deploy_ci.py"]]
-                resumes = [call for call in commands if call[2] == "resume"]
-                for call in resumes:
-                    self.assertEqual(call[call.index("--directory") + 1], str(root / "attempt-1"))
-                if outcome == "blocked":
-                    self.assertEqual([call[2] for call in commands], ["deploy", "resume", "deploy"])
-                    self.assertNotIn("--pull-from-github", commands[-1])
-                    self.assertEqual(result.returncode, 0, result.stderr)
-                else:
-                    self.assertEqual([call[2] for call in commands], ["deploy", "resume", "resume", "resume"])
-                    self.assertNotEqual(result.returncode, 0)
+        for overlap in ("", "b" * 40):
+            for outcome in ("blocked", "manual_required"):
+                with self.subTest(overlap=overlap, outcome=outcome):
+                    root = self.directory / f"{overlap}-{outcome}"
+                    result, calls = self.run_script("run_deploy_ci.sh", str(root), "--pull-from-github",
+                                                    OPS=str(WorkflowTests.root / "ops"),
+                                                    OVERLAP=overlap, RESUME_STATUS=outcome)
+                    commands = [call for call in calls if call[:2] == ["-u", "ops/deploy_ci.py"]]
+                    for call in commands:
+                        if call[2] == "resume":
+                            self.assertEqual(call[call.index("--directory") + 1], str(root / "attempt-1"))
+                    if outcome == "blocked":
+                        self.assertEqual([call[2] for call in commands], ["deploy", "resume", "deploy"])
+                        self.assertNotIn("--pull-from-github", commands[-1])
+                        self.assertEqual(result.returncode, 0, result.stderr)
+                    else:
+                        self.assertEqual([call[2] for call in commands], ["deploy", "resume", "resume", "resume"])
+                        self.assertNotEqual(result.returncode, 0)
 
 
 if __name__ == "__main__":

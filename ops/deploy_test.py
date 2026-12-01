@@ -385,12 +385,15 @@ class Controller:
         self.host.finish_unlock(state["plan"])
         state.update(status="accepted", phase="accepted", pending=None)
 
-    def recover(self, state):
+    def recover(self, state, *, abort_only=False):
         plan = state["plan"]
         try:
             observed = self.host.observe(plan)
             if observed.get("owner") not in (None, state["deployment_id"]):
                 raise DeploymentError("remote_owner_mismatch")
+            if abort_only and (observed.get("mutation_started") is not False
+                               or observed.get("accepted") or observed.get("recovered")):
+                raise DeploymentError("upload_recovery_not_pre_cutover")
             if "completed" in observed:
                 state["remote_progress"] = {key: observed[key] for key in ("pending", "completed", "cutover", "live_slots", "live_slots_error")
                                             if key in observed}
@@ -423,7 +426,7 @@ class Controller:
             self.save(state, "manual_required")
         return state
 
-    def resume(self, deployment_id):
+    def resume(self, deployment_id, *, abort_only=False):
         with self.writer(deployment_id):
             state = json.loads(self.path(deployment_id).read_text())
             self.validate_state(state)
@@ -444,7 +447,7 @@ class Controller:
             if owner != {"owner": deployment_id}:
                 raise DeploymentError("local_owner_mismatch")
             # Recovery is deliberately monotonic: never re-run an uncertain forward step.
-            return self.recover(state)
+            return self.recover(state, abort_only=abort_only)
 
     def status(self, deployment_id):
         state = json.loads(self.path(deployment_id).read_text())
