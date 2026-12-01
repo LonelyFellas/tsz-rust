@@ -118,6 +118,18 @@ def live(args, root, stack):
 
     start(old)
     slots.wait_until(lambda: slots.ready(old), "first_api_ready")
+    # A standby may wait for ownership, but losing its supervisor must take
+    # it out of service while the old instance still owns traffic and jobs.
+    invalid_owner = root / "unreadable-owner"
+    invalid_owner.mkdir()
+    invalid_owner.with_suffix(".lock").touch()
+    broken = launch("broken-standby", [target.binary], env={
+        **env, "PORT": str(target.port), "TSZ_WORKER_SLOT_FILE": str(invalid_owner),
+    })
+    slots.wait_until(lambda: broken.poll() is not None or slots.ready(target), "broken_standby_start_timeout")
+    assert broken.wait(timeout=3) != 0, "standby with a failed supervisor must exit unsuccessfully"
+    assert "deployment_worker_supervisor_failed" in (root / "broken-standby.log").read_text()
+    assert not slots.ready(target) and slots.ready(old)
     try:
         run([*nginx, "-t"])
     except subprocess.CalledProcessError as error:
