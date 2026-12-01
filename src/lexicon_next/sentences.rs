@@ -15,7 +15,7 @@ use axum::{
 };
 use sha2::{Digest, Sha256};
 use sqlx::{PgConnection, PgPool, Postgres, QueryBuilder, Row};
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use uuid::Uuid;
 
 const DETAILS_HEADER: &str = "x-tsz-next-sentence-details";
@@ -109,80 +109,102 @@ pub(super) fn decode(row: sqlx::postgres::PgRow) -> Result<NextSentence, AppErro
     })
 }
 
-pub(super) async fn hydrate(
-    conn: &mut PgConnection,
-    sentence: &mut NextSentence,
-) -> Result<(), AppError> {
-    let rows = sqlx::query(
-        "SELECT id,source_variant_id,source_dialect,source_segments,state,target_kind,target_source,target_word_id,target_publication_id,target_pos_id,target_base_form_id,target_sense_id,target_form_id,target_variant_id,target_dialect,pending_headword,pending_gloss FROM lexicon_next.sentence_associations WHERE sentence_id=$1 ORDER BY source_variant_id,source_start",
-    )
-    .bind(sentence.id)
-    .fetch_all(&mut *conn)
-    .await
-    .map_err(AppError::internal)?;
-    for variant in &mut sentence.draft.variants {
-        let associations = rows
-            .iter()
-            .filter(|row| row.get::<Uuid, _>("source_variant_id") == variant.id)
-            .map(|row| {
-                let segments =
-                    serde_json::from_value(row.get::<serde_json::Value, _>("source_segments"))
-                        .map_err(AppError::internal)?;
-                let target = match row.get::<String, _>("state").as_str() {
-                    "linked" => NextSentenceTarget::Linked {
-                        target_source: match row.get::<String, _>("target_source").as_str() {
-                            "v3" => None,
-                            "lexicon_next" => {
-                                Some(crate::lexicon::dto::AssociationTargetSource::LexiconNext)
-                            }
-                            _ => return Err(language::invalid()),
-                        },
-                        target_entry_id: row.get("target_word_id"),
-                        target_pos_id: row.get("target_pos_id"),
-                        target_base_form_id: row.get("target_base_form_id"),
-                        target_form_id: row.get("target_form_id"),
-                        target_variant_id: row.get("target_variant_id"),
-                        target_sense_id: row.get("target_sense_id"),
-                        target_dialect: row
-                            .get::<Option<String>, _>("target_dialect")
-                            .map(|value| {
-                                crate::lexicon::dto::Dialect::parse(&value)
-                                    .ok_or_else(language::invalid)
-                            })
-                            .transpose()?,
-                        target_publication_id: row.get("target_publication_id"),
-                    },
-                    "entry_only" => NextSentenceTarget::EntryOnly {
-                        target_source: match row.get::<String, _>("target_source").as_str() {
-                            "v3" => None,
-                            "lexicon_next" => {
-                                Some(crate::lexicon::dto::AssociationTargetSource::LexiconNext)
-                            }
-                            _ => return Err(language::invalid()),
-                        },
-                        target_entry_id: row.get("target_word_id"),
-                    },
-                    "pending" => NextSentenceTarget::Pending {
-                        kind: row.get::<String, _>("target_kind"),
-                        headword: row.get::<String, _>("pending_headword"),
-                        gloss: row.get("pending_gloss"),
-                    },
-                    _ => {
-                        return Err(AppError::internal(anyhow::anyhow!(
-                            "invalid sentence association state"
-                        )));
-                    }
-                };
-                Ok(NextSentenceAnnotation {
-                    id: row.get("id"),
-                    source_dialect: row.get("source_dialect"),
-                    source_segments: segments,
-                    target,
+fn decode_association(row: &sqlx::postgres::PgRow) -> Result<NextSentenceAnnotation, AppError> {
+    let segments = serde_json::from_value(row.get::<serde_json::Value, _>("source_segments"))
+        .map_err(AppError::internal)?;
+    let target = match row.get::<String, _>("state").as_str() {
+        "linked" => NextSentenceTarget::Linked {
+            target_source: match row.get::<String, _>("target_source").as_str() {
+                "v3" => None,
+                "lexicon_next" => Some(crate::lexicon::dto::AssociationTargetSource::LexiconNext),
+                _ => return Err(language::invalid()),
+            },
+            target_entry_id: row.get("target_word_id"),
+            target_pos_id: row.get("target_pos_id"),
+            target_base_form_id: row.get("target_base_form_id"),
+            target_form_id: row.get("target_form_id"),
+            target_variant_id: row.get("target_variant_id"),
+            target_sense_id: row.get("target_sense_id"),
+            target_dialect: row
+                .get::<Option<String>, _>("target_dialect")
+                .map(|value| {
+                    crate::lexicon::dto::Dialect::parse(&value).ok_or_else(language::invalid)
                 })
-            })
-            .collect::<Result<Vec<_>, AppError>>()?;
-        if !associations.is_empty() {
-            variant.associations = Some(associations);
+                .transpose()?,
+            target_publication_id: row.get("target_publication_id"),
+        },
+        "entry_only" => NextSentenceTarget::EntryOnly {
+            target_source: match row.get::<String, _>("target_source").as_str() {
+                "v3" => None,
+                "lexicon_next" => Some(crate::lexicon::dto::AssociationTargetSource::LexiconNext),
+                _ => return Err(language::invalid()),
+            },
+            target_entry_id: row.get("target_word_id"),
+        },
+        "pending" => NextSentenceTarget::Pending {
+            kind: row.get::<String, _>("target_kind"),
+            headword: row.get::<String, _>("pending_headword"),
+            gloss: row.get("pending_gloss"),
+        },
+        _ => {
+            return Err(AppError::internal(anyhow::anyhow!(
+                "invalid sentence association state"
+            )));
+        }
+    };
+    Ok(NextSentenceAnnotation {
+        id: row.get("id"),
+        source_dialect: row.get("source_dialect"),
+        source_segments: segments,
+        target,
+    })
+}
+
+pub(super) async fn hydrate_associations(
+    conn: &mut PgConnection,
+    sentences: &mut [NextSentence],
+) -> Result<(), AppError> {
+    let mut by_variant: HashMap<_, Vec<_>> = sentences
+        .iter()
+        .flat_map(|sentence| {
+            sentence
+                .draft
+                .variants
+                .iter()
+                .map(move |variant| ((sentence.id, variant.id), Vec::new()))
+        })
+        .collect();
+    if by_variant.is_empty() {
+        return Ok(());
+    }
+    let sentence_ids: Vec<_> = sentences.iter().map(|sentence| sentence.id).collect();
+    let mut rows = sqlx::query(
+        "SELECT sentence_id, id, source_variant_id, source_dialect, source_segments, state,
+            target_kind, target_source, target_word_id, target_publication_id, target_pos_id,
+            target_base_form_id, target_sense_id, target_form_id, target_variant_id,
+            target_dialect, pending_headword, pending_gloss
+         FROM lexicon_next.sentence_associations
+         WHERE sentence_id=ANY($1) ORDER BY sentence_id,source_variant_id,source_start",
+    )
+    .bind(&sentence_ids)
+    .fetch(conn);
+    while let Some(row) = futures_util::TryStreamExt::try_next(&mut rows)
+        .await
+        .map_err(AppError::internal)?
+    {
+        let key = (row.get("sentence_id"), row.get("source_variant_id"));
+        if let Some(associations) = by_variant.get_mut(&key) {
+            associations.push(decode_association(&row)?);
+        }
+    }
+    for sentence in sentences {
+        for variant in &mut sentence.draft.variants {
+            // Documents written before relational associations keep their original value.
+            if let Some(associations) = by_variant.remove(&(sentence.id, variant.id))
+                && !associations.is_empty()
+            {
+                variant.associations = Some(associations);
+            }
         }
     }
     Ok(())
@@ -346,7 +368,7 @@ async fn get(pool: &PgPool, id: Uuid) -> Result<NextSentence, AppError> {
         .ok_or_else(|| AppError::not_found("例句不存在"))?;
     let mut sentence = decode(row)?;
     let mut conn = pool.acquire().await.map_err(AppError::internal)?;
-    hydrate(&mut conn, &mut sentence).await?;
+    hydrate_associations(&mut conn, std::slice::from_mut(&mut sentence)).await?;
     Ok(sentence)
 }
 
