@@ -2,7 +2,6 @@ import os
 import pathlib
 import re
 import subprocess
-import sys
 import tempfile
 import unittest
 
@@ -214,113 +213,48 @@ class CiWorkflowTests(unittest.TestCase):
         self.assertNotRegex(self.workflow, r"(?i)cache.*(test[-_ ]?pass|test[-_ ]?result)")
         self.assertNotRegex(self.workflow, r"(?i)(database_url|redis_url).*cache")
 
-    def test_ci15_release_container_marks_workspace_safe_before_git_checks(self) -> None:
+    def test_release_builder_checks_jammy_abi_and_tools_before_checkout(self) -> None:
         release = self._job("release-artifact")
-        safe_directory = (
-            'git config --global --add safe.directory "$GITHUB_WORKSPACE"'
-        )
-
-        self.assertIn(safe_directory, release)
-        self.assertLess(
-            release.index(safe_directory),
-            release.index('test "$(git rev-parse HEAD)" = "$GITHUB_SHA"'),
-        )
-
-    def test_release_downloads_have_bounded_mirror_fallback(self) -> None:
-        release = self._job("release-artifact")
-        match = re.search(
-            r"(?ms)^      - name: Install build dependencies\n.*?^        run: \|\n(.*?)(?=^      - name:)",
+        self.assertIn("    runs-on: ubuntu-22.04", release)
+        self.assertNotIn("    container:", release)
+        self.assertNotIn("apt-get", release)
+        self.assertIn('test "$(git rev-parse HEAD)" = "$GITHUB_SHA"', release)
+        check = re.search(
+            r"(?ms)^      - name: Verify release build environment\n"
+            r"        run: \|\n(.*?)^      - name: Check out repository",
             release,
         )
-        self.assertIsNotNone(match)
-        script = "\n".join(line[10:] for line in match.group(1).splitlines())
-        self.assertIn("--download-only", script)
-        self.assertIn("--no-download", script)
-        self.assertIn("APT::Update::Error-Mode=any", script)
-        self.assertNotIn("mirror+file:", script)
+        self.assertIsNotNone(check)
+        script = "\n".join(line[10:] for line in check.group(1).splitlines())
 
-        for failure in ("none", "update", "download", "all"):
-            with self.subTest(failure=failure), tempfile.TemporaryDirectory() as directory:
-                root = pathlib.Path(directory)
-                sources = root / "sources.list"
-                sources.write_text("deb http://archive.ubuntu.com/ubuntu/ jammy main\n")
-                log = root / "calls"
-                archives = root / "default-archives"
-                (archives / "partial").mkdir(parents=True)
-                timeout = root / "timeout"
-                timeout.write_text(
-                    "#!/bin/sh\n"
-                    'printf "timeout %s %s\\n" "$1" "$2" >> "$CALL_LOG"\n'
-                    "shift 2\n"
-                    'exec "$@"\n'
-                )
-                timeout.chmod(0o755)
-                apt = root / "apt-get"
-                apt.write_text(
-                    "#!/bin/sh\n"
-                    'source=$(cut -d " " -f 2 "$APT_SOURCES")\n'
-                    'printf "%s %s\\n" "$source" "$*" >> "$CALL_LOG"\n'
-                    'archives="$DEFAULT_ARCHIVES"\n'
-                    'for arg in "$@"; do\n'
-                    '  case "$arg" in Dir::Cache::archives=*) archives=${arg#*=} ;; esac\n'
-                    "done\n"
-                    'case "$*" in\n'
-                    '  *update) rm -f "$DEFAULT_ARCHIVES"/*.deb "$DEFAULT_ARCHIVES"/partial/*.deb ;;\n'
-                    '  *--no-download*) test -f "$archives/complete.deb"; exit $? ;;\n'
-                    "esac\n"
-                    '[ "$FAILURE" != all ] || exit 100\n'
-                    'case "$source:$FAILURE:$*" in\n'
-                    "  *azure.archive*:update:*update) exit 124 ;;\n"
-                    '  *azure.archive*:download:*--download-only*) touch "$archives/progress.deb"; exit 124 ;;\n'
-                    '  *:download:*--download-only*) test -f "$archives/progress.deb" || exit 100 ;;\n'
-                    "esac\n"
-                    'case "$*" in *--download-only*) touch "$archives/complete.deb" ;; esac\n'
-                )
-                apt.chmod(0o755)
-                sed = root / "sed"
-                sed.write_text(
-                    f"#!{sys.executable}\n"
-                    "import subprocess, sys\n"
-                    "args = sys.argv[1:]\n"
-                    "if sys.platform == 'darwin': args.insert(1, '')\n"
-                    "raise SystemExit(subprocess.call(['/usr/bin/sed', *args]))\n"
-                )
-                sed.chmod(0o755)
-                result = subprocess.run(
-                    ["/bin/sh"],
-                    input=script.replace("/etc/apt/sources.list", str(sources)),
-                    text=True,
+        with tempfile.TemporaryDirectory() as directory:
+            root = pathlib.Path(directory)
+            os_release = root / "os-release"
+            certificates = root / "ca-certificates.crt"
+            certificates.write_text("fixture")
+            script = script.replace("/etc/os-release", str(os_release))
+            script = script.replace("/etc/ssl/certs/ca-certificates.crt", str(certificates))
+            for tool in ("cc", "c++", "make", "cmake", "pkg-config", "git", "curl", "python3", "objdump"):
+                (root / tool).symlink_to("/usr/bin/true")
+            for tool, output in (("uname", "MACHINE"), ("getconf", "LIBC")):
+                program = root / tool
+                program.write_text(f'#!/bin/sh\necho "${output}"\n')
+                program.chmod(0o755)
+
+            def verify(version="22.04", machine="x86_64", libc="glibc 2.35"):
+                os_release.write_text(f"ID=ubuntu\nVERSION_ID={version}\n")
+                return subprocess.run(
+                    ["/bin/sh", "-c", script],
+                    env={"PATH": directory, "MACHINE": machine, "LIBC": libc},
                     capture_output=True,
-                    env={
-                        **os.environ,
-                        "PATH": f"{root}:{os.environ['PATH']}",
-                        "CALL_LOG": str(log),
-                        "APT_SOURCES": str(sources),
-                        "DEFAULT_ARCHIVES": str(archives),
-                        "TMPDIR": str(root),
-                        "FAILURE": failure,
-                    },
-                    timeout=10,
-                )
-                calls = log.read_text().splitlines()
-                self.assertTrue(all(
-                    line in ("timeout --kill-after=5s 30s", "timeout --kill-after=5s 90s")
-                    for line in calls if line.startswith("timeout ")
-                ))
-                downloads = [line for line in calls if "--download-only" in line]
-                installs = [line for line in calls if "--no-download" in line]
-                if failure == "all":
-                    self.assertNotEqual(result.returncode, 0)
-                    self.assertEqual(installs, [])
-                    self.assertEqual(len([line for line in calls if line.endswith(" update")]), 3)
-                else:
-                    self.assertEqual(result.returncode, 0, result.stderr)
-                    self.assertEqual(len(installs), 1)
-                    self.assertIn("--download-only", calls[-2])
-                    self.assertIn("--no-download", calls[-1])
-                    self.assertEqual(len(downloads), 2 if failure == "download" else 1)
-                    expected_host = "azure.archive.ubuntu.com" if failure == "none" else "archive.ubuntu.com"
-                    self.assertTrue(installs[0].startswith(f"http://{expected_host}/ubuntu/ "))
+                ).returncode
+
+            self.assertEqual(verify(), 0)
+            self.assertNotEqual(verify(version="24.04"), 0)
+            self.assertNotEqual(verify(machine="aarch64"), 0)
+            self.assertNotEqual(verify(libc="glibc 2.39"), 0)
+            (root / "cmake").unlink()
+            self.assertNotEqual(verify(), 0)
 
     def test_ci12_quality_and_unit_doc_keep_every_original_gate(self) -> None:
         quality = self._job("quality-checks")
