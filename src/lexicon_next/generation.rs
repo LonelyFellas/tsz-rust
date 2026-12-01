@@ -10,9 +10,10 @@ use crate::{
     error::{AppError, ErrorCode},
     lexicon::assistant::candidates::AssistantCandidatePos,
     question_bank::worker::AgentConfig,
+    reliability::GenerationAgentDeadline,
     state::AppState,
 };
-use axum::{Json, extract::State, http::HeaderMap};
+use axum::{Extension, Json, extract::State, http::HeaderMap};
 use chrono::{DateTime, Utc};
 use deadpool_redis::redis::Script;
 use reqwest::{Response, StatusCode};
@@ -668,29 +669,38 @@ fn endpoint_missing(response: &Response) -> bool {
 
 #[utoipa::path(post,path="/api/v1/admin/lexicon-next/entries/{id}/generation",tag="admin-lexicon-next",security(("bearer_auth"=[])),
     params(("id"=Uuid,Path),("x-tsz-next-grammar-sub-pos"=Option<String>,Header,description="v1 accepts catalog-scoped grammar subcategory recommendations."),("x-tsz-next-section-candidates"=Option<String>,Header,description="v1 enables reuse for independent section generation."),("x-tsz-next-relation-targets"=Option<String>,Header,description="v1 accepts optional published lexicon targets on relation candidates."),("x-tsz-next-equivalent-suggestions"=Option<String>,Header,description="v1 accepts catalog-scoped equivalent suggestions.")),request_body=NextAgentInput,responses((status=200,body=NextAgentResult),(status=401),(status=403),(status=404),(status=409),(status=422),(status=429),(status=503)))]
-pub async fn advance(
+pub(crate) async fn advance(
     State(state): State<AppState>,
+    Extension(deadline): Extension<GenerationAgentDeadline>,
     auth: AdminAuth,
     ApiPath(id): ApiPath<Uuid>,
     headers: HeaderMap,
     ApiJson(input): ApiJson<NextAgentInput>,
 ) -> Result<Json<NextAgentResult>, AppError> {
-    let entry = editable(&state, &auth, id, input.base_revision, &input.sections).await?;
-    let (config, body, grammar_sub_pos, medium) =
-        prepare(&state, &auth, id, &input, entry, &headers).await?;
+    let (config, body, grammar_sub_pos, medium) = tokio::time::timeout_at(deadline.0, async {
+        let entry = editable(&state, &auth, id, input.base_revision, &input.sections).await?;
+        prepare(&state, &auth, id, &input, entry, &headers).await
+    })
+    .await
+    .map_err(|_| unavailable())??;
     let shared_candidates =
         supports_section_candidates(&headers) && reusable_section(&input.sections, true).is_some();
-    let timeout = Duration::from_secs(50);
-    let response = if input.force_refresh {
-        let refresh = send(config, "refresh", &body, timeout, shared_candidates).await?;
-        if endpoint_missing(&refresh) {
-            send(config, "advance", &body, timeout, shared_candidates).await?
-        } else {
-            refresh
-        }
-    } else {
-        send(config, "advance", &body, timeout, shared_candidates).await?
+    let remaining = || {
+        deadline
+            .0
+            .checked_duration_since(tokio::time::Instant::now())
+            .filter(|duration| !duration.is_zero())
+            .ok_or_else(unavailable)
     };
+    let operation = if input.force_refresh {
+        "refresh"
+    } else {
+        "advance"
+    };
+    let mut response = send(config, operation, &body, remaining()?, shared_candidates).await?;
+    if input.force_refresh && endpoint_missing(&response) {
+        response = send(config, "advance", &body, remaining()?, shared_candidates).await?;
+    }
     if response.status() == StatusCode::CONFLICT {
         return Err(AppError::conflict(
             ErrorCode::RevisionConflict,

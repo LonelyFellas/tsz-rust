@@ -212,19 +212,28 @@ pub(super) async fn persist(
     entry: Uuid,
     draft: &NextDraft,
 ) -> Result<(), AppError> {
-    let ids = draft
-        .grammar_structures
+    let grammars = draft.grammar_structures.as_deref().unwrap_or_default();
+    let mut node_ids: Vec<_> = grammars
         .iter()
-        .flatten()
-        .flat_map(|g| std::iter::once(g.id).chain(g.variants.iter().map(|v| v.id)))
-        .collect::<Vec<_>>();
-    if ids.is_empty() {
+        .flat_map(|grammar| grammar.variants.iter().map(|variant| variant.id))
+        .collect();
+    // Stable nodes outlive removal from the draft. Their current outgoing links must not.
+    sqlx::query(
+        "DELETE FROM lexicon_next.grammar_form_links WHERE entry_id=$1 AND source_variant_id <> ALL($2)",
+    )
+    .bind(entry)
+    .bind(&node_ids)
+    .execute(&mut *conn)
+    .await
+    .map_err(AppError::internal)?;
+    node_ids.extend(grammars.iter().map(|grammar| grammar.id));
+    if node_ids.is_empty() {
         return Ok(());
     }
     let claimed: bool = sqlx::query_scalar(
         "SELECT EXISTS(SELECT 1 FROM lexicon_next.form_editor_nodes WHERE id=ANY($1))",
     )
-    .bind(&ids)
+    .bind(&node_ids)
     .fetch_one(&mut *conn)
     .await
     .map_err(AppError::internal)?;

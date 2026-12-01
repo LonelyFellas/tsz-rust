@@ -15,14 +15,7 @@ async fn run() -> anyhow::Result<()> {
     let pool = tsz_rust::platform::connect_db(&database_url).await?;
     let report = match command.as_str() {
         "dry-run" => serde_json::to_value(rich_text_repair_scan::dry_run(&pool).await?)?,
-        "apply" => serde_json::to_value(
-            rich_text_repair_scan::apply(
-                &pool,
-                &std::env::var("MIGRATION_MANIFEST_DIGEST")
-                    .context("MIGRATION_MANIFEST_DIGEST is required")?,
-            )
-            .await?,
-        )?,
+        "apply" => serde_json::to_value(rich_text_repair_scan::apply_from_env(&pool).await?)?,
         _ => anyhow::bail!("unknown command: {command}"),
     };
     println!("{}", serde_json::to_string_pretty(&report)?);

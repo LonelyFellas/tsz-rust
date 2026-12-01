@@ -35,11 +35,7 @@ async fn run() -> anyhow::Result<()> {
                     tsz_rust::lexicon::rich_text_repair_scan::dry_run(&pool).await?,
                 )?,
                 "apply" => serde_json::to_value(
-                    tsz_rust::lexicon::rich_text_repair_scan::apply(
-                        &pool,
-                        &std::env::var("MIGRATION_MANIFEST_DIGEST")?,
-                    )
-                    .await?,
+                    tsz_rust::lexicon::rich_text_repair_scan::apply_from_env(&pool).await?,
                 )?,
                 _ => anyhow::bail!("unknown repair operation: {operation}"),
             };
