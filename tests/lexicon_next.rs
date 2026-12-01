@@ -6670,6 +6670,79 @@ async fn unified_sentence_drafts_are_atomic_scoped_and_permission_checked(pool: 
 }
 
 #[sqlx::test]
+async fn inline_sentence_resources_group_links_and_keep_legacy_variants(pool: PgPool) {
+    let actor = admin(&pool, SENTENCE_EDIT).await;
+    let state = AppState::for_test(pool.clone());
+    let entry = create(&state, actor).await;
+    let path = format!("/entries/{}", entry["id"].as_str().unwrap());
+    let mut ids = [Uuid::new_v4(), Uuid::new_v4()];
+    ids.sort();
+    let [first, second] = ids;
+    let mut word = draft();
+    word["senses"][0]["sentence_ids"] = json!([second, first]);
+
+    let pending = |dialect: &str, surface: &str, start: usize| {
+        json!({
+            "id": Uuid::new_v4(), "source_dialect": dialect,
+            "source_segments": [{"start": start, "end": start + surface.len(), "surface": surface}],
+            "target": {"state":"pending","kind":"word","headword":surface}
+        })
+    };
+    let rain = pending("uk", "Rain", 0);
+    let falls = pending("uk", "falls", 5);
+    let snow = pending("us", "Snow", 0);
+    let wind = pending("uk", "Wind", 0);
+    let mut first_uk = sentence_variant("en-GB", "zh-Hans", "Rain falls.");
+    first_uk["associations"] = json!([falls, rain]);
+    let mut first_us = sentence_variant("en-US", "zh-Hans", "Snow falls.");
+    first_us["associations"] = json!([snow]);
+    let mut second_uk = sentence_variant("en-GB", "zh-Hans", "Wind rises.");
+    second_uk["associations"] = json!([wind]);
+    let changes = json!([
+        {"id":first,"target_locale":"en-GB","medium_locale":"zh-Hans","variant":first_uk},
+        {"id":first,"target_locale":"en-US","medium_locale":"zh-Hans","variant":first_us},
+        {"id":second,"target_locale":"en-GB","medium_locale":"zh-Hans","variant":second_uk}
+    ]);
+    let (status, saved) = publications::full_call(
+        &state,
+        actor,
+        "PUT",
+        &path,
+        json!({"expected_revision":1,"draft":word,"sentence_changes":changes}),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{saved}");
+
+    // The UK variants rely on relational rows. The historical US variant only has JSON links.
+    sqlx::query("UPDATE lexicon_next.sentences SET document=document #- '{variants,0,associations}' WHERE id=ANY($1)")
+        .bind(&ids[..]).execute(&pool).await.unwrap();
+    sqlx::query("DELETE FROM lexicon_next.sentence_associations WHERE source_variant_id=$1")
+        .bind(serde_json::from_value::<Uuid>(first_us["id"].clone()).unwrap())
+        .execute(&pool)
+        .await
+        .unwrap();
+
+    let (status, read) = publications::full_call(&state, actor, "GET", &path, Value::Null).await;
+    assert_eq!(status, StatusCode::OK, "{read}");
+    let resources = read["sentence_resources"].as_array().unwrap();
+    assert_eq!(resources.len(), 2);
+    assert_eq!(resources[0]["id"], json!(first));
+    assert_eq!(resources[1]["id"], json!(second));
+    assert_eq!(
+        resources[0]["draft"]["variants"][0]["associations"],
+        json!([rain, falls])
+    );
+    assert_eq!(
+        resources[0]["draft"]["variants"][1]["associations"],
+        json!([snow])
+    );
+    assert_eq!(
+        resources[1]["draft"]["variants"][0]["associations"],
+        json!([wind])
+    );
+}
+
+#[sqlx::test]
 async fn next_sentence_association_roundtrips_to_a_next_entry_target(pool: PgPool) {
     let actor = admin(
         &pool,

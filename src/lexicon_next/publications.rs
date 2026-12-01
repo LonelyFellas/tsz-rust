@@ -84,16 +84,28 @@ pub async fn read(
         .map(|row| decode(row, &headers))
         .transpose()?;
     let mut changed = current.as_ref().is_none_or(|p| p.revision != row.1);
-    if let Some(publication) = &current {
-        for sentence in &publication.snapshot.sentence_resources {
-            let revision: Option<i64> =
-                sqlx::query_scalar("SELECT revision FROM lexicon_next.sentences WHERE id=$1")
-                    .bind(sentence.id)
-                    .fetch_optional(&mut *tx)
-                    .await
-                    .map_err(AppError::internal)?;
-            changed |= revision != Some(sentence.revision);
-        }
+    if let Some(publication) = &current
+        && !changed
+        && !publication.snapshot.sentence_resources.is_empty()
+    {
+        let (ids, revisions): (Vec<_>, Vec<_>) = publication
+            .snapshot
+            .sentence_resources
+            .iter()
+            .map(|sentence| (sentence.id, sentence.revision))
+            .unzip();
+        changed = sqlx::query_scalar(
+            "SELECT EXISTS (
+                 SELECT 1 FROM unnest($1::uuid[], $2::bigint[]) AS frozen(id, revision)
+                 LEFT JOIN lexicon_next.sentences s ON s.id=frozen.id
+                 WHERE s.revision IS DISTINCT FROM frozen.revision
+             )",
+        )
+        .bind(ids)
+        .bind(revisions)
+        .fetch_one(&mut *tx)
+        .await
+        .map_err(AppError::internal)?;
     }
     let dialect_senses = if super::supports_pairs(&headers) && row.0 == "published" {
         match &current {

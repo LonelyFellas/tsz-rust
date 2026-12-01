@@ -44,12 +44,11 @@ pub(super) async fn resources(
     if rows.len() != ids.len() {
         return Err(invalid("部分关联例句不存在，请重新加载词条"));
     }
-    let mut result = Vec::with_capacity(rows.len());
-    for row in rows {
-        let mut sentence = sentences::decode(row)?;
-        sentences::hydrate(conn, &mut sentence).await?;
-        result.push(sentence);
-    }
+    let mut result = rows
+        .into_iter()
+        .map(sentences::decode)
+        .collect::<Result<Vec<_>, _>>()?;
+    sentences::hydrate_associations(conn, &mut result).await?;
     Ok(result)
 }
 

@@ -716,6 +716,29 @@ async fn publication_binds_shared_sentence_versions_and_permissions(pool: PgPool
         .0,
         StatusCode::FORBIDDEN
     );
+
+    // A frozen resource may outlive the live sentence; its disappearance is an unpublished change.
+    sqlx::query("DELETE FROM lexicon_next.sentence_references WHERE sentence_id=$1")
+        .bind(sentence)
+        .execute(&pool)
+        .await
+        .unwrap();
+    sqlx::query("DELETE FROM lexicon_next.sentences WHERE id=$1")
+        .bind(sentence)
+        .execute(&pool)
+        .await
+        .unwrap();
+    let (status, missing) = full_call(
+        &state,
+        actor,
+        "GET",
+        &format!("{path}/publication"),
+        Value::Null,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{missing}");
+    assert_eq!(missing["current"], published);
+    assert_eq!(missing["has_unpublished_changes"], true);
 }
 
 #[sqlx::test]
