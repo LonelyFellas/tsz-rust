@@ -40,6 +40,8 @@ def run(args, **kwargs):
 
 
 def live(args, root, stack):
+    for artifact in (args.bridge, args.candidate):
+        assert run([artifact, "deploy-worker-handoff-version"]).strip() == b"1"
     pg_port, redis_port, web_port, tls_port, internal_port = [port() for _ in range(5)]
     assert len({pg_port, redis_port, web_port, tls_port, internal_port}) == 5
     pg = ["psql", "-XqAt", "-h", "127.0.0.1", "-p", str(pg_port), "-U", "postgres",
@@ -102,7 +104,10 @@ def live(args, root, stack):
     (root / "web.inc").write_text("return 404;\n")
     conf_path = root / "nginx.conf"
     conf_path.write_text(f"worker_processes 2; pid {root}/nginx.pid; error_log stderr notice; "
-                         f"events {{ worker_connections 512; }} http {{ access_log off; {conf} }}")
+                         f"events {{ worker_connections 512; }} http {{ access_log off; "
+                         f"client_body_temp_path {root}/body; proxy_temp_path {root}/proxy; "
+                         f"fastcgi_temp_path {root}/fastcgi; scgi_temp_path {root}/scgi; "
+                         f"uwsgi_temp_path {root}/uwsgi; {conf} }}")
     nginx = [args.nginx, "-p", str(root), "-c", str(conf_path)]
     env = {
         "PATH": os.environ["PATH"],
@@ -276,11 +281,12 @@ AllowUsers {user}
             raise AssertionError(argv)
 
         def worker_ids(_run, *, shutting_only=False):
+            # This isolated nginx has only workers as children (no cache manager).
+            # Under amd64 emulation ps may retain the original command line after fork.
             rows = run(["ps", "-axo", "pid=,ppid=,command="]).decode().splitlines()
             return {row.split()[0]: row.split()[2:] for row in rows
-                    if row.split()[1] == str(proxy.pid) and (
-                        "nginx: worker process is shutting down" if shutting_only else "nginx: worker process"
-                    ) in row}
+                    if row.split()[1] == str(proxy.pid)
+                    and (not shutting_only or "nginx: worker process is shutting down" in row)}
 
         def drained(workers):
             return not set(workers) & set(worker_ids(None))
@@ -357,9 +363,20 @@ AllowUsers {user}
             assert loaded["draft"]["headword"] == "cutoverfixture"
             assert sql(f"SELECT count(*) FROM lexicon_next.entries WHERE owner_id='{actor}'") == "1"
             assert sql(f"SELECT count(*) FROM lexicon_next.draft_revisions WHERE entry_id='{entry['id']}'") == "1"
+            status, served, _, candidate_entry = request(admin, "POST", "admin/lexicon-next/entries", {
+                "target_language": "en", "kind": "word", "headword": "candidatefixture",
+            }, token=token)
+            assert status == 201 and served == str(target.port)
             host.switch_overlap_route(plan, old, key="rollback_route")
             host.drain_overlap(plan, target, old, key="rollback_route")
             assert request(admin, "GET", f"admin/lexicon-next/entries/{entry['id']}", token=token)[1] == str(old.port)
+            status, served, _, reread = request(admin, "GET", f"admin/lexicon-next/entries/{candidate_entry['id']}", token=token)
+            assert status == 200 and served == str(old.port)
+            assert reread["id"] == candidate_entry["id"] and reread["revision"] == candidate_entry["revision"]
+            assert reread["draft"]["headword"] == "candidatefixture"
+            assert sql(f"SELECT count(*) FROM lexicon_next.entries WHERE owner_id='{actor}'") == "2"
+            assert sql(f"SELECT count(*) FROM lexicon_next.draft_revisions WHERE entry_id IN "
+                       f"('{entry['id']}', '{candidate_entry['id']}')") == "2"
             host.switch_overlap_route(plan, target, key="second_forward_route")
             host.drain_overlap(plan, old, target, key="second_forward_route")
 
@@ -379,10 +396,10 @@ AllowUsers {user}
     print(json.dumps({"https_requests": sum(evidence.values()), "per_path_by_slot": {
         path: [evidence[(path, str(slot.port))] for slot in (old, target)]
         for path, _ in evidence}, "failures": len(errors), "admin_refresh_rotations": len(cookies) - 1,
-        "in_flight_lexicon_writes": 1, "persisted_entries": 1, "persisted_revisions": 1,
+        "in_flight_lexicon_writes": 1, "persisted_entries": 2, "persisted_revisions": 2,
         "unready_candidate_rejected": True, "rejected_config": True, "rejected_reload": True,
         "routing_reconciled": True, "actual_ssh_disconnect": bool(ssh), "rollback": True,
-        "worker_handoff": True}, sort_keys=True))
+        "old_reads_candidate_write": True, "worker_handoff": True}, sort_keys=True))
 
 
 if __name__ == "__main__":

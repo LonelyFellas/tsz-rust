@@ -14,6 +14,7 @@ import time
 from types import SimpleNamespace
 import urllib.error
 import urllib.request
+import uuid
 import zipfile
 
 from artifact_test_runtime import IsolatedRuntime, NoRedirect, VerificationError, digest
@@ -208,12 +209,8 @@ def prepare_bundle(repo, candidate, directory):
     return bundle
 
 
-def migration_evidence(repo, host, bundle, baseline):
-    info = json.loads((bundle / "deploy-info.json").read_text())
-    interval = migration_interval(info, baseline["postgresql"]["migration_ledger"], recovery_mode="forward_only")
-    if not interval["versions"]:
-        return
-    previous = bundle.parent / "baseline-artifact"
+def download_baseline(repo, host, directory, baseline):
+    previous = directory / "baseline-artifact"
     ci = baseline["deployment_manifest"]["ci"]
     require(type(ci.get("artifact_id")) is int, "accepted_baseline_artifact_identity_required")
     try:
@@ -226,6 +223,83 @@ def migration_evidence(repo, host, bundle, baseline):
     else:
         repo.download(metadata, previous, {"tsz-rust", "tsz-rust.sha256", "tsz-rust.manifest.json"})
         atomic_json(previous / "artifact.json", metadata)
+    return previous, deployed
+
+
+def run_overlap_rehearsal(old, new):
+    # The runner mounts only verified binaries and trusted probe sources. Services have no external network.
+    ops = Path(__file__).resolve().parent
+    image = subprocess.run(["docker", "build", "--platform", "linux/amd64", "-q", str(ops / "cutover-rehearsal")],
+                           capture_output=True, text=True, timeout=600, check=True).stdout.strip()
+    name = "tsz-cutover-" + uuid.uuid4().hex
+    label = "tsz.cutover-rehearsal=" + name
+    args = ["docker", "create", "--name", name, "--label", label, "--init", "--network", "none", "--platform", "linux/amd64"]
+    for source, target in ((ops, "/ops"), (old, "/bridge"), (new, "/candidate")):
+        args.extend(["--mount", f"type=bind,src={source.resolve()},dst={target},readonly"])
+    args.extend([image, "--bridge", "/bridge", "--candidate", "/candidate", "--nginx", "/usr/sbin/nginx",
+                 "--template", "/ops/cutover-rehearsal/routes.conf"])
+    inventory = ["docker", "ps", "-aq", "--no-trunc", "--filter", "label=" + label, "--filter", f"name=^/{name}$"]
+    try:
+        subprocess.run(args, capture_output=True, check=True, timeout=60)
+        result = subprocess.run(["docker", "start", "-a", name], capture_output=True, text=True, timeout=300)
+        require(result.returncode == 0, "overlap_rehearsal_failed")
+        return json.loads(result.stdout)
+    finally:
+        # Creation may have completed even if its client timed out or received SIGTERM.
+        owned = subprocess.run(inventory, capture_output=True, text=True, check=True, timeout=60).stdout.split()
+        if owned:
+            subprocess.run(["docker", "rm", "-fv", *owned], capture_output=True, check=True, timeout=60)
+            remaining = subprocess.run(inventory, capture_output=True, text=True, check=True, timeout=60).stdout
+            require(not remaining.strip(), "overlap_rehearsal_cleanup_failed")
+
+
+def verify_overlap_pair(repo, host, bundle, baseline, candidate_sha):
+    previous, _ = download_baseline(repo, host, bundle.parent, baseline)
+    accepted = baseline["deployment_manifest"]
+    old = previous / "tsz-rust"
+    new = bundle / "tsz-rust"
+    receipt = json.loads((bundle / "release-smoke-receipt.json").read_text())
+    old_hash = digest(old)
+    new_hash = digest(new)
+    require(old_hash == accepted["artifact"]["sha256"] == baseline["service"]["process_sha256"]
+            and new_hash == receipt["artifact_sha256"] and candidate_sha == receipt["source"]["git_sha"],
+            "overlap_artifact_identity_mismatch")
+    # The container runs as an unprivileged user. Only these two files are mounted from the bundle.
+    old.chmod(0o555)
+    new.chmod(0o555)
+    with measured_phase("overlap_rehearsal", []):
+        observations = run_overlap_rehearsal(old, new)
+    atomic_json(bundle / "overlap-receipt.json", {
+        "baseline_sha": accepted["source"]["git_sha"], "baseline_sha256": old_hash,
+        "candidate_sha": candidate_sha, "candidate_sha256": new_hash, "checks": observations,
+    })
+
+
+def select_overlap(repo, host, bundle, baseline, sha, has_migrations):
+    configured = os.environ.get("TSZ_TEST_API_OVERLAP_PAIR", "")
+    if not configured:
+        return None
+    accepted = baseline["deployment_manifest"]["source"]["git_sha"]
+    if configured != "auto":
+        require(re.fullmatch(r"[0-9a-f]{40}:[0-9a-f]{40}", configured), "invalid_api_overlap_pair")
+        old, new = configured.split(":")
+        if new != sha:
+            return None
+        require(old == accepted, "api_overlap_baseline_changed")
+        require(not has_migrations, "overlap_requires_exact_compatible_baseline_and_no_migrations")
+    elif has_migrations:
+        return None
+    verify_overlap_pair(repo, host, bundle, baseline, sha)
+    return accepted
+
+
+def migration_evidence(repo, host, bundle, baseline):
+    info = json.loads((bundle / "deploy-info.json").read_text())
+    interval = migration_interval(info, baseline["postgresql"]["migration_ledger"], recovery_mode="forward_only")
+    if not interval["versions"]:
+        return False
+    previous, deployed = download_baseline(repo, host, bundle.parent, baseline)
+    ci = baseline["deployment_manifest"]["ci"]
     atomic_json(bundle / "baseline.json", baseline)
     manifest = json.loads((bundle / "tsz-rust.manifest.json").read_text())
     args = SimpleNamespace(
@@ -241,6 +315,7 @@ def migration_evidence(repo, host, bundle, baseline):
     # unavailable here. Fetch only when an actual migration needs rehearsal.
     prepare_runtime_images()
     rehearse(args)
+    return True
 
 
 def prepare_runtime_images():
@@ -340,18 +415,15 @@ def deploy(repo, host, sha, run_id, attempt, directory):
         return {**candidate, "status": "skipped", "reason": "verified_inputs_unchanged",
                 "accepted_sha": accepted_sha, "server_writes": 0}
     bundle = prepare_bundle(repo, candidate, Path(directory) / "release")
-    migration_evidence(repo, host, bundle, baseline)
+    has_migrations = migration_evidence(repo, host, bundle, baseline)
+    overlap = select_overlap(repo, host, bundle, baseline, sha, has_migrations)
     candidate = repo.candidate(sha, run_id, attempt)
     if candidate["status"] != "current":
         return candidate
     options = {"recovery_policy": {"kind": "forward_only"}}
-    overlap = os.environ.get("TSZ_TEST_API_OVERLAP_PAIR", "")
     if overlap:
-        require(re.fullmatch(r"[0-9a-f]{40}:[0-9a-f]{40}", overlap), "invalid_api_overlap_pair")
-        declared_baseline, declared_candidate = overlap.split(":")
-        if declared_candidate == sha:
-            require(declared_baseline == accepted_sha, "api_overlap_baseline_changed")
-            options["overlap_from"] = declared_baseline
+        options["overlap_from"] = overlap
+        options["overlap_evidence"] = json.loads((bundle / "overlap-receipt.json").read_text())
     plan = build_plan(bundle, repo, host, **options)
     atomic_json(Path(directory) / "plan.json", plan)
     controller = Controller(Path(directory) / "state", repo, host)
@@ -410,7 +482,7 @@ def main(argv=None):
             else:
                 result = deploy(repo, host, args.sha, args.run_id, args.attempt, args.directory)
     except (DeploymentError, VerificationError, ArtifactManifestError, OSError, ValueError, KeyError,
-            subprocess.TimeoutExpired, zipfile.BadZipFile) as error:
+            subprocess.SubprocessError, zipfile.BadZipFile) as error:
         result = {"status": "failed", "candidate_sha": args.sha,
                   "reason": str(error) if isinstance(error, (DeploymentError, VerificationError)) else type(error).__name__}
     value = write_result(args.directory, result, started)

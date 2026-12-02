@@ -134,6 +134,20 @@ def check_plan(plan):
         or plan["migration"]["candidate_version"] != plan["migration"]["baseline_version"]
     ):
         raise DeploymentError("overlap_requires_exact_compatible_baseline_and_no_migrations")
+    if "overlap_evidence" in plan:
+        proof = plan["overlap_evidence"]
+        if (not plan.get("overlap_from") or proof.get("baseline_sha") != plan["overlap_from"]
+                or proof.get("baseline_sha256") != old_digest
+                or proof.get("candidate_sha") != plan["source"]["git_sha"]
+                or proof.get("candidate_sha256") != plan["artifact_sha256"]):
+            raise DeploymentError("overlap_artifact_identity_mismatch")
+        checks = proof.get("checks", {})
+        if (checks.get("failures") != 0 or checks.get("admin_refresh_rotations", 0) < 1
+                or checks.get("in_flight_lexicon_writes") != 1
+                or checks.get("persisted_entries") != 2 or checks.get("persisted_revisions") != 2
+                or any(checks.get(name) is not True for name in
+                       ("old_reads_candidate_write", "worker_handoff", "rollback", "routing_reconciled"))):
+            raise DeploymentError("overlap_rehearsal_incomplete")
     if plan["migration"]["candidate_version"] != plan["migration"]["baseline_version"]:
         evidence = json.loads(Path(plan["migration_receipt_path"]).read_text())
         policy = plan.get("recovery_policy") or {}
@@ -172,7 +186,7 @@ def check_plan(plan):
     return manifest
 
 
-def build_plan(bundle, gate, host, *, recovery_policy=None, overlap_from=None):
+def build_plan(bundle, gate, host, *, recovery_policy=None, overlap_from=None, overlap_evidence=None):
     """Bundle contains downloaded files only. Gate and host perform fresh read-only queries."""
     folder = Path(bundle).resolve()
     manifest_path = folder / "tsz-rust.manifest.json"
@@ -206,6 +220,8 @@ def build_plan(bundle, gate, host, *, recovery_policy=None, overlap_from=None):
     }
     if overlap_from is not None:
         plan["overlap_from"] = overlap_from
+    if overlap_evidence is not None:
+        plan["overlap_evidence"] = overlap_evidence
     check_plan(plan)
     with measured_phase("github_gate", timings):
         gate.check(plan)
