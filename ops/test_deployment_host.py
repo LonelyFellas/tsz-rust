@@ -294,9 +294,7 @@ class HostOperationTests(unittest.TestCase):
                             self.assertEqual(host.pull_artifact(plan, download), {"done": "upload"})
                             opener.open.assert_called_once()
                         elif failure == "disk":
-                            archive_file = Mock()
-                            archive_file.write.side_effect = OSError("no space left")
-                            with patch.object(host.tempfile, "TemporaryFile", return_value=contextlib.nullcontext(archive_file)):
+                            with patch.object(host.os, "pwrite", side_effect=OSError("no space left")):
                                 with self.assertRaisesRegex(host.HostError, "^artifact_archive_write_failed$"):
                                     host.pull_artifact(plan, download)
                             self.assertFalse(incoming.exists())
@@ -319,6 +317,84 @@ class HostOperationTests(unittest.TestCase):
                     if failure == "url":
                         opener.open.assert_not_called()
                     self.assertEqual(host.BINARY.read_bytes(), original)
+
+    def test_parallel_pull_requires_four_exact_ranges_and_the_assembled_digest(self):
+        from threading import Barrier
+
+        data = bytes(range(251)) * 18001
+        download = {"url": "https://example.invalid/artifact", "archive_bytes": len(data),
+                    "archive_sha256": hashlib.sha256(data).hexdigest()}
+        for failure, expected in [(None, None), ("header", "artifact_pull_range_mismatch"),
+                                  ("short", "artifact_pull_size_mismatch"), ("ignored", "artifact_pull_failed"),
+                                  ("corrupt", "artifact_pull_digest_mismatch")]:
+            with self.subTest(failure=failure), tempfile.TemporaryFile() as archive:
+                simultaneous = Barrier(4, timeout=5)
+                intervals = []
+
+                def open_range(request, timeout):
+                    self.assertEqual(timeout, 20)
+                    start, end = map(int, request.get_header("Range").removeprefix("bytes=").split("-"))
+                    intervals.append((start, end + 1))
+                    simultaneous.wait()
+                    part = data[start:end + 1]
+                    if start == 0 and failure == "short":
+                        part = part[:-1]
+                    if start == 0 and failure == "corrupt":
+                        part = b"X" + part[1:]
+                    response = io.BytesIO(part)
+                    response.status = 200 if start == 0 and failure == "ignored" else 206
+                    response.getheader = lambda _: ("bytes 0-0/1" if start == 0 and failure == "header"
+                                                     else f"bytes {start}-{end}/{len(data)}")
+                    return response
+
+                with patch.object(host.urllib.request, "build_opener") as opener:
+                    opener.return_value.open.side_effect = open_range
+                    if expected:
+                        with self.assertRaisesRegex(host.HostError, "^" + expected + "$"):
+                            host.download_archive(archive, download)
+                    else:
+                        host.download_archive(archive, download)
+                        archive.seek(0)
+                        self.assertEqual(archive.read(), data)
+                self.assertEqual(sorted(intervals),
+                                 [(len(data) * i // 4, len(data) * (i + 1) // 4) for i in range(4)])
+
+    def test_ranged_pull_preserves_integrity_failure_alongside_network_failure(self):
+        from threading import Barrier, Event
+
+        size = 4 * 1024 * 1024
+        download = {"url": "https://example.invalid/artifact", "archive_bytes": size,
+                    "archive_sha256": "0" * 64}
+        simultaneous = Barrier(4, timeout=5)
+        cancelled = Event()
+
+        def open_range(request, timeout):
+            start, end = map(int, request.get_header("Range").removeprefix("bytes=").split("-"))
+            simultaneous.wait()
+            if start == 0:
+                raise OSError("network interrupted")
+            self.assertTrue(cancelled.wait(5))
+            response = io.BytesIO()
+            response.status = 206
+            response.getheader = lambda _: "bytes 0-0/1" if start == size // 4 else f"bytes {start}-{end}/{size}"
+            return response
+
+        shutdown = host.ThreadPoolExecutor.shutdown
+        def deadline_during_shutdown(executor, **kwargs):
+            shutdown(executor, **kwargs)
+            raise host.HostError("artifact_pull_failed")
+
+        for deadline in (False, True):
+            with self.subTest(deadline=deadline), contextlib.ExitStack() as stack:
+                cancelled.clear()
+                archive = stack.enter_context(tempfile.TemporaryFile())
+                opener = stack.enter_context(patch.object(host.urllib.request, "build_opener"))
+                stack.enter_context(patch.object(host, "Event", return_value=cancelled))
+                if deadline:
+                    stack.enter_context(patch.object(host.ThreadPoolExecutor, "shutdown", deadline_during_shutdown))
+                opener.return_value.open.side_effect = open_range
+                with self.assertRaisesRegex(host.HostError, "^artifact_pull_range_mismatch$"):
+                    host.download_archive(archive, download)
 
     def test_backup_and_atomic_install_bind_original_and_ci_digest(self):
         with tempfile.TemporaryDirectory() as directory:
