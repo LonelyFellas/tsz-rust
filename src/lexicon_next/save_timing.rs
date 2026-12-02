@@ -23,6 +23,7 @@ pub(super) enum Stage {
 }
 
 pub(super) struct SaveTiming {
+    request_span: tracing::Span,
     since: Instant,
     current: Stage,
     micros: [Option<u64>; Stage::ClientProjection as usize + 1],
@@ -32,6 +33,7 @@ pub(super) struct SaveTiming {
 impl SaveTiming {
     pub(super) fn new(senses: usize) -> Self {
         Self {
+            request_span: tracing::Span::current(),
             since: Instant::now(),
             current: Stage::HandlerChecks,
             micros: [None; Stage::ClientProjection as usize + 1],
@@ -56,6 +58,7 @@ impl Drop for SaveTiming {
         self.record_until(Instant::now());
         let us = &self.micros;
         tracing::info!(
+            parent: &self.request_span,
             event = "lexicon_next_save_timing",
             senses = self.senses,
             handler_checks_us = us[HandlerChecks as usize],
@@ -75,5 +78,36 @@ impl Drop for SaveTiming {
             commit_us = us[Commit as usize],
             client_projection_us = us[ClientProjection as usize],
         );
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::io::{Read, Seek};
+
+    #[test]
+    fn cancellation_outside_request_span_keeps_partial_sample_correlated() {
+        let mut output = tempfile::tempfile().unwrap();
+        let subscriber = tracing_subscriber::fmt()
+            .with_ansi(false)
+            .with_writer(output.try_clone().unwrap())
+            .finish();
+        tracing::subscriber::with_default(subscriber, || {
+            let timing = tracing::info_span!("http.request", request_id = "sample-request")
+                .in_scope(|| {
+                    let mut timer = SaveTiming::new(3);
+                    timer.enter(Stage::Acquire);
+                    timer
+                });
+            drop(timing);
+        });
+        output.rewind().unwrap();
+        let mut log = String::new();
+        output.read_to_string(&mut log).unwrap();
+        assert!(log.contains("request_id=\"sample-request\""));
+        assert!(log.contains("event=\"lexicon_next_save_timing\""));
+        assert!(log.contains("acquire_us="));
+        assert!(!log.contains("commit_us="));
     }
 }
