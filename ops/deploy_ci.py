@@ -232,18 +232,25 @@ def run_overlap_rehearsal(old, new):
     image = subprocess.run(["docker", "build", "--platform", "linux/amd64", "-q", str(ops / "cutover-rehearsal")],
                            capture_output=True, text=True, timeout=600, check=True).stdout.strip()
     name = "tsz-cutover-" + uuid.uuid4().hex
-    args = ["docker", "create", "--name", name, "--init", "--network", "none", "--platform", "linux/amd64"]
+    label = "tsz.cutover-rehearsal=" + name
+    args = ["docker", "create", "--name", name, "--label", label, "--init", "--network", "none", "--platform", "linux/amd64"]
     for source, target in ((ops, "/ops"), (old, "/bridge"), (new, "/candidate")):
         args.extend(["--mount", f"type=bind,src={source.resolve()},dst={target},readonly"])
     args.extend([image, "--bridge", "/bridge", "--candidate", "/candidate", "--nginx", "/usr/sbin/nginx",
                  "--template", "/ops/cutover-rehearsal/routes.conf"])
-    subprocess.run(args, capture_output=True, check=True, timeout=60)
+    inventory = ["docker", "ps", "-aq", "--no-trunc", "--filter", "label=" + label, "--filter", f"name=^/{name}$"]
     try:
+        subprocess.run(args, capture_output=True, check=True, timeout=60)
         result = subprocess.run(["docker", "start", "-a", name], capture_output=True, text=True, timeout=300)
         require(result.returncode == 0, "overlap_rehearsal_failed")
         return json.loads(result.stdout)
     finally:
-        subprocess.run(["docker", "rm", "-fv", name], capture_output=True, check=True, timeout=60)
+        # Creation may have completed even if its client timed out or received SIGTERM.
+        owned = subprocess.run(inventory, capture_output=True, text=True, check=True, timeout=60).stdout.split()
+        if owned:
+            subprocess.run(["docker", "rm", "-fv", *owned], capture_output=True, check=True, timeout=60)
+            remaining = subprocess.run(inventory, capture_output=True, text=True, check=True, timeout=60).stdout
+            require(not remaining.strip(), "overlap_rehearsal_cleanup_failed")
 
 
 def verify_overlap_pair(repo, host, bundle, baseline, candidate_sha):

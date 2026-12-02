@@ -132,6 +132,29 @@ class DeploymentTests(unittest.TestCase):
             self.assertFalse(ci.publication_input("docs/features/plan.md"))
             self.assertFalse(ci.publication_input("tests/boundary.rs"))
 
+    def test_uncertain_container_create_cleans_owned_container_and_volumes(self):
+        for created in (False, True):
+            with self.subTest(created=created):
+                commands = []
+                def docker(args, **kwargs):
+                    action = args[1]
+                    commands.append(action)
+                    if action == "create":
+                        self.assertIn("--label", args)
+                        raise subprocess.TimeoutExpired(args, 60)
+                    if action == "ps":
+                        self.assertTrue(any(arg.startswith("label=tsz.cutover-rehearsal=") for arg in args))
+                        stdout = "owner-id" if created and "rm" not in commands else ""
+                    elif action == "rm":
+                        self.assertEqual(args[2:], ["-fv", "owner-id"])
+                        stdout = ""
+                    else:
+                        stdout = "image"
+                    return subprocess.CompletedProcess(args, 0, stdout=stdout)
+                with patch.object(ci.subprocess, "run", side_effect=docker), self.assertRaises(subprocess.TimeoutExpired):
+                    ci.run_overlap_rehearsal(Path("old"), Path("new"))
+                self.assertEqual(commands, ["build", "create", "ps"] + (["rm", "ps"] if created else []))
+
     def test_auto_cutover_uses_only_rehearsed_pair_without_migrations(self):
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
