@@ -878,6 +878,31 @@ async fn published_audio_survives_draft_removal_and_reclamation(pool: PgPool) {
     )
     .await;
     assert_eq!(status, StatusCode::OK, "{with_audio}");
+    // A ready asset owned by another entry must still block publication.
+    let other = create(&state, actor).await;
+    let other_id: Uuid = serde_json::from_value(other["id"].clone()).unwrap();
+    let entry_id: Uuid = serde_json::from_value(saved["id"].clone()).unwrap();
+    sqlx::query("UPDATE lexicon_next.audio_asset_references SET entry_id=$2 WHERE asset_id=$1")
+        .bind(asset)
+        .bind(other_id)
+        .execute(&pool)
+        .await
+        .unwrap();
+    let invalid = checked(&state, actor, &path, 3, 1).await;
+    assert_eq!(invalid["can_publish"], false);
+    assert!(
+        invalid["issues"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|row| row["node_id"] == saved["id"] && row["field"] == "audio_assets")
+    );
+    sqlx::query("UPDATE lexicon_next.audio_asset_references SET entry_id=$2 WHERE asset_id=$1")
+        .bind(asset)
+        .bind(entry_id)
+        .execute(&pool)
+        .await
+        .unwrap();
     let preview = checked(&state, actor, &path, 3, 1).await;
     assert_eq!(preview["can_publish"], true, "{preview}");
     let (status, published) = full_call(
@@ -992,6 +1017,66 @@ async fn publication_migration_round_trip_preserves_existing_drafts(pool: PgPool
     )
     .await;
     assert_eq!(read, initial);
+}
+
+#[sqlx::test]
+async fn publication_keeps_relation_order_and_repeated_targets(pool: PgPool) {
+    let actor = admin(&pool, PUBLISH).await;
+    let state = AppState::for_test(pool);
+    let mut targets = Vec::new();
+    for _ in 0..2 {
+        let (path, target) = fixture(&state, &state.pool, actor).await;
+        let preview = checked(&state, actor, &path, 2, 1).await;
+        let (status, published) = full_call(
+            &state,
+            actor,
+            "POST",
+            &format!("{path}/publications"),
+            command(&preview),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{published}");
+        targets.push((
+            target["id"].clone(),
+            target["draft"]["senses"][0]["id"].clone(),
+            published["id"].clone(),
+        ));
+    }
+    let (path, source) = fixture(&state, &state.pool, actor).await;
+    let mut content = source["draft"].clone();
+    let ordered = [(1, "synonym"), (0, "synonym"), (1, "antonym")];
+    content["senses"][0]["relations"] = json!(ordered.iter().map(|&(i, kind)| {
+        json!({"id":Uuid::now_v7(),"relation":kind,"target_word_id":targets[i].0,"target_sense_id":targets[i].1,"score":"80"})
+    }).collect::<Vec<_>>());
+    let (status, saved) = full_call(
+        &state,
+        actor,
+        "PUT",
+        &path,
+        json!({"expected_revision":2,"draft":content}),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{saved}");
+    let preview = checked(&state, actor, &path, 3, 1).await;
+    let (status, published) = full_call(
+        &state,
+        actor,
+        "POST",
+        &format!("{path}/publications"),
+        command(&preview),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{published}");
+    let frozen = published["snapshot"]["relation_targets"]
+        .as_array()
+        .unwrap();
+    assert_eq!(frozen.len(), ordered.len());
+    for (row, (index, _)) in frozen.iter().zip(ordered) {
+        assert_eq!(
+            (&row["entry_id"], &row["sense_id"], &row["publication_id"]),
+            (&targets[index].0, &targets[index].1, &targets[index].2)
+        );
+    }
 }
 
 #[sqlx::test]

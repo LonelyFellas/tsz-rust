@@ -319,66 +319,7 @@ async fn prepare(
             ));
         }
     }
-    let mut relation_targets = Vec::new();
-    for sense in &entry.draft.senses {
-        for relation in sense.relations.iter().flatten() {
-            if let (Some(target), Some(target_sense)) =
-                (relation.target_word_id, relation.target_sense_id)
-            {
-                let target_publication = sqlx::query("SELECT p.id,p.snapshot FROM lexicon_next.entries e JOIN LATERAL (SELECT id,snapshot FROM lexicon_next.publications WHERE entry_id=e.id ORDER BY lifecycle_revision DESC LIMIT 1) p ON true WHERE e.id=$1 AND e.status='published' AND e.target_language=$2 AND e.medium_locale=$3").bind(target).bind(&entry.target_language).bind(&entry.medium_locale).fetch_optional(&mut **tx).await.map_err(AppError::internal)?;
-                if let Some(row) = target_publication {
-                    let mut snapshot_value: serde_json::Value = row.get("snapshot");
-                    if let Some(draft) = snapshot_value.get_mut("draft") {
-                        super::model::strip_legacy_creation_detection(draft);
-                    }
-                    let snapshot: NextPublicationSnapshot =
-                        serde_json::from_value(snapshot_value).map_err(AppError::internal)?;
-                    if snapshot.draft.senses.iter().any(|s| s.id == target_sense) {
-                        let sense = snapshot
-                            .draft
-                            .senses
-                            .iter()
-                            .find(|s| s.id == target_sense)
-                            .expect("checked above");
-                        let medium = entry.medium_locale.as_deref().unwrap_or("zh-Hans");
-                        let gloss = sense
-                            .definitions
-                            .iter()
-                            .find(|d| d.locale == medium)
-                            .map(|d| d.text.clone())
-                            .or_else(|| {
-                                sense
-                                    .equivalents
-                                    .iter()
-                                    .find(|e| e.locale == medium)
-                                    .map(|e| e.text.clone())
-                            })
-                            .unwrap_or_default();
-                        relation_targets.push(NextPublicationRelation {
-                            entry_id: target,
-                            sense_id: target_sense,
-                            publication_id: row.get("id"),
-                            headword: snapshot.draft.headword.clone(),
-                            forms: super::forms::projection(&snapshot.draft)?,
-                            gloss,
-                        });
-                        continue;
-                    }
-                }
-                issues.push(issue(
-                    relation.id,
-                    "relations",
-                    "关联拓展词或目标词义尚未发布，请先发布目标或改为待关联文本",
-                ));
-            } else {
-                warnings.push(issue(
-                    relation.id,
-                    "relations",
-                    "拓展词尚未关联，将仅显示已填写的文本",
-                ));
-            }
-        }
-    }
+    let relation_targets = prepare_relation_targets(tx, &entry, &mut issues, &mut warnings).await?;
     issues.extend(super::components::publication_issues(tx, &mut entry).await?);
     let snapshot = NextPublicationSnapshot {
         draft: entry.draft,
@@ -395,17 +336,39 @@ async fn prepare(
             &mut assets,
         )?;
     }
-    let ids: Vec<_> = assets.keys().copied().collect();
-    sqlx::query("SELECT id FROM lexicon.audio_assets WHERE id=ANY($1) ORDER BY id FOR UPDATE")
-        .bind(&ids)
+    if !assets.is_empty() {
+        let (asset_ids, resource_ids): (Vec<Uuid>, Vec<Uuid>) =
+            assets.iter().map(|(&a, &r)| (a, r)).unzip();
+        // Keep the ordered lock and the subsequent validation in separate statements. A waiting
+        // lock can outlive the snapshot that was current when its statement started.
+        sqlx::query("SELECT id FROM lexicon.audio_assets WHERE id=ANY($1) ORDER BY id FOR UPDATE")
+            .bind(&asset_ids)
+            .fetch_all(&mut **tx)
+            .await
+            .map_err(AppError::internal)?;
+        let invalid = sqlx::query_scalar::<_, Uuid>(
+            "SELECT wanted.resource_id
+             FROM unnest($1::uuid[], $2::uuid[]) AS wanted(asset_id, resource_id)
+             WHERE NOT EXISTS (
+                 SELECT 1 FROM lexicon.audio_assets a
+                 WHERE a.id=wanted.asset_id AND a.reclamation_started_at IS NULL
+                   AND NOT EXISTS (SELECT 1 FROM lexicon.audio_generations g
+                                   WHERE g.asset_id=a.id AND g.state<>'ready')
+                   AND (EXISTS (SELECT 1 FROM lexicon_next.audio_asset_references r
+                                WHERE r.asset_id=a.id AND r.entry_id=wanted.resource_id)
+                     OR EXISTS (SELECT 1 FROM lexicon_next.sentence_audio_asset_references r
+                                WHERE r.asset_id=a.id AND r.sentence_id=wanted.resource_id))
+             )
+             ORDER BY wanted.asset_id",
+        )
+        .bind(&asset_ids)
+        .bind(&resource_ids)
         .fetch_all(&mut **tx)
         .await
         .map_err(AppError::internal)?;
-    for (asset, resource) in &assets {
-        let valid: bool = sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM lexicon.audio_assets a WHERE a.id=$1 AND a.reclamation_started_at IS NULL AND NOT EXISTS(SELECT 1 FROM lexicon.audio_generations g WHERE g.asset_id=a.id AND g.state<>'ready') AND (EXISTS(SELECT 1 FROM lexicon_next.audio_asset_references r WHERE r.asset_id=a.id AND r.entry_id=$2) OR EXISTS(SELECT 1 FROM lexicon_next.sentence_audio_asset_references r WHERE r.asset_id=a.id AND r.sentence_id=$2)))").bind(asset).bind(resource).fetch_one(&mut **tx).await.map_err(AppError::internal)?;
-        if !valid {
+        for resource in invalid {
             issues.push(issue(
-                *resource,
+                resource,
                 "audio_assets",
                 "音频资产未就绪、已失效或归属不匹配",
             ));
@@ -471,6 +434,113 @@ async fn prepare(
         assets,
         taxonomies,
     })
+}
+
+async fn prepare_relation_targets(
+    conn: &mut sqlx::PgConnection,
+    entry: &NextEntry,
+    issues: &mut Vec<NextPublicationIssue>,
+    warnings: &mut Vec<NextPublicationIssue>,
+) -> Result<Vec<NextPublicationRelation>, AppError> {
+    let mut by_entry = BTreeMap::<Uuid, Vec<(usize, Uuid)>>::new();
+    // A slot per linked relation preserves author order in both the snapshot and the preview token.
+    let mut slots = Vec::new();
+    for sense in &entry.draft.senses {
+        for relation in sense.relations.iter().flatten() {
+            if let (Some(target), Some(sense_id)) =
+                (relation.target_word_id, relation.target_sense_id)
+            {
+                by_entry
+                    .entry(target)
+                    .or_default()
+                    .push((slots.len(), sense_id));
+                slots.push((relation.id, None));
+            } else {
+                warnings.push(issue(
+                    relation.id,
+                    "relations",
+                    "拓展词尚未关联，将仅显示已填写的文本",
+                ));
+            }
+        }
+    }
+    if slots.is_empty() {
+        return Ok(Vec::new());
+    }
+    let target_ids: Vec<_> = by_entry.keys().copied().collect();
+    let mut rows = sqlx::query(
+        "SELECT e.id AS entry_id, p.id AS publication_id, p.snapshot
+         FROM lexicon_next.entries e
+         JOIN LATERAL (
+             SELECT id,snapshot FROM lexicon_next.publications WHERE entry_id=e.id
+             ORDER BY lifecycle_revision DESC LIMIT 1
+         ) p ON true
+         WHERE e.id=ANY($1) AND e.status='published' AND e.target_language=$2 AND e.medium_locale=$3",
+    )
+    .bind(&target_ids)
+    .bind(&entry.target_language)
+    .bind(&entry.medium_locale)
+    .fetch(conn);
+    let medium = entry.medium_locale.as_deref().unwrap_or("zh-Hans");
+    while let Some(row) = futures_util::TryStreamExt::try_next(&mut rows)
+        .await
+        .map_err(AppError::internal)?
+    {
+        let target: Uuid = row.get("entry_id");
+        let publication_id = row.get("publication_id");
+        let mut value: Value = row.get("snapshot");
+        if let Some(draft) = value.get_mut("draft") {
+            super::model::strip_legacy_creation_detection(draft);
+        }
+        let snapshot: NextPublicationSnapshot =
+            serde_json::from_value(value).map_err(AppError::internal)?;
+        let senses: BTreeMap<_, _> = snapshot.draft.senses.iter().map(|s| (s.id, s)).collect();
+        let mut matches = by_entry[&target]
+            .iter()
+            .filter_map(|&(index, id)| senses.get(&id).map(|&sense| (index, sense)))
+            .peekable();
+        if matches.peek().is_none() {
+            continue;
+        }
+        let forms = super::forms::projection(&snapshot.draft)?;
+        for (index, sense) in matches {
+            let gloss = sense
+                .definitions
+                .iter()
+                .find(|d| d.locale == medium)
+                .map(|d| &d.text)
+                .or_else(|| {
+                    sense
+                        .equivalents
+                        .iter()
+                        .find(|e| e.locale == medium)
+                        .map(|e| &e.text)
+                })
+                .cloned()
+                .unwrap_or_default();
+            slots[index].1 = Some(NextPublicationRelation {
+                entry_id: target,
+                sense_id: sense.id,
+                publication_id,
+                headword: snapshot.draft.headword.clone(),
+                forms: forms.clone(),
+                gloss,
+            });
+        }
+    }
+    let mut targets = Vec::with_capacity(slots.len());
+    for (relation_id, resolved) in slots {
+        if let Some(resolved) = resolved {
+            targets.push(resolved);
+        } else {
+            issues.push(issue(
+                relation_id,
+                "relations",
+                "关联拓展词或目标词义尚未发布，请先发布目标或改为待关联文本",
+            ));
+        }
+    }
+    Ok(targets)
 }
 
 fn collect_taxonomies(value: &Value, ids: &mut BTreeSet<Uuid>) -> Result<(), AppError> {
@@ -764,8 +834,18 @@ pub async fn publish(
     let publication = Uuid::now_v7();
     sqlx::query("UPDATE lexicon_next.entries SET status='published',lifecycle_revision=lifecycle_revision+1 WHERE id=$1").bind(id).execute(&mut *tx).await.map_err(AppError::internal)?;
     let row = sqlx::query("INSERT INTO lexicon_next.publications(id,entry_id,revision,lifecycle_revision,published_by_admin_id,snapshot) VALUES($1,$2,$3,$4,$5,$6) RETURNING *").bind(publication).bind(id).bind(input.base_revision).bind(input.base_lifecycle_revision + 1).bind(auth.subject).bind(serde_json::to_value(&prepared.snapshot).map_err(AppError::internal)?).fetch_one(&mut *tx).await.map_err(AppError::internal)?;
-    for (asset, resource) in prepared.assets {
-        sqlx::query("INSERT INTO lexicon_next.publication_audio_references(publication_id,asset_id,resource_id) VALUES($1,$2,$3)").bind(publication).bind(asset).bind(resource).execute(&mut *tx).await.map_err(AppError::internal)?;
+    if !prepared.assets.is_empty() {
+        let (asset_ids, resource_ids): (Vec<_>, Vec<_>) = prepared.assets.into_iter().unzip();
+        sqlx::query(
+            "INSERT INTO lexicon_next.publication_audio_references(publication_id,asset_id,resource_id)
+             SELECT $1, asset_id, resource_id FROM unnest($2::uuid[], $3::uuid[]) AS r(asset_id,resource_id)",
+        )
+        .bind(publication)
+        .bind(asset_ids)
+        .bind(resource_ids)
+        .execute(&mut *tx)
+        .await
+        .map_err(AppError::internal)?;
     }
     for taxonomy in prepared.taxonomies {
         sqlx::query("INSERT INTO lexicon_next.publication_taxonomy_refs(publication_id,taxonomy_id) VALUES($1,$2)")
