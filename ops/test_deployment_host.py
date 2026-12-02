@@ -246,7 +246,7 @@ class HostOperationTests(unittest.TestCase):
                 self.assertEqual(host.sha(host.transaction(plan) / "incoming"), plan["artifact_sha256"])
 
     def test_github_pull_verifies_archive_and_binary_before_marking_upload_complete(self):
-        for failure in (None, "url", "network", "size", "archive_digest", "binary_digest", "completion_reply"):
+        for failure in (None, "url", "network", "disk", "size", "archive_digest", "binary_digest", "completion_reply"):
             with self.subTest(failure=failure), tempfile.TemporaryDirectory() as directory:
                 root = Path(directory)
                 with self.environment(root):
@@ -293,6 +293,14 @@ class HostOperationTests(unittest.TestCase):
                             self.assertEqual(incoming.read_bytes(), binary)
                             self.assertEqual(host.pull_artifact(plan, download), {"done": "upload"})
                             opener.open.assert_called_once()
+                        elif failure == "disk":
+                            archive_file = Mock()
+                            archive_file.write.side_effect = OSError("no space left")
+                            with patch.object(host.tempfile, "TemporaryFile", return_value=contextlib.nullcontext(archive_file)):
+                                with self.assertRaisesRegex(host.HostError, "^artifact_archive_write_failed$"):
+                                    host.pull_artifact(plan, download)
+                            self.assertFalse(incoming.exists())
+                            self.assertEqual(host.state(plan)["completed"], ["backup"])
                         elif failure:
                             with self.assertRaisesRegex(host.HostError, "artifact_pull_|uploaded_digest_mismatch") as error:
                                 host.pull_artifact(plan, download)
