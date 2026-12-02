@@ -57,6 +57,21 @@ pub fn router() -> Router<AppState> {
         );
         response
     });
+    let publication_headers =
+        axum::middleware::map_response(async |mut response: axum::response::Response| {
+            let headers = response.headers_mut();
+            headers.insert(
+                axum::http::header::CACHE_CONTROL,
+                axum::http::HeaderValue::from_static("private, no-store"),
+            );
+            headers.append(
+                axum::http::header::VARY,
+                axum::http::HeaderValue::from_static(
+                    "Authorization, X-TSZ-Next-Published-Sentence-Texts",
+                ),
+            );
+            response
+        });
     Router::new()
         .route("/workspace/entries", get(workspace_list))
         .route("/workspace/entries/{id}", get(workspace_read))
@@ -111,7 +126,9 @@ pub fn router() -> Router<AppState> {
         .route("/entries/{id}/view", get(view).layer(vary.clone()))
         .route(
             "/entries/{id}/publication",
-            get(publications::read).layer(vary.clone()),
+            get(publications::read)
+                .layer(vary.clone())
+                .layer(publication_headers.clone()),
         )
         .route(
             "/entries/{id}/publication-preview",
@@ -119,7 +136,9 @@ pub fn router() -> Router<AppState> {
         )
         .route(
             "/entries/{id}/publications",
-            axum::routing::post(publications::publish).layer(vary),
+            axum::routing::post(publications::publish)
+                .layer(vary)
+                .layer(publication_headers),
         )
         .layer(DefaultBodyLimit::max(
             crate::lexicon::validation::MAX_STEP_CONTENT_BODY_BYTES + 512 * 1024,

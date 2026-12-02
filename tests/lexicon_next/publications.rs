@@ -52,6 +52,7 @@ pub(super) async fn full_call(
         "sentences",
         "sentence-details",
         "sentence-associations",
+        "published-sentence-texts",
         "sentence-drafts",
         "equivalents",
         "relations",
@@ -588,6 +589,7 @@ async fn publication_binds_shared_sentence_versions_and_permissions(pool: PgPool
     let domain = equivalent_taxonomy(&pool, "domains", "published").await;
     let sentence = Uuid::now_v7();
     let mut variant = json!({"id":Uuid::now_v7(),"locale":"en-GB","level":"A1","content":{"version":2,"text":"Meet me in the centre.","annotations":[]},"translations":[],"metadata":{"register_ids":[],"domain_ids":[domain],"sources":[]}});
+    variant["translations"] = json!([{"id":Uuid::now_v7(),"locale":"zh-Hans","style":"balanced_fluency","content":{"version":2,"text":"在中心见。","annotations":[]}}]);
     variant["associations"] = json!([{
         "id":Uuid::now_v7(),
         "source_dialect":"uk",
@@ -630,12 +632,13 @@ async fn publication_binds_shared_sentence_versions_and_permissions(pool: PgPool
         StatusCode::CONFLICT
     );
     let preview = checked(&state, actor, &path, 3, 1).await;
+    let publish_request = command(&preview);
     let (status, published) = full_call(
         &state,
         actor,
         "POST",
         &format!("{path}/publications"),
-        command(&preview),
+        publish_request.clone(),
     )
     .await;
     assert_eq!(status, StatusCode::OK, "{published}");
@@ -717,6 +720,56 @@ async fn publication_binds_shared_sentence_versions_and_permissions(pool: PgPool
         StatusCode::FORBIDDEN
     );
 
+    let (status, restricted) = full_call(
+        &state,
+        reader,
+        "GET",
+        &format!("{path}/publication"),
+        Value::Null,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{restricted}");
+    assert_eq!(restricted["has_unpublished_changes"], true);
+    let restricted = &restricted["current"];
+    assert_eq!(restricted["snapshot"]["sentence_resources"], json!([]));
+    assert!(
+        restricted["snapshot"]["draft"]["senses"][0]
+            .get("sentence_ids")
+            .is_none()
+    );
+    let sense_id = content["senses"][0]["id"].as_str().unwrap();
+    assert_eq!(
+        restricted["sentence_texts"],
+        json!({
+            "by_sense": [{"sense_id":sense_id, "example_indices":[0]}],
+            "examples": [[{"locale":"en-GB","text":"The centre is nearby.","translations":[{"locale":"zh-Hans","text":"在中心见。"}]}]]
+        })
+    );
+    let (_, legacy) = call(
+        &state,
+        Some(reader),
+        "GET",
+        &format!("{path}/publication"),
+        Value::Null,
+    )
+    .await;
+    assert!(legacy["current"].get("sentence_texts").is_none());
+    assert_eq!(
+        legacy["current"]["snapshot"]["sentence_resources"],
+        json!([])
+    );
+    sqlx::query("DELETE FROM admin_permission_grants WHERE admin_id=$1 AND permission_key='sentences.access'").bind(actor).execute(&pool).await.unwrap();
+    let (status, replay) = full_call(
+        &state,
+        actor,
+        "POST",
+        &format!("{path}/publications"),
+        publish_request,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{replay}");
+    assert_eq!(&replay, restricted);
+    let full_reader = admin(&pool, &["words.access", "sentences.access"]).await;
     // A frozen resource may outlive the live sentence; its disappearance is an unpublished change.
     sqlx::query("DELETE FROM lexicon_next.sentence_references WHERE sentence_id=$1")
         .bind(sentence)
@@ -730,7 +783,7 @@ async fn publication_binds_shared_sentence_versions_and_permissions(pool: PgPool
         .unwrap();
     let (status, missing) = full_call(
         &state,
-        actor,
+        full_reader,
         "GET",
         &format!("{path}/publication"),
         Value::Null,
