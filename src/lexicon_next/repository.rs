@@ -329,7 +329,13 @@ pub async fn save(
         super::definitions::preserve(draft, &previous.draft);
     }
     super::definitions::validate(draft)?;
-    super::sentences::preserve(draft, &previous.draft, capabilities.sentences)?;
+    let can_read_sentences = access.has("sentences.access");
+    super::sentences::preserve(
+        draft,
+        &previous.draft,
+        capabilities.sentences,
+        can_read_sentences,
+    )?;
     super::components::prepare(&mut tx, draft, &previous).await?;
     let conn = &mut *tx;
     super::relations::prepare(conn, id, draft, &previous, capabilities.relations).await?;
@@ -450,11 +456,9 @@ pub async fn save(
         result.dialect_senses =
             Some(super::dialect_pairs::project(conn, id, next_revision, false).await?);
     }
-    if capabilities.sentence_drafts
-        && permissions::lock(&mut tx, actor)
-            .await?
-            .has("sentences.access")
-    {
+    if !can_read_sentences {
+        super::sentences::hide_references(&mut result.draft);
+    } else if capabilities.sentence_drafts {
         result.sentence_resources = Some(super::sentence_drafts::resources(&mut tx, draft).await?);
     }
     tx.commit().await.map_err(AppError::internal)?;

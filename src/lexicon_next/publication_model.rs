@@ -67,6 +67,40 @@ pub struct NextPublication {
     pub published_by_admin_id: Uuid,
     pub published_at: DateTime<Utc>,
     pub snapshot: NextPublicationSnapshot,
+    /// Read-only text from the frozen snapshot for readers without sentence resource access.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[schema(nullable = false)]
+    pub sentence_texts: Option<NextPublishedSentenceTexts>,
+}
+
+/// Positions refer only to examples within this response. Shared examples appear once.
+#[derive(Serialize, Deserialize, ToSchema)]
+#[serde(deny_unknown_fields)]
+pub struct NextPublishedSentenceTexts {
+    pub by_sense: Vec<NextPublishedSenseExamples>,
+    pub examples: Vec<Vec<NextPublishedSentenceVariant>>,
+}
+
+#[derive(Serialize, Deserialize, ToSchema)]
+#[serde(deny_unknown_fields)]
+pub struct NextPublishedSenseExamples {
+    pub sense_id: Uuid,
+    pub example_indices: Vec<usize>,
+}
+
+#[derive(Serialize, Deserialize, ToSchema)]
+#[serde(deny_unknown_fields)]
+pub struct NextPublishedSentenceVariant {
+    pub locale: String,
+    pub text: String,
+    pub translations: Vec<NextPublishedTranslationText>,
+}
+
+#[derive(Serialize, Deserialize, ToSchema)]
+#[serde(deny_unknown_fields)]
+pub struct NextPublishedTranslationText {
+    pub locale: String,
+    pub text: String,
 }
 #[derive(Serialize, ToSchema)]
 #[serde(deny_unknown_fields)]

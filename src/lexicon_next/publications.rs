@@ -50,19 +50,83 @@ fn decode(
         published_by_admin_id: row.get("published_by_admin_id"),
         published_at: row.get("published_at"),
         snapshot,
+        sentence_texts: None,
     })
 }
 
-#[utoipa::path(get, path="/api/v1/admin/lexicon-next/entries/{id}/publication", tag="admin-lexicon-next", security(("bearer_auth"=[])), params(("x-tsz-next-component-usages"=Option<String>,Header,description="v1 includes phrase component word links by sense."),("x-tsz-next-form-questions"=Option<String>,Header,description="v1 exposes concrete form question eligibility"),("id"=Uuid, Path),("x-tsz-next-dialect-pairs"=Option<String>, Header, description="v1: only reciprocal currently published peers are navigable")), responses((status=200, body=NextPublicationState), (status=401), (status=403), (status=404)))]
+// Project the HTTP response only, after internal version checks. The stored snapshot stays complete.
+fn for_reader(
+    mut publication: NextPublication,
+    can_read_resources: bool,
+    headers: &axum::http::HeaderMap,
+) -> NextPublication {
+    if can_read_resources {
+        return publication;
+    }
+    let resources = std::mem::take(&mut publication.snapshot.sentence_resources);
+    if headers
+        .get("x-tsz-next-published-sentence-texts")
+        .is_some_and(|v| v == "v1")
+    {
+        let indices: BTreeMap<_, _> = resources
+            .iter()
+            .enumerate()
+            .map(|(i, s)| (s.id, i))
+            .collect();
+        let by_sense = publication
+            .snapshot
+            .draft
+            .senses
+            .iter()
+            .filter_map(|sense| {
+                let positions: Vec<_> = sense
+                    .sentence_ids
+                    .as_ref()?
+                    .iter()
+                    .filter_map(|id| indices.get(id).copied())
+                    .collect();
+                (!positions.is_empty()).then_some(NextPublishedSenseExamples {
+                    sense_id: sense.id,
+                    example_indices: positions,
+                })
+            })
+            .collect();
+        let examples = resources
+            .into_iter()
+            .map(|s| {
+                s.draft
+                    .variants
+                    .into_iter()
+                    .map(|v| NextPublishedSentenceVariant {
+                        locale: v.locale,
+                        text: v.content.text().to_owned(),
+                        translations: v
+                            .translations
+                            .into_iter()
+                            .map(|t| NextPublishedTranslationText {
+                                locale: t.locale,
+                                text: t.content.text().to_owned(),
+                            })
+                            .collect(),
+                    })
+                    .collect()
+            })
+            .collect();
+        publication.sentence_texts = Some(NextPublishedSentenceTexts { by_sense, examples });
+    }
+    super::sentences::hide_references(&mut publication.snapshot.draft);
+    publication
+}
+
+#[utoipa::path(get, path="/api/v1/admin/lexicon-next/entries/{id}/publication", tag="admin-lexicon-next", security(("bearer_auth"=[])), params(("x-tsz-next-published-sentence-texts"=Option<String>,Header,description="v1 returns frozen plain text and translations for word readers without sentences.access. Full sentence resources always require sentences.access."),("x-tsz-next-component-usages"=Option<String>,Header,description="v1 includes phrase component word links by sense."),("x-tsz-next-form-questions"=Option<String>,Header,description="v1 exposes concrete form question eligibility"),("id"=Uuid, Path),("x-tsz-next-dialect-pairs"=Option<String>, Header, description="v1: only reciprocal currently published peers are navigable")), responses((status=200, body=NextPublicationState), (status=401), (status=403), (status=404)))]
 pub async fn read(
     State(state): State<AppState>,
     auth: AdminAuth,
     ApiPath(id): ApiPath<Uuid>,
     headers: axum::http::HeaderMap,
 ) -> Result<Json<NextPublicationState>, AppError> {
-    permissions::load(&state, &auth)
-        .await?
-        .require("words.access")?;
+    let access = permissions::load(&state, &auth).await?;
+    access.require("words.access")?;
     let mut tx = state.pool.begin().await.map_err(AppError::internal)?;
     sqlx::query("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ READ ONLY")
         .execute(&mut *tx)
@@ -126,7 +190,7 @@ pub async fn read(
         },
         lifecycle_revision: row.2,
         has_unpublished_changes: changed,
-        current,
+        current: current.map(|p| for_reader(p, access.has("sentences.access"), &headers)),
     }))
 }
 
@@ -633,7 +697,7 @@ pub async fn preview(
     Ok(Json(prepared.preview))
 }
 
-#[utoipa::path(post, path="/api/v1/admin/lexicon-next/entries/{id}/publications", tag="admin-lexicon-next", security(("bearer_auth"=[])), params(("X-TSZ-Test-Run"=Option<String>, Header, description="专用测试管理员的独占批次"),("x-tsz-next-component-usages"=Option<String>,Header,description="v1 includes phrase component word links by sense."),("x-tsz-next-form-questions"=Option<String>,Header,description="v1 exposes concrete form question eligibility"),("id"=Uuid, Path)), request_body=NextPublishInput, responses((status=200, body=NextPublication), (status=401), (status=403), (status=404), (status=409), (status=422)))]
+#[utoipa::path(post, path="/api/v1/admin/lexicon-next/entries/{id}/publications", tag="admin-lexicon-next", security(("bearer_auth"=[])), params(("x-tsz-next-published-sentence-texts"=Option<String>,Header,description="v1 includes frozen sentence texts on a restricted response, including idempotent replay."),("X-TSZ-Test-Run"=Option<String>, Header, description="专用测试管理员的独占批次"),("x-tsz-next-component-usages"=Option<String>,Header,description="v1 includes phrase component word links by sense."),("x-tsz-next-form-questions"=Option<String>,Header,description="v1 exposes concrete form question eligibility"),("id"=Uuid, Path)), request_body=NextPublishInput, responses((status=200, body=NextPublication), (status=401), (status=403), (status=404), (status=409), (status=422)))]
 pub async fn publish(
     State(state): State<AppState>,
     auth: AdminAuth,
@@ -675,7 +739,11 @@ pub async fn publish(
             .fetch_one(&mut *tx)
             .await
             .map_err(AppError::internal)?;
-        return Ok(Json(decode(row, &headers)?));
+        return Ok(Json(for_reader(
+            decode(row, &headers)?,
+            access.has("sentences.access"),
+            &headers,
+        )));
     }
     let prepared = prepare(
         &mut tx,
@@ -708,5 +776,9 @@ pub async fn publish(
     }
     sqlx::query("INSERT INTO lexicon_next.publication_commands(actor_id,request_id,request,publication_id) VALUES($1,$2,$3,$4)").bind(auth.subject).bind(input.request_id).bind(request).bind(publication).execute(&mut *tx).await.map_err(AppError::internal)?;
     tx.commit().await.map_err(AppError::internal)?;
-    Ok(Json(decode(row, &headers)?))
+    Ok(Json(for_reader(
+        decode(row, &headers)?,
+        access.has("sentences.access"),
+        &headers,
+    )))
 }
