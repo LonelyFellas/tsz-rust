@@ -358,17 +358,18 @@ async fn validate_target(
 }
 
 async fn get(pool: &PgPool, id: Uuid) -> Result<NextSentence, AppError> {
+    let mut tx = super::repository::read_snapshot(pool).await?;
     let mut query = QueryBuilder::<Postgres>::new(SELECT);
     query.push(" WHERE s.id=").push_bind(id);
     let row = query
         .build()
-        .fetch_optional(pool)
+        .fetch_optional(&mut *tx)
         .await
         .map_err(AppError::internal)?
         .ok_or_else(|| AppError::not_found("例句不存在"))?;
     let mut sentence = decode(row)?;
-    let mut conn = pool.acquire().await.map_err(AppError::internal)?;
-    hydrate_associations(&mut conn, std::slice::from_mut(&mut sentence)).await?;
+    hydrate_associations(&mut tx, std::slice::from_mut(&mut sentence)).await?;
+    tx.commit().await.map_err(AppError::internal)?;
     Ok(sentence)
 }
 
