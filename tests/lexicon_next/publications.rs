@@ -144,6 +144,65 @@ async fn assert_form_type_in_use(state: &AppState, actor: Uuid, form_type: Uuid)
 }
 
 #[sqlx::test]
+async fn unified_spelling_publishes_distinct_regional_voices(pool: PgPool) {
+    tsz_rust::speech::preview::PreviewRepository::new(pool.clone())
+        .ensure_catalog_voices()
+        .await
+        .unwrap();
+    let actor = admin(&pool, PUBLISH).await;
+    let state = AppState::for_test(pool.clone());
+    let (path, entry) = fixture(&state, &pool, actor).await;
+    let mut draft = entry["draft"].clone();
+    let content = &mut draft["form_editor"]["contents"][0];
+    content["dialect_rules"]["spelling_mode"] = json!("unified");
+    for (side, locale, alias) in [
+        ("uk", "en-GB", "en-gb-sonianeural"),
+        ("us", "en-US", "en-us-davisneural"),
+    ] {
+        let region = &mut content["regional_variants"][side];
+        region["spelling"] = json!("centre");
+        region["spelling_speech"] = json!({
+            "content":{"version":2,"text":"centre","annotations":[]},
+            "voice_profile":{"dubbing":{"area":"word","uk":{"mode":"local"},"us":{"mode":"local"}},"voices":[{"version_id":Uuid::now_v7(),"version_name":side,"voice_id":alias,"locale":locale,"rate_percent":0,"enabled":true}]}
+        });
+    }
+    let (status, saved) = full_call(
+        &state,
+        actor,
+        "PUT",
+        &path,
+        json!({"expected_revision":entry["revision"],"draft":draft}),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{saved}");
+    let revision = saved["revision"].as_i64().unwrap();
+    let preview = checked(&state, actor, &path, revision, 1).await;
+    assert_eq!(preview["can_publish"], true, "{preview}");
+    let (status, published) = full_call(
+        &state,
+        actor,
+        "POST",
+        &format!("{path}/publications"),
+        command(&preview),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{published}");
+    let (status, read) = full_call(
+        &state,
+        actor,
+        "GET",
+        &format!("{path}/publication"),
+        Value::Null,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(
+        read["current"]["snapshot"]["draft"]["form_editor"],
+        saved["draft"]["form_editor"]
+    );
+}
+
+#[sqlx::test]
 async fn phrase_form_groups_round_trip_and_publish(pool: PgPool) {
     let pos_id = Uuid::now_v7();
     let plural_id = Uuid::now_v7();

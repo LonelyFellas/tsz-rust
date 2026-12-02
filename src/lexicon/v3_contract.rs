@@ -118,9 +118,33 @@ pub(crate) fn contract_validation_error(issues: &[DraftValidationIssue]) -> AppE
         .with_v3_field_issues(issues.iter().map(v3_issue).collect())
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum SpellingAudioOwner {
+    Shared,
+    RegionalVariant,
+}
+
 pub(crate) fn validate_forms(
     content: &DraftFormsStepContentV3,
     intent: StepSaveIntent,
+) -> Vec<DraftValidationIssue> {
+    validate_forms_with_audio_owner(content, intent, SpellingAudioOwner::Shared)
+}
+
+pub(crate) fn validate_next_publication_forms(
+    content: &DraftFormsStepContentV3,
+) -> Vec<DraftValidationIssue> {
+    validate_forms_with_audio_owner(
+        content,
+        StepSaveIntent::Complete,
+        SpellingAudioOwner::RegionalVariant,
+    )
+}
+
+fn validate_forms_with_audio_owner(
+    content: &DraftFormsStepContentV3,
+    intent: StepSaveIntent,
+    audio_owner: SpellingAudioOwner,
 ) -> Vec<DraftValidationIssue> {
     let complete = intent == StepSaveIntent::Complete;
     let mut issues = Vec::new();
@@ -152,7 +176,7 @@ pub(crate) fn validate_forms(
             location_for(node_id, None, None, None, None, None, None),
         ));
     }
-    issues.extend(validate_dialect_rules(content, intent));
+    issues.extend(dialect_rule_issues(content, intent, audio_owner));
 
     for pos in &content.pos {
         register_node(
@@ -371,6 +395,14 @@ pub(crate) fn validate_dialect_rules(
     content: &DraftFormsStepContentV3,
     intent: StepSaveIntent,
 ) -> Vec<DraftValidationIssue> {
+    dialect_rule_issues(content, intent, SpellingAudioOwner::Shared)
+}
+
+fn dialect_rule_issues(
+    content: &DraftFormsStepContentV3,
+    intent: StepSaveIntent,
+    audio_owner: SpellingAudioOwner,
+) -> Vec<DraftValidationIssue> {
     let mut issues = Vec::new();
     for pos in &content.pos {
         let mut form_rules = HashMap::<Uuid, DialectRulesV3>::new();
@@ -409,7 +441,7 @@ pub(crate) fn validate_dialect_rules(
                 continue;
             };
             if intent == StepSaveIntent::Complete
-                && !regional_variants_match_rules(&form.regional_variants, rules)
+                && !regional_variants_match_rules(&form.regional_variants, rules, audio_owner)
             {
                 issues.push(issue(
                     V3ValidationIssueCode::InvalidRegionalVariantShape,
@@ -435,6 +467,7 @@ pub(crate) fn validate_dialect_rules(
 fn spelling_speech_equal(
     left: Option<&crate::lexicon::dto::SpellingSpeechV3>,
     right: Option<&crate::lexicon::dto::SpellingSpeechV3>,
+    audio_owner: SpellingAudioOwner,
 ) -> bool {
     let canonical = |speech: Option<&crate::lexicon::dto::SpellingSpeechV3>| {
         let mut content = speech
@@ -447,10 +480,13 @@ fn spelling_speech_equal(
         if !crate::lexicon::rich_text::canonicalize_spelling_speech(&mut content) {
             return None;
         }
-        let mut voices = speech
+        // Regional audio is validated on its owning variant. Shared text and pause overrides
+        // must still match when comparing unified spelling.
+        let shared_audio = speech.filter(|_| audio_owner == SpellingAudioOwner::Shared);
+        let mut voices = shared_audio
             .map(|speech| speech.voice_profile.voices.clone())
             .unwrap_or_default();
-        if speech.is_none_or(|speech| speech.voice_profile.dubbing.is_none()) {
+        if shared_audio.is_none_or(|speech| speech.voice_profile.dubbing.is_none()) {
             voices.sort_by(|left, right| {
                 (&left.voice_id, left.version_id).cmp(&(&right.voice_id, right.version_id))
             });
@@ -467,8 +503,8 @@ fn spelling_speech_equal(
             content.annotations,
             content_by_accent,
             voices,
-            speech.and_then(|speech| speech.voice_profile.dubbing.clone()),
-            speech
+            shared_audio.and_then(|speech| speech.voice_profile.dubbing.clone()),
+            shared_audio
                 .map(|speech| speech.audio_assets.clone())
                 .unwrap_or_default(),
         ))
@@ -478,7 +514,11 @@ fn spelling_speech_equal(
         .is_some_and(|(left, right)| left == right)
 }
 
-fn regional_variants_match_rules(variants: &WordRegionalVariantsV3, rules: DialectRulesV3) -> bool {
+fn regional_variants_match_rules(
+    variants: &WordRegionalVariantsV3,
+    rules: DialectRulesV3,
+    audio_owner: SpellingAudioOwner,
+) -> bool {
     match (rules.spelling_mode, rules.phonetic_mode, variants) {
         (DialectModeV3::Unified, DialectModeV3::Unified, WordRegionalVariantsV3::Common { .. }) => {
             true
@@ -502,6 +542,7 @@ fn regional_variants_match_rules(variants: &WordRegionalVariantsV3, rules: Diale
                 && spelling_speech_equal(
                     uk.spelling_speech.as_deref(),
                     us.spelling_speech.as_deref(),
+                    audio_owner,
                 )
                 && canonical(uk.spelling_rich.as_ref())
                     .zip(canonical(us.spelling_rich.as_ref()))
@@ -2024,11 +2065,17 @@ mod tests {
 
     #[test]
     fn spelling_speech_equality_compares_settings_and_pauses_semantically() {
+        fn shared_audio_equal(
+            left: Option<&crate::lexicon::dto::SpellingSpeechV3>,
+            right: Option<&crate::lexicon::dto::SpellingSpeechV3>,
+        ) -> bool {
+            spelling_speech_equal(left, right, SpellingAudioOwner::Shared)
+        }
         let speech = |voices| {
             serde_json::from_value::<crate::lexicon::dto::SpellingSpeechV3>(json!({"content":{"version":2,"text":"hello there","annotations":[]},"voice_profile":{"voices":voices}})).unwrap()
         };
         let empty = speech(json!([]));
-        assert!(spelling_speech_equal(None, Some(&empty)));
+        assert!(shared_audio_equal(None, Some(&empty)));
         let overrides = |annotations| {
             let mut value = serde_json::to_value(&empty).unwrap();
             value["content"]["text"] = json!("hello there friend");
@@ -2039,11 +2086,11 @@ mod tests {
         };
         let first = json!({"type":"pause","at":5,"duration_ms":10});
         let second = json!({"type":"pause","at":11,"duration_ms":500});
-        assert!(spelling_speech_equal(
+        assert!(shared_audio_equal(
             Some(&overrides(json!([first, second]))),
             Some(&overrides(json!([second, first])))
         ));
-        assert!(!spelling_speech_equal(
+        assert!(!shared_audio_equal(
             Some(&overrides(json!([]))),
             Some(&empty)
         ));
@@ -2052,20 +2099,31 @@ mod tests {
         let guy = json!({"voice_id":"guy","enabled":false,"rate_percent":10});
         let left = speech(json!([sonia, guy]));
         let right = speech(json!([guy, sonia]));
-        assert!(spelling_speech_equal(Some(&left), Some(&right)));
+        assert!(shared_audio_equal(Some(&left), Some(&right)));
         let explicit = |speech: &crate::lexicon::dto::SpellingSpeechV3| {
             let mut value = serde_json::to_value(speech).unwrap();
             value["voice_profile"]["dubbing"] =
                 json!({"area":"word","uk":{"mode":"local"},"us":{"mode":"local"}});
             serde_json::from_value(value).unwrap()
         };
-        assert!(!spelling_speech_equal(
+        assert!(!shared_audio_equal(
             Some(&explicit(&left)),
             Some(&explicit(&right))
         ));
-        assert!(!spelling_speech_equal(
+        assert!(!shared_audio_equal(
             Some(&left),
             Some(&speech(json!([sonia])))
+        ));
+        let distinct = speech(json!([sonia]));
+        assert!(spelling_speech_equal(
+            Some(&left),
+            Some(&distinct),
+            SpellingAudioOwner::RegionalVariant
+        ));
+        assert!(!spelling_speech_equal(
+            Some(&overrides(json!([first]))),
+            Some(&empty),
+            SpellingAudioOwner::RegionalVariant
         ));
     }
 
@@ -2138,7 +2196,8 @@ mod tests {
             serde_json::from_value(json!({"mode":"uk_us","uk":uk,"us":us})).unwrap();
         assert!(regional_variants_match_rules(
             &variants,
-            DialectRulesV3::UNIFIED_DISTINGUISH
+            DialectRulesV3::UNIFIED_DISTINGUISH,
+            SpellingAudioOwner::Shared
         ));
         let WordRegionalVariantsV3::UkUs { us, .. } = &mut variants else {
             unreachable!()
@@ -2146,7 +2205,8 @@ mod tests {
         us.spelling_rich.as_mut().unwrap().annotations.clear();
         assert!(!regional_variants_match_rules(
             &variants,
-            DialectRulesV3::UNIFIED_DISTINGUISH
+            DialectRulesV3::UNIFIED_DISTINGUISH,
+            SpellingAudioOwner::Shared
         ));
     }
 
