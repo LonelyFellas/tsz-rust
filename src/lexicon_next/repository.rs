@@ -1,9 +1,13 @@
-use super::{language, model::*};
+use super::{
+    language,
+    model::*,
+    save_timing::{SaveTiming, Stage},
+};
 use crate::{
     admin::{AdminAuth, permissions},
     error::{AppError, ErrorCode},
 };
-use sqlx::{PgConnection, PgPool};
+use sqlx::{Connection, PgConnection, PgPool};
 use uuid::Uuid;
 
 #[derive(sqlx::FromRow)]
@@ -265,6 +269,7 @@ pub async fn save(
     id: Uuid,
     mut input: SaveNextDraft,
     run: Option<&str>,
+    timing: &mut SaveTiming,
     capabilities: SaveCapabilities,
 ) -> Result<NextEntry, AppError> {
     if !input.sentence_changes.is_empty() && !capabilities.sentence_drafts {
@@ -273,15 +278,23 @@ pub async fn save(
     if input.expected_revision < 1 {
         return Err(language::invalid());
     }
-    let mut tx = pool.begin().await.map_err(AppError::internal)?;
+    timing.enter(Stage::Acquire);
+    let mut pooled = pool.acquire().await.map_err(AppError::internal)?;
+    timing.enter(Stage::Begin);
+    let mut tx = pooled.begin().await.map_err(AppError::internal)?;
+    timing.enter(Stage::RepairLock);
     crate::lexicon::rich_text_repair::lock_transaction(&mut tx)
         .await
         .map_err(AppError::internal)?;
+    timing.enter(Stage::SessionAccess);
     permissions::lock_session(&mut tx, auth, "words.edit").await?;
+    timing.enter(Stage::ListLock);
     lock_list_writers(&mut tx).await?;
     if let Some(run) = run {
+        timing.enter(Stage::TestScopeLock);
         crate::test_resources::lock_run(&mut tx, auth.subject, run).await?;
     }
+    timing.enter(Stage::EntryLock);
     let (language, owner, revision, status): (String, Uuid, i64, String) = sqlx::query_as(
         "SELECT target_language,owner_id,revision,status FROM lexicon_next.entries WHERE id=$1 FOR UPDATE",
     )
@@ -290,6 +303,7 @@ pub async fn save(
     .await
     .map_err(AppError::internal)?
     .ok_or_else(|| AppError::not_found("lexicon-next entry not found"))?;
+    timing.enter(Stage::EntryAccess);
     let access = permissions::lock(&mut tx, auth.subject).await?;
     access.require_owned_action("words.edit", owner)?;
     let registered = crate::test_resources::entry_run(&mut tx, id).await?;
@@ -308,6 +322,7 @@ pub async fn save(
             "draft changed; reload before saving",
         ));
     }
+    timing.enter(Stage::Validate);
     let conn = &mut *tx;
     let draft = &mut input.draft;
     let actor = auth.subject;
@@ -401,6 +416,7 @@ pub async fn save(
             .await
             .map_err(crate::lexicon::handler::map_error)?;
     }
+    timing.enter(Stage::WriteResources);
     super::sentence_drafts::save_changes(
         &mut tx,
         auth,
@@ -415,6 +431,7 @@ pub async fn save(
     super::grammar::persist(conn, id, draft).await?;
     super::audio::persist(conn, auth.subject, id, draft).await?;
     super::definitions::validate_bindings(conn, draft).await?;
+    timing.enter(Stage::WriteProjection);
     // Only current content is replaced. Nodes and previous revision snapshots remain intact.
     for sql in [
         "DELETE FROM lexicon_next.equivalents WHERE id IN (SELECT id FROM lexicon_next.nodes WHERE entry_id=$1)",
@@ -429,6 +446,7 @@ pub async fn save(
             .map_err(AppError::internal)?;
     }
     super::draft_projection::insert(conn, id, draft).await?;
+    timing.enter(Stage::WriteRevision);
     let next_revision = revision.checked_add(1).ok_or_else(language::invalid)?;
     super::sentences::persist_references(&mut tx, actor, id, &language, draft, &previous.draft)
         .await?;
@@ -445,6 +463,7 @@ pub async fn save(
         .map_err(AppError::internal)?;
     sqlx::query("UPDATE lexicon_next.entries SET headword=$2,revision=$3,updated_at=clock_timestamp(),creation_detection=COALESCE(creation_detection,$4) WHERE id=$1")
         .bind(id).bind(&draft.headword).bind(next_revision).bind(legacy_detection).execute(&mut *conn).await.map_err(super::workspace::annotation_write_error)?;
+    timing.enter(Stage::Readback);
     let mut result = sqlx::query_as::<_, EntryRow>(SELECT_ENTRY)
         .bind(id)
         .fetch_one(&mut *conn)
@@ -461,6 +480,8 @@ pub async fn save(
     } else if capabilities.sentence_drafts {
         result.sentence_resources = Some(super::sentence_drafts::resources(&mut tx, draft).await?);
     }
+    timing.enter(Stage::Commit);
     tx.commit().await.map_err(AppError::internal)?;
+    timing.enter(Stage::ClientProjection);
     Ok(result)
 }
