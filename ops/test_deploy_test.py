@@ -159,6 +159,35 @@ class ControllerTests(unittest.TestCase):
             self.assertFalse(host.mutated)
             self.assertEqual(host.actions, [])
 
+    def test_only_bounded_upload_time_is_excluded_from_cutover_budget(self):
+        for upload_minutes, expected_status in [(48, "accepted"), (80, "blocked")]:
+            with self.subTest(upload_minutes=upload_minutes), tempfile.TemporaryDirectory() as directory:
+                root = Path(directory)
+                plan, host, gate = plan_fixture(root)
+                now = [0]
+                action = host.action
+                gate_checks_before_apply = gate.calls
+
+                def timed_action(step, plan):
+                    if step == "backup":
+                        now[0] += 90
+                    elif step == "upload":
+                        now[0] += upload_minutes * 60
+                    action(step, plan)
+
+                with patch.object(host, "action", side_effect=timed_action), \
+                     patch("deploy_test.time.monotonic", side_effect=lambda: now[0]), \
+                     patch.object(host, "cutover", wraps=host.cutover) as cutover:
+                    result = Controller(root / "state", gate, host).apply(plan)
+                self.assertEqual(result["status"], expected_status, result.get("failed_stage"))
+                if expected_status == "accepted":
+                    self.assertEqual(cutover.call_args.kwargs["seconds"], 15 * 60 - 90)
+                    self.assertEqual(gate.calls, gate_checks_before_apply + 2)
+                else:
+                    cutover.assert_not_called()
+                    self.assertFalse(host.mutated)
+                    self.assertEqual(result["failed_stage"], "deployment_deadline_exceeded")
+
     def test_every_forward_failure_recovers_or_aborts_without_replaying(self):
         for stage in STEPS:
             with self.subTest(stage=stage), tempfile.TemporaryDirectory() as directory:

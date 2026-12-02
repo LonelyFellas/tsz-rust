@@ -72,7 +72,7 @@ python3 ops/deploy_test.py --state-dir /absolute/state-dir resume --deployment-i
 
 ## 阶段进度与测试环境备份
 
-`plan` 记录 baseline、GitHub 来源门与 preflight 的耗时。`apply` 在 stderr 输出 runner 阶段进度和结果，长阶段每 30 秒输出心跳，本地状态的 `timings` 包含传输耗时。停服至正式就绪在 runner 侧记为一个 `cutover`。前向执行预算为 15 分钟，切换调用携带最后一次 GitHub 门禁后剩余的预算，由主机限制执行时间。超出预算进入既有恢复流程，恢复独立于前向预算。
+`plan` 记录 baseline、GitHub 来源门与 preflight 的耗时。`apply` 在 stderr 输出 runner 阶段进度和结果，长阶段每 30 秒输出心跳，本地状态的 `timings` 包含传输耗时。停服至正式就绪在 runner 侧记为一个 `cutover`。制品传输单独计时，最多扣除 60 分钟实际传输时间。其余前向步骤共享 15 分钟，切换调用携带最后一次 GitHub 门禁后剩余的预算，由主机限制执行时间。超出预算进入既有恢复流程，恢复独立于前向预算。
 
 远端事务的 `cutover.timings` 逐段保存开始、结束、单调时钟耗时和状态。失败记录包含 `failed_phase` 和 `failed_stage`。如果进程在保存失败结果前异常退出，以最后落盘的 `pending` 和未完成的计时项定位。`cutover.milestones` 中的 `formal_stopped` 是确认旧 MainPID 已归零的时间，`formal_listening` 是首次确认新版摘要、进程和监听归属的时间，`formal_ready` 是首次收到符合预期的正式 `/readyz` 响应时间。使用后两者各自的 `monotonic_ns` 减去 `formal_stopped.monotonic_ns`，得到两段主机观测窗口。各记录的 UTC `at` 用于关联 systemd、应用和 nginx 日志。观测点精度取决于主机检查时机。
 

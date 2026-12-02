@@ -173,12 +173,12 @@ class GateTests(unittest.TestCase):
         remote_command = command[-1]
         self.assertIn("/usr/bin/timeout", remote_command)
         self.assertIn("--kill-after=5s", remote_command)
-        self.assertIn(f"{transport.REMOTE_UPLOAD_TIMEOUT_SECONDS}s python3", remote_command)
+        self.assertIn(f"{transport.TRANSFER_TIMEOUT_SECONDS}s python3", remote_command)
         payload = process.communicate.call_args.kwargs["input"]
         self.assertIn(b'"compression": "gzip"', payload.splitlines()[0])
         self.assertEqual(
             process.communicate.call_args.kwargs["timeout"],
-            transport.REMOTE_UPLOAD_TIMEOUT_SECONDS + transport.LOCAL_UPLOAD_GRACE_SECONDS,
+            transport.TRANSFER_TIMEOUT_SECONDS + transport.LOCAL_UPLOAD_GRACE_SECONDS,
         )
 
 

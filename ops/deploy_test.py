@@ -30,6 +30,7 @@ class DeploymentError(Exception):
 
 
 FORWARD_TIMEOUT_SECONDS = 15 * 60
+TRANSFER_TIMEOUT_SECONDS = 60 * 60
 FORWARD_ACTIONS = (*BEFORE_CUTOVER, "cutover", *AFTER_CUTOVER)
 TERMINAL = {"accepted", "recovered", "blocked"}
 TOOL_FILES = ("deploy_test.py", "deployment_transport.py", "deployment_host.py", "deployment_business_smoke.py",
@@ -361,7 +362,12 @@ class Controller:
                     if step == "cutover":
                         self.cutover(state, seconds=seconds)
                     else:
+                        started = time.monotonic()
                         self.host.action(step, plan)
+                        if step == "upload":
+                            # Transferring a checked artifact precedes any service change.
+                            # Credit only this interval; preserve time already spent on other steps.
+                            deadline += min(time.monotonic() - started, TRANSFER_TIMEOUT_SECONDS)
                         state["completed"].append(step)
                 state.update(phase=state["completed"][-1], pending=None)
                 self.save(state, "done")

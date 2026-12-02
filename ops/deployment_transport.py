@@ -8,7 +8,7 @@ import subprocess
 import sys
 import time
 
-from deploy_test import DeploymentError, FORWARD_TIMEOUT_SECONDS
+from deploy_test import DeploymentError, FORWARD_TIMEOUT_SECONDS, TRANSFER_TIMEOUT_SECONDS
 from migration_compatibility import migration_interval
 from deployed_baseline import remote_program
 from deployment_slots import slot_for_manifest
@@ -17,10 +17,9 @@ from deployment_slots import slot_for_manifest
 ROOT = Path(__file__).resolve().parent
 REPOSITORY = "LonelyFellas/tsz-rust"
 MODULES = ("deployment_manifest", "deployment_auth_smoke", "deployment_business_smoke", "postgresql_backup_job", "deployment_slots", "deployment_host")
-REMOTE_UPLOAD_TIMEOUT_SECONDS = 30 * 60
 REMOTE_UPLOAD_KILL_GRACE_SECONDS = 5
 LOCAL_UPLOAD_GRACE_SECONDS = 30
-REMOTE_PULL_TIMEOUT_SECONDS = 120
+REMOTE_PULL_TIMEOUT_SECONDS = 20 * 60
 CUTOVER_KILL_GRACE_SECONDS = 5
 CUTOVER_RESPONSE_GRACE_SECONDS = 30
 
@@ -143,7 +142,7 @@ class SshHost:
         try:
             remote_command = (
                 f"/usr/bin/timeout --signal=TERM --kill-after={REMOTE_UPLOAD_KILL_GRACE_SECONDS}s "
-                f"{REMOTE_UPLOAD_TIMEOUT_SECONDS}s python3 -I -c {shlex.quote(receiver)}"
+                f"{TRANSFER_TIMEOUT_SECONDS}s python3 -I -c {shlex.quote(receiver)}"
             )
             process = subprocess.Popen(["ssh", "-o", "BatchMode=yes", "-o", "ConnectTimeout=10", "-o",
                                         "StrictHostKeyChecking=yes", "tshb-test", remote_command],
@@ -156,7 +155,7 @@ class SshHost:
                 ).encode() + compressed
                 stdout, _ = process.communicate(
                     input=payload,
-                    timeout=REMOTE_UPLOAD_TIMEOUT_SECONDS + LOCAL_UPLOAD_GRACE_SECONDS,
+                    timeout=TRANSFER_TIMEOUT_SECONDS + LOCAL_UPLOAD_GRACE_SECONDS,
                 )
             except BaseException:
                 process.kill()
