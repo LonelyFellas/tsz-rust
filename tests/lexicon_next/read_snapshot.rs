@@ -8,17 +8,25 @@ fn assert_version(response: &Value, revision: i64, text: &str, linked: bool) {
     assert_eq!(variant["content"]["text"], text);
     let surface = variant.pointer("/form_links/0/source_segments/0/surface");
     assert_eq!(surface.and_then(Value::as_str), linked.then_some(text));
-    let sentence = &response["sentence_resources"][0];
-    assert_eq!(sentence["revision"], revision - 1);
+    assert_sentence_version(
+        &response["sentence_resources"][0],
+        revision - 1,
+        text,
+        linked,
+    );
+    assert_eq!(response["dialect_senses"][0]["note"], text);
+}
+
+fn assert_sentence_version(sentence: &Value, revision: i64, text: &str, linked: bool) {
+    assert_eq!(sentence["revision"], revision);
     assert_eq!(sentence["draft"]["variants"][0]["content"]["text"], text);
     let association =
         sentence.pointer("/draft/variants/0/associations/0/source_segments/0/surface");
     assert_eq!(association.and_then(Value::as_str), linked.then_some(text));
-    assert_eq!(response["dialect_senses"][0]["note"], text);
 }
 
 #[sqlx::test]
-async fn detail_and_language_view_read_a_single_snapshot(pool: PgPool) {
+async fn entry_views_and_standalone_sentence_read_a_single_snapshot(pool: PgPool) {
     let actor = admin(&pool, SENTENCE_EDIT).await;
     let state = AppState::for_test(pool.clone());
     let entry = create(&state, actor).await;
@@ -70,12 +78,12 @@ async fn detail_and_language_view_read_a_single_snapshot(pool: PgPool) {
     }]);
 
     // Hold the real PUT immediately before it advances the revision. Readers can still
-    // read the previous draft, then queue on grammar links until the writer commits.
+    // read the previous draft, then queue on the corresponding links until the writer commits.
     sqlx::raw_sql(
         "
         CREATE FUNCTION test_pause_revision() RETURNS trigger LANGUAGE plpgsql AS $$
         BEGIN
-            LOCK TABLE lexicon_next.grammar_form_links IN ACCESS EXCLUSIVE MODE;
+            LOCK TABLE lexicon_next.grammar_form_links, lexicon_next.sentence_associations IN ACCESS EXCLUSIVE MODE;
             PERFORM pg_advisory_xact_lock(318371);
             RETURN NEW;
         END $$;
@@ -114,7 +122,7 @@ async fn detail_and_language_view_read_a_single_snapshot(pool: PgPool) {
         }
     });
     tokio::select! {
-        _ = wait_for_link_locks(&mut gate, "AccessExclusiveLock", true, 1) => {}
+        _ = wait_for_link_locks(&mut gate, "lexicon_next.sentence_associations", "AccessExclusiveLock", true, 1) => {}
         result = &mut writer => panic!("PUT ended before revision barrier: {result:?}"),
     }
     let read = |path: String| {
@@ -123,7 +131,24 @@ async fn detail_and_language_view_read_a_single_snapshot(pool: PgPool) {
     };
     let detail = read(path.clone());
     let view = read(view_path.clone());
-    wait_for_link_locks(&mut gate, "AccessShareLock", false, 2).await;
+    let sentence_path = format!("/sentences/{sentence}");
+    let standalone = read(sentence_path.clone());
+    wait_for_link_locks(
+        &mut gate,
+        "lexicon_next.grammar_form_links",
+        "AccessShareLock",
+        false,
+        2,
+    )
+    .await;
+    wait_for_link_locks(
+        &mut gate,
+        "lexicon_next.sentence_associations",
+        "AccessShareLock",
+        false,
+        1,
+    )
+    .await;
     gate.commit().await.unwrap();
     let (status, saved) = writer.await.unwrap();
     assert_eq!(status, StatusCode::OK, "{saved}");
@@ -132,6 +157,12 @@ async fn detail_and_language_view_read_a_single_snapshot(pool: PgPool) {
         assert_eq!(status, StatusCode::OK, "{body}");
         assert_version(&body, 2, "before", false);
     }
+    let (status, body) = standalone.await.unwrap();
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_sentence_version(&body, 1, "before", false);
+    let (status, body) = full_call(&state, actor, "GET", &sentence_path, Value::Null).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_sentence_version(&body, 2, "centre", true);
     let words_only = admin(&pool, &["words.access"]).await;
     for endpoint in [&path, &view_path] {
         let (status, body) = full_call(&state, actor, "GET", endpoint, Value::Null).await;
@@ -168,13 +199,19 @@ async fn detail_and_language_view_read_a_single_snapshot(pool: PgPool) {
     assert_eq!(status, StatusCode::CONFLICT);
 }
 
-async fn wait_for_link_locks(gate: &mut sqlx::PgConnection, mode: &str, granted: bool, count: i64) {
+async fn wait_for_link_locks(
+    gate: &mut sqlx::PgConnection,
+    relation: &str,
+    mode: &str,
+    granted: bool,
+    count: i64,
+) {
     tokio::time::timeout(Duration::from_secs(8), async {
         loop {
-            let locks: i64 = sqlx::query_scalar("SELECT count(*) FROM pg_locks WHERE database=(SELECT oid FROM pg_database WHERE datname=current_database()) AND relation='lexicon_next.grammar_form_links'::regclass AND mode=$1 AND granted=$2")
-                .bind(mode).bind(granted).fetch_one(&mut *gate).await.unwrap();
+            let locks: i64 = sqlx::query_scalar("SELECT count(*) FROM pg_locks WHERE database=(SELECT oid FROM pg_database WHERE datname=current_database()) AND relation=$3::text::regclass AND mode=$1 AND granted=$2")
+                .bind(mode).bind(granted).bind(relation).fetch_one(&mut *gate).await.unwrap();
             if locks == count { break }
             tokio::time::sleep(Duration::from_millis(10)).await;
         }
-    }).await.unwrap_or_else(|_| panic!("timed out waiting for {count} {mode} locks, granted={granted}"));
+    }).await.unwrap_or_else(|_| panic!("timed out waiting for {count} {mode} locks on {relation}, granted={granted}"));
 }
