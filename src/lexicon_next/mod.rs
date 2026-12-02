@@ -57,6 +57,21 @@ pub fn router() -> Router<AppState> {
         );
         response
     });
+    let publication_headers =
+        axum::middleware::map_response(async |mut response: axum::response::Response| {
+            let headers = response.headers_mut();
+            headers.insert(
+                axum::http::header::CACHE_CONTROL,
+                axum::http::HeaderValue::from_static("private, no-store"),
+            );
+            headers.append(
+                axum::http::header::VARY,
+                axum::http::HeaderValue::from_static(
+                    "Authorization, X-TSZ-Next-Published-Sentence-Texts",
+                ),
+            );
+            response
+        });
     Router::new()
         .route("/workspace/entries", get(workspace_list))
         .route("/workspace/entries/{id}", get(workspace_read))
@@ -111,7 +126,9 @@ pub fn router() -> Router<AppState> {
         .route("/entries/{id}/view", get(view).layer(vary.clone()))
         .route(
             "/entries/{id}/publication",
-            get(publications::read).layer(vary.clone()),
+            get(publications::read)
+                .layer(vary.clone())
+                .layer(publication_headers.clone()),
         )
         .route(
             "/entries/{id}/publication-preview",
@@ -119,7 +136,9 @@ pub fn router() -> Router<AppState> {
         )
         .route(
             "/entries/{id}/publications",
-            axum::routing::post(publications::publish).layer(vary),
+            axum::routing::post(publications::publish)
+                .layer(vary)
+                .layer(publication_headers),
         )
         .layer(DefaultBodyLimit::max(
             crate::lexicon::validation::MAX_STEP_CONTENT_BODY_BYTES + 512 * 1024,
@@ -394,7 +413,9 @@ async fn load_editor_resources(
         entry.dialect_senses =
             Some(dialect_pairs::project(conn, entry.id, entry.revision, false).await?);
     }
-    if supports_sentence_drafts(headers) && access.has("sentences.access") {
+    if !access.has("sentences.access") {
+        sentences::hide_references(&mut entry.draft);
+    } else if supports_sentence_drafts(headers) {
         entry.sentence_resources = Some(sentence_drafts::resources(conn, &entry.draft).await?);
     }
     Ok(())
@@ -674,9 +695,7 @@ fn entry_for_client(mut entry: NextEntry, headers: &axum::http::HeaderMap) -> Ne
         }
     }
     if !supports_sentences(headers) {
-        for sense in &mut entry.draft.senses {
-            sense.sentence_ids = None;
-        }
+        sentences::hide_references(&mut entry.draft);
     }
     if !supports_sentence_associations(headers) {
         for sentence in entry.sentence_resources.iter_mut().flatten() {

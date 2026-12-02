@@ -6519,16 +6519,55 @@ async fn next_sentence_new_sense_reference_requires_access_but_keep_and_remove_d
     )
     .await;
     assert_eq!(status, StatusCode::OK, "{saved}");
+    assert_eq!(
+        saved["draft"]["senses"][0]["sentence_ids"],
+        json!([sentence])
+    );
     sqlx::query("DELETE FROM admin_permission_grants WHERE admin_id=$1 AND permission_key='sentences.access'").bind(actor).execute(&pool).await.unwrap();
+    let hidden = sentence_client(&state, actor, "GET", &path, Value::Null)
+        .await
+        .1;
+    assert!(
+        hidden["draft"]["senses"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .all(|sense| sense.get("sentence_ids").is_none())
+    );
+    let view = sentence_client(
+        &state,
+        actor,
+        "GET",
+        &format!("{path}/view?target_locale=en-GB&medium_locale=zh-Hans"),
+        Value::Null,
+    )
+    .await;
+    assert_eq!(view.0, StatusCode::OK, "{}", view.1);
+    assert!(
+        view.1["senses"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .all(|sense| sense.get("sentence_ids").is_none())
+    );
     let (status, kept) = sentence_client(
         &state,
         actor,
         "PUT",
         &path,
-        json!({"expected_revision":2,"draft":saved["draft"]}),
+        json!({"expected_revision":2,"draft":hidden["draft"]}),
     )
     .await;
     assert_eq!(status, StatusCode::OK, "{kept}");
+    assert!(kept["draft"]["senses"][0].get("sentence_ids").is_none());
+    let retained: i64 = sqlx::query_scalar(
+        "SELECT count(*) FROM lexicon_next.sentence_references WHERE sentence_id=$1",
+    )
+    .bind(sentence)
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    assert_eq!(retained, 1);
     let mut added = kept["draft"].clone();
     added["senses"][1]["sentence_ids"] = json!([sentence]);
     let (status, denied) = sentence_client(
@@ -6544,7 +6583,7 @@ async fn next_sentence_new_sense_reference_requires_access_but_keep_and_remove_d
         .await
         .1;
     assert_eq!(current["revision"], 3);
-    assert_eq!(current["draft"]["senses"][1]["sentence_ids"], json!([]));
+    assert!(current["draft"]["senses"][1].get("sentence_ids").is_none());
     let mut removed = kept["draft"].clone();
     removed["senses"][0]["sentence_ids"] = json!([]);
     let (status, saved) = sentence_client(
