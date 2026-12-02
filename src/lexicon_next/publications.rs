@@ -114,9 +114,7 @@ fn for_reader(
             .collect();
         publication.sentence_texts = Some(NextPublishedSentenceTexts { by_sense, examples });
     }
-    for sense in &mut publication.snapshot.draft.senses {
-        sense.sentence_ids = None;
-    }
+    super::sentences::hide_references(&mut publication.snapshot.draft);
     publication
 }
 

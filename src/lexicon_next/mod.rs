@@ -413,7 +413,9 @@ async fn load_editor_resources(
         entry.dialect_senses =
             Some(dialect_pairs::project(conn, entry.id, entry.revision, false).await?);
     }
-    if supports_sentence_drafts(headers) && access.has("sentences.access") {
+    if !access.has("sentences.access") {
+        sentences::hide_references(&mut entry.draft);
+    } else if supports_sentence_drafts(headers) {
         entry.sentence_resources = Some(sentence_drafts::resources(conn, &entry.draft).await?);
     }
     Ok(())
@@ -693,9 +695,7 @@ fn entry_for_client(mut entry: NextEntry, headers: &axum::http::HeaderMap) -> Ne
         }
     }
     if !supports_sentences(headers) {
-        for sense in &mut entry.draft.senses {
-            sense.sentence_ids = None;
-        }
+        sentences::hide_references(&mut entry.draft);
     }
     if !supports_sentence_associations(headers) {
         for sentence in entry.sentence_resources.iter_mut().flatten() {

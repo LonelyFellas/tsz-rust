@@ -995,10 +995,17 @@ pub async fn list(
     }))
 }
 
+pub(super) fn hide_references(draft: &mut NextDraft) {
+    for sense in &mut draft.senses {
+        sense.sentence_ids = None;
+    }
+}
+
 pub(super) fn preserve(
     draft: &mut NextDraft,
     previous: &NextDraft,
     supported: bool,
+    can_read: bool,
 ) -> Result<(), AppError> {
     for sense in &mut draft.senses {
         let old = previous
@@ -1006,7 +1013,7 @@ pub(super) fn preserve(
             .iter()
             .find(|v| v.id == sense.id)
             .and_then(|v| v.sentence_ids.as_ref());
-        if !supported {
+        if !supported || (!can_read && sense.sentence_ids.is_none()) {
             sense.sentence_ids = old.cloned();
         } else if old.is_some() && sense.sentence_ids.is_none() {
             return Err(AppError::unprocessable(
