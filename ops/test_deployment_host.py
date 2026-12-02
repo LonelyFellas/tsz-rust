@@ -359,6 +359,33 @@ class HostOperationTests(unittest.TestCase):
                 self.assertEqual(sorted(intervals),
                                  [(len(data) * i // 4, len(data) * (i + 1) // 4) for i in range(4)])
 
+    def test_ranged_pull_preserves_integrity_failure_alongside_network_failure(self):
+        from threading import Barrier, Event
+
+        size = 4 * 1024 * 1024
+        download = {"url": "https://example.invalid/artifact", "archive_bytes": size,
+                    "archive_sha256": "0" * 64}
+        simultaneous = Barrier(4, timeout=5)
+        cancelled = Event()
+
+        def open_range(request, timeout):
+            start, end = map(int, request.get_header("Range").removeprefix("bytes=").split("-"))
+            simultaneous.wait()
+            if start == 0:
+                raise OSError("network interrupted")
+            self.assertTrue(cancelled.wait(5))
+            response = io.BytesIO()
+            response.status = 206
+            response.getheader = lambda _: "bytes 0-0/1" if start == size // 4 else f"bytes {start}-{end}/{size}"
+            return response
+
+        with tempfile.TemporaryFile() as archive, \
+             patch.object(host.urllib.request, "build_opener") as opener, \
+             patch.object(host, "Event", return_value=cancelled), \
+             self.assertRaisesRegex(host.HostError, "^artifact_pull_range_mismatch$"):
+            opener.return_value.open.side_effect = open_range
+            host.download_archive(archive, download)
+
     def test_backup_and_atomic_install_bind_original_and_ci_digest(self):
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)

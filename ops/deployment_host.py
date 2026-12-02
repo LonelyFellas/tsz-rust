@@ -21,7 +21,7 @@ import stat
 import subprocess
 import sys
 import tempfile
-import threading
+from threading import Event
 import time
 import urllib.error
 import urllib.parse
@@ -1261,7 +1261,7 @@ def complete_upload(plan, value):
 def download_archive(archive, download):
     size = download["archive_bytes"]
     parts = 4 if size >= 4 * 1024 * 1024 else 1
-    stopped = threading.Event()
+    stopped = Event()
 
     def fetch(part):
         start = size * part // parts
@@ -1296,12 +1296,22 @@ def download_archive(archive, download):
     if parts == 1:
         fetch(0)
     else:
+        failure = None
         with ThreadPoolExecutor(max_workers=parts) as workers:
             try:
                 for future in as_completed([workers.submit(fetch, part) for part in range(parts)]):
-                    future.result()
+                    try:
+                        future.result()
+                    except HostError as error:
+                        stopped.set()
+                        # A concurrent disconnect must not turn a known integrity or disk
+                        # failure into a retry through a different transport.
+                        if failure is None or str(failure) == "artifact_pull_failed":
+                            failure = error
             finally:
                 stopped.set()
+        if failure is not None:
+            raise failure
 
     # Positional writes leave the shared file cursor at zero. Verify the assembled
     # bytes in archive order before allowing ZIP parsing or creating incoming.
