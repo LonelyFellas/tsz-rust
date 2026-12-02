@@ -22,6 +22,7 @@ mod relation_candidates;
 mod relations;
 mod repository;
 pub(crate) use repository::lock_list_writers;
+mod save_timing;
 mod sentence_details;
 mod sentence_drafts;
 pub mod sentence_model;
@@ -429,6 +430,7 @@ pub async fn save(
     headers: axum::http::HeaderMap,
     ApiJson(input): ApiJson<SaveNextDraft>,
 ) -> Result<Json<NextEntry>, AppError> {
+    let mut timing = save_timing::SaveTiming::new(input.draft.senses.len());
     if !supports_form_questions(&headers) && !input.draft.form_question_eligibility.is_empty() {
         return Err(language::unavailable());
     }
@@ -526,6 +528,7 @@ pub async fn save(
             id,
             input,
             run.as_deref(),
+            &mut timing,
             repository::SaveCapabilities {
                 sentence_drafts: supports_sentence_drafts(&headers),
                 pairs: supports_pairs(&headers),
