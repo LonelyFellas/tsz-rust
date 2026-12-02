@@ -160,8 +160,8 @@ class ControllerTests(unittest.TestCase):
             self.assertEqual(host.actions, [])
 
     def test_only_bounded_upload_time_is_excluded_from_cutover_budget(self):
-        for upload_minutes, expected_status in [(48, "accepted"), (80, "blocked")]:
-            with self.subTest(upload_minutes=upload_minutes), tempfile.TemporaryDirectory() as directory:
+        for public, upload_minutes, expected_status in [(True, 48, "accepted"), (True, 80, "blocked"), (False, 48, "blocked")]:
+            with self.subTest(public=public, upload_minutes=upload_minutes), tempfile.TemporaryDirectory() as directory:
                 root = Path(directory)
                 plan, host, gate = plan_fixture(root)
                 now = [0]
@@ -178,7 +178,7 @@ class ControllerTests(unittest.TestCase):
                 with patch.object(host, "action", side_effect=timed_action), \
                      patch("deploy_test.time.monotonic", side_effect=lambda: now[0]), \
                      patch.object(host, "cutover", wraps=host.cutover) as cutover:
-                    result = Controller(root / "state", gate, host).apply(plan)
+                    result = Controller(root / "state", gate, host).apply(plan, public_transfer=public)
                 self.assertEqual(result["status"], expected_status, result.get("failed_stage"))
                 if expected_status == "accepted":
                     self.assertEqual(cutover.call_args.kwargs["seconds"], 15 * 60 - 90)

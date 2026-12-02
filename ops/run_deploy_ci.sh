@@ -46,6 +46,7 @@ for retry in 1 2; do
     ssh_upload)
       [[ "${1:-}" == "--pull-from-github" ]] || exit "$status"
       shift
+      set -- --public-ssh-fallback "$@"
       echo "GitHub artifact pull failed before cutover; retrying by direct SSH upload" | tee -a "$root/controller-$retry.log" >&2
       ;;
     retry_upload)

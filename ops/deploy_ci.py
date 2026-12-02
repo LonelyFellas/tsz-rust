@@ -405,7 +405,7 @@ def controller_result(plan, state):
             "retry_action": transfer_retry(plan, state), "server_build": 0}
 
 
-def deploy(repo, host, sha, run_id, attempt, directory):
+def deploy(repo, host, sha, run_id, attempt, directory, *, public_transfer=False):
     candidate = repo.candidate(sha, run_id, attempt)
     if candidate["status"] != "current":
         return candidate
@@ -427,7 +427,7 @@ def deploy(repo, host, sha, run_id, attempt, directory):
     plan = build_plan(bundle, repo, host, **options)
     atomic_json(Path(directory) / "plan.json", plan)
     controller = Controller(Path(directory) / "state", repo, host)
-    result = controller.apply(plan)
+    result = controller.apply(plan, public_transfer=public_transfer)
     return {**candidate, **controller_result(plan, result)}
 
 
@@ -459,7 +459,9 @@ def main(argv=None):
     parser.add_argument("--run-id", required=True, type=int)
     parser.add_argument("--attempt", required=True, type=int)
     parser.add_argument("--directory", required=True, type=Path)
-    parser.add_argument("--pull-from-github", action="store_true")
+    transfer = parser.add_mutually_exclusive_group()
+    transfer.add_argument("--pull-from-github", action="store_true")
+    transfer.add_argument("--public-ssh-fallback", action="store_true")
     args = parser.parse_args(argv)
     started = time.monotonic()
     try:
@@ -467,7 +469,8 @@ def main(argv=None):
         if args.command == "check":
             result = repo.candidate(args.sha, args.run_id, args.attempt)
         else:
-            host = SshHost(artifact_pull=repo.artifact_pull if args.pull_from_github else None)
+            host = SshHost(artifact_pull=repo.artifact_pull if args.pull_from_github else None,
+                           public_ssh_fallback=args.public_ssh_fallback)
             if args.command == "resume":
                 plan = json.loads((args.directory / "plan.json").read_text())
                 require(plan["source"]["git_sha"] == args.sha and plan["ci"]["run_id"] == args.run_id
@@ -480,7 +483,8 @@ def main(argv=None):
                 current = controller.resume(plan["deployment_id"], abort_only=not plan.get("overlap_from"))
                 result = controller_result(plan, current)
             else:
-                result = deploy(repo, host, args.sha, args.run_id, args.attempt, args.directory)
+                result = deploy(repo, host, args.sha, args.run_id, args.attempt, args.directory,
+                                public_transfer=args.pull_from_github or args.public_ssh_fallback)
     except (DeploymentError, VerificationError, ArtifactManifestError, OSError, ValueError, KeyError,
             subprocess.SubprocessError, zipfile.BadZipFile) as error:
         result = {"status": "failed", "candidate_sha": args.sha,

@@ -30,7 +30,7 @@ class DeploymentError(Exception):
 
 
 FORWARD_TIMEOUT_SECONDS = 15 * 60
-TRANSFER_TIMEOUT_SECONDS = 60 * 60
+PUBLIC_TRANSFER_TIMEOUT_SECONDS = 60 * 60
 FORWARD_ACTIONS = (*BEFORE_CUTOVER, "cutover", *AFTER_CUTOVER)
 TERMINAL = {"accepted", "recovered", "blocked"}
 TOOL_FILES = ("deploy_test.py", "deployment_transport.py", "deployment_host.py", "deployment_business_smoke.py",
@@ -306,7 +306,7 @@ class Controller:
                 raise DeploymentError("local_owner_mismatch")
             path.rename(released)
 
-    def apply(self, plan):
+    def apply(self, plan, *, public_transfer=False):
         check_plan(plan)
         deployment_id = plan["deployment_id"]
         with self.writer(deployment_id):
@@ -317,7 +317,7 @@ class Controller:
                      "pending": None, "completed": [], "mutation_started": False, "events": []}
             self.save(state, "created")
             self.active(deployment_id, True)
-            return self.forward(state)
+            return self.forward(state, public_transfer=public_transfer)
 
     def validate_state(self, state):
         if identity_hash(state["plan"]) != state["plan_sha256"] or state["deployment_id"] != state["plan"]["deployment_id"]:
@@ -327,7 +327,7 @@ class Controller:
         if state["phase"] not in {*STEPS, *OVERLAP_STEPS, "preflight", "locked", "recovering", "recovered", "accepted", "manual_required", "blocked"}:
             raise DeploymentError("unknown_state_phase")
 
-    def forward(self, state):
+    def forward(self, state, *, public_transfer=False):
         plan = state["plan"]
         timings = state.setdefault("timings", [])
         deadline = time.monotonic() + FORWARD_TIMEOUT_SECONDS
@@ -364,10 +364,10 @@ class Controller:
                     else:
                         started = time.monotonic()
                         self.host.action(step, plan)
-                        if step == "upload":
+                        if public_transfer and step == "upload":
                             # Transferring a checked artifact precedes any service change.
                             # Credit only this interval; preserve time already spent on other steps.
-                            deadline += min(time.monotonic() - started, TRANSFER_TIMEOUT_SECONDS)
+                            deadline += min(time.monotonic() - started, PUBLIC_TRANSFER_TIMEOUT_SECONDS)
                         state["completed"].append(step)
                 state.update(phase=state["completed"][-1], pending=None)
                 self.save(state, "done")
