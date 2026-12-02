@@ -1,5 +1,6 @@
 """Fixed server-side operations, streamed from a trusted checkout by deployment_transport."""
 
+from concurrent.futures import ThreadPoolExecutor, as_completed
 import contextlib
 import datetime
 import fcntl
@@ -20,6 +21,7 @@ import stat
 import subprocess
 import sys
 import tempfile
+import threading
 import time
 import urllib.error
 import urllib.parse
@@ -1256,6 +1258,59 @@ def complete_upload(plan, value):
     atomic(state_path(plan), value)
 
 
+def download_archive(archive, download):
+    size = download["archive_bytes"]
+    parts = 4 if size >= 4 * 1024 * 1024 else 1
+    stopped = threading.Event()
+
+    def fetch(part):
+        start = size * part // parts
+        end = size * (part + 1) // parts
+        request = download["url"]
+        if parts > 1:
+            request = urllib.request.Request(request, headers={"Range": f"bytes={start}-{end - 1}"})
+        opener = urllib.request.build_opener(urllib.request.ProxyHandler({}), auth.NoRedirect())
+        try:
+            with opener.open(request, timeout=20) as response:
+                require(response.status == (206 if parts > 1 else 200), "artifact_pull_failed")
+                if parts > 1:
+                    require(response.getheader("Content-Range") == f"bytes {start}-{end - 1}/{size}",
+                            "artifact_pull_range_mismatch")
+                offset = start
+                while not stopped.is_set():
+                    # read1 returns after one buffered read so cancellation is observed on slow links.
+                    block = response.read1(min(262144, end - offset + 1))
+                    if not block:
+                        require(offset == end, "artifact_pull_size_mismatch")
+                        return
+                    require(offset + len(block) <= end, "artifact_pull_size_mismatch")
+                    try:
+                        written = os.pwrite(archive.fileno(), block, offset)
+                    except OSError:
+                        raise HostError("artifact_archive_write_failed") from None
+                    require(written == len(block), "artifact_archive_write_failed")
+                    offset += written
+        except (OSError, http.client.HTTPException):
+            raise HostError("artifact_pull_failed") from None
+
+    if parts == 1:
+        fetch(0)
+    else:
+        with ThreadPoolExecutor(max_workers=parts) as workers:
+            try:
+                for future in as_completed([workers.submit(fetch, part) for part in range(parts)]):
+                    future.result()
+            finally:
+                stopped.set()
+
+    # Positional writes leave the shared file cursor at zero. Verify the assembled
+    # bytes in archive order before allowing ZIP parsing or creating incoming.
+    digest = hashlib.sha256()
+    while block := archive.read(1048576):
+        digest.update(block)
+    require(digest.hexdigest() == download["archive_sha256"], "artifact_pull_digest_mismatch")
+
+
 def pull_artifact(plan, download):
     url = urllib.parse.urlsplit(download["url"])
     require(url.scheme == "https" and re.fullmatch(r"productionresultssa[0-9]+\.blob\.core\.windows\.net",
@@ -1274,24 +1329,7 @@ def pull_artifact(plan, download):
         atomic(state_path(plan), value)
         try:
             with tempfile.TemporaryFile(dir=output.parent) as archive:
-                digest = hashlib.sha256()
-                remaining = archive_bytes
-                try:
-                    opener = urllib.request.build_opener(urllib.request.ProxyHandler({}), auth.NoRedirect())
-                    with opener.open(download["url"], timeout=20) as response:
-                        require(response.status == 200, "artifact_pull_failed")
-                        while block := response.read(min(1048576, remaining + 1)):
-                            remaining -= len(block)
-                            require(remaining >= 0, "artifact_pull_size_mismatch")
-                            digest.update(block)
-                            try:
-                                archive.write(block)
-                            except OSError:
-                                raise HostError("artifact_archive_write_failed") from None
-                except (OSError, http.client.HTTPException):
-                    raise HostError("artifact_pull_failed") from None
-                require(remaining == 0, "artifact_pull_size_mismatch")
-                require(digest.hexdigest() == download["archive_sha256"], "artifact_pull_digest_mismatch")
+                download_archive(archive, download)
                 with zipfile.ZipFile(archive) as bundle:
                     entries = bundle.infolist()
                     require(len(entries) == 3 and {entry.filename for entry in entries}

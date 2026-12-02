@@ -21,6 +21,8 @@ REMOTE_UPLOAD_TIMEOUT_SECONDS = 30 * 60
 REMOTE_UPLOAD_KILL_GRACE_SECONDS = 5
 LOCAL_UPLOAD_GRACE_SECONDS = 30
 REMOTE_PULL_TIMEOUT_SECONDS = 20 * 60
+# Allow in-flight HTTP reads to see cancellation and the worker to report its failure.
+REMOTE_PULL_KILL_GRACE_SECONDS = 45
 CUTOVER_KILL_GRACE_SECONDS = 5
 CUTOVER_RESPONSE_GRACE_SECONDS = 30
 
@@ -211,10 +213,10 @@ class SshHost:
         if download is not None:
             payload["download"] = download
             remote_command = (
-                f"/usr/bin/timeout --preserve-status --signal=TERM --kill-after={REMOTE_UPLOAD_KILL_GRACE_SECONDS}s "
+                f"/usr/bin/timeout --preserve-status --signal=TERM --kill-after={REMOTE_PULL_KILL_GRACE_SECONDS}s "
                 f"{REMOTE_PULL_TIMEOUT_SECONDS}s {remote_command}"
             )
-            timeout = REMOTE_PULL_TIMEOUT_SECONDS + LOCAL_UPLOAD_GRACE_SECONDS
+            timeout = REMOTE_PULL_TIMEOUT_SECONDS + REMOTE_PULL_KILL_GRACE_SECONDS + LOCAL_UPLOAD_GRACE_SECONDS
         text = command(["ssh", "-T", "-o", "BatchMode=yes", "-o", "ConnectTimeout=10", "-o",
                         "StrictHostKeyChecking=yes", "tshb-test", remote_command],
                        data=json.dumps(payload), timeout=timeout)
