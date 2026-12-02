@@ -244,24 +244,21 @@ async fn prepare(
             .resolve()
             .map_err(|error| error.into_app_error())?;
         issues.extend(
-            crate::lexicon::v3_contract::validate_forms(
-                &resolved,
-                crate::lexicon::dto::StepSaveIntent::Complete,
-            )
-            .into_iter()
-            .map(|v| {
-                let label = match v.field.as_str() {
-                    "pos" => "基本词性",
-                    "form_groups" => "词形变化组",
-                    "members" => "变化组成员",
-                    "spelling" => "词形拼写",
-                    "pronunciations" => "读音",
-                    "dict_phonetic" => "字典音标",
-                    "actual_pron" => "实际发音",
-                    _ => "词形内容",
-                };
-                issue(v.node_id, &v.field, &format!("请补齐{label}"))
-            }),
+            crate::lexicon::v3_contract::validate_next_publication_forms(&resolved)
+                .into_iter()
+                .map(|v| {
+                    let label = match v.field.as_str() {
+                        "pos" => "基本词性",
+                        "form_groups" => "词形变化组",
+                        "members" => "变化组成员",
+                        "spelling" => "词形拼写",
+                        "pronunciations" => "读音",
+                        "dict_phonetic" => "字典音标",
+                        "actual_pron" => "实际发音",
+                        _ => "词形内容",
+                    };
+                    issue(v.node_id, &v.field, &format!("请补齐{label}"))
+                }),
         );
     }
     for sense in &entry.draft.senses {
