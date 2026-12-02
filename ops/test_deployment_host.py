@@ -379,12 +379,22 @@ class HostOperationTests(unittest.TestCase):
             response.getheader = lambda _: "bytes 0-0/1" if start == size // 4 else f"bytes {start}-{end}/{size}"
             return response
 
-        with tempfile.TemporaryFile() as archive, \
-             patch.object(host.urllib.request, "build_opener") as opener, \
-             patch.object(host, "Event", return_value=cancelled), \
-             self.assertRaisesRegex(host.HostError, "^artifact_pull_range_mismatch$"):
-            opener.return_value.open.side_effect = open_range
-            host.download_archive(archive, download)
+        shutdown = host.ThreadPoolExecutor.shutdown
+        def deadline_during_shutdown(executor, **kwargs):
+            shutdown(executor, **kwargs)
+            raise host.HostError("artifact_pull_failed")
+
+        for deadline in (False, True):
+            with self.subTest(deadline=deadline), contextlib.ExitStack() as stack:
+                cancelled.clear()
+                archive = stack.enter_context(tempfile.TemporaryFile())
+                opener = stack.enter_context(patch.object(host.urllib.request, "build_opener"))
+                stack.enter_context(patch.object(host, "Event", return_value=cancelled))
+                if deadline:
+                    stack.enter_context(patch.object(host.ThreadPoolExecutor, "shutdown", deadline_during_shutdown))
+                opener.return_value.open.side_effect = open_range
+                with self.assertRaisesRegex(host.HostError, "^artifact_pull_range_mismatch$"):
+                    host.download_archive(archive, download)
 
     def test_backup_and_atomic_install_bind_original_and_ci_digest(self):
         with tempfile.TemporaryDirectory() as directory:

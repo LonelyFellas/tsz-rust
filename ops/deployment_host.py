@@ -1296,22 +1296,24 @@ def download_archive(archive, download):
     if parts == 1:
         fetch(0)
     else:
-        failure = None
-        with ThreadPoolExecutor(max_workers=parts) as workers:
-            try:
-                for future in as_completed([workers.submit(fetch, part) for part in range(parts)]):
-                    try:
+        futures = []
+        try:
+            with ThreadPoolExecutor(max_workers=parts) as workers:
+                try:
+                    for part in range(parts):
+                        futures.append(workers.submit(fetch, part))
+                    for future in as_completed(futures):
                         future.result()
-                    except HostError as error:
-                        stopped.set()
-                        # A concurrent disconnect must not turn a known integrity or disk
-                        # failure into a retry through a different transport.
-                        if failure is None or str(failure) == "artifact_pull_failed":
-                            failure = error
-            finally:
-                stopped.set()
-        if failure is not None:
-            raise failure
+                finally:
+                    stopped.set()
+        except HostError:
+            # A deadline may interrupt the main thread even during executor shutdown.
+            # Finish all file users, then prioritize known integrity/disk failures over a disconnect.
+            errors = [future.exception() for future in futures]
+            for error in errors:
+                if error is not None and not (isinstance(error, HostError) and str(error) == "artifact_pull_failed"):
+                    raise error
+            raise
 
     # Positional writes leave the shared file cursor at zero. Verify the assembled
     # bytes in archive order before allowing ZIP parsing or creating incoming.
