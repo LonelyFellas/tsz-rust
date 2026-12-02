@@ -8,7 +8,7 @@ import subprocess
 import sys
 import time
 
-from deploy_test import DeploymentError, FORWARD_TIMEOUT_SECONDS
+from deploy_test import DeploymentError, FORWARD_TIMEOUT_SECONDS, PUBLIC_TRANSFER_TIMEOUT_SECONDS
 from migration_compatibility import migration_interval
 from deployed_baseline import remote_program
 from deployment_slots import slot_for_manifest
@@ -20,7 +20,7 @@ MODULES = ("deployment_manifest", "deployment_auth_smoke", "deployment_business_
 REMOTE_UPLOAD_TIMEOUT_SECONDS = 30 * 60
 REMOTE_UPLOAD_KILL_GRACE_SECONDS = 5
 LOCAL_UPLOAD_GRACE_SECONDS = 30
-REMOTE_PULL_TIMEOUT_SECONDS = 120
+REMOTE_PULL_TIMEOUT_SECONDS = 20 * 60
 CUTOVER_KILL_GRACE_SECONDS = 5
 CUTOVER_RESPONSE_GRACE_SECONDS = 30
 
@@ -126,8 +126,9 @@ class GithubGate:
 class SshHost:
     credentials = None
 
-    def __init__(self, *, artifact_pull=None):
+    def __init__(self, *, artifact_pull=None, public_ssh_fallback=False):
         self.artifact_pull = artifact_pull
+        self.upload_timeout = PUBLIC_TRANSFER_TIMEOUT_SECONDS if public_ssh_fallback else REMOTE_UPLOAD_TIMEOUT_SECONDS
 
     def _upload_once(self, plan):
         if self.artifact_pull is not None:
@@ -143,7 +144,7 @@ class SshHost:
         try:
             remote_command = (
                 f"/usr/bin/timeout --signal=TERM --kill-after={REMOTE_UPLOAD_KILL_GRACE_SECONDS}s "
-                f"{REMOTE_UPLOAD_TIMEOUT_SECONDS}s python3 -I -c {shlex.quote(receiver)}"
+                f"{self.upload_timeout}s python3 -I -c {shlex.quote(receiver)}"
             )
             process = subprocess.Popen(["ssh", "-o", "BatchMode=yes", "-o", "ConnectTimeout=10", "-o",
                                         "StrictHostKeyChecking=yes", "tshb-test", remote_command],
@@ -156,7 +157,7 @@ class SshHost:
                 ).encode() + compressed
                 stdout, _ = process.communicate(
                     input=payload,
-                    timeout=REMOTE_UPLOAD_TIMEOUT_SECONDS + LOCAL_UPLOAD_GRACE_SECONDS,
+                    timeout=self.upload_timeout + LOCAL_UPLOAD_GRACE_SECONDS,
                 )
             except BaseException:
                 process.kill()

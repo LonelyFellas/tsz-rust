@@ -544,8 +544,8 @@ sys.exit(int(os.environ.get('SECOND_EXIT', '0')))
         pull = ["--pull-from-github"]
         blocked_pull = {"status": "blocked", "failed_stage": "artifact_pull_failed"}
         cases = [
-            (blocked_pull, pull, [pull, []], 0),
-            (blocked_pull, pull, [pull, []], 23),
+            (blocked_pull, pull, [pull, ["--public-ssh-fallback"]], 0),
+            (blocked_pull, pull, [pull, ["--public-ssh-fallback"]], 23),
             ({"status": "blocked", "failed_stage": "artifact_upload_failed"}, [], [[], []], 0),
             ({"status": "manual_required", "recovery_error": "remote_operation_busy"}, [], [[]], 0),
             ({"status": "manual_required", "failed_stage": "artifact_pull_failed",
@@ -605,7 +605,7 @@ if directory.name == 'attempt-1':
                             self.assertEqual(call[call.index("--directory") + 1], str(root / "attempt-1"))
                     if outcome == "blocked":
                         self.assertEqual([call[2] for call in commands], ["deploy", "resume", "deploy"])
-                        self.assertNotIn("--pull-from-github", commands[-1])
+                        self.assertIn("--public-ssh-fallback", commands[-1])
                         self.assertEqual(result.returncode, 0, result.stderr)
                     else:
                         self.assertEqual([call[2] for call in commands], ["deploy", "resume", "resume", "resume"])
