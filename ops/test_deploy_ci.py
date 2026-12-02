@@ -132,6 +132,59 @@ class DeploymentTests(unittest.TestCase):
             self.assertFalse(ci.publication_input("docs/features/plan.md"))
             self.assertFalse(ci.publication_input("tests/boundary.rs"))
 
+    def test_auto_cutover_uses_only_rehearsed_pair_without_migrations(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            plan, host, repo = plan_fixture(root)
+            baseline = plan["baseline"]
+            old = baseline["deployment_manifest"]["source"]["git_sha"]
+            new = plan["source"]["git_sha"]
+            with patch.dict(os.environ, {"TSZ_TEST_API_OVERLAP_PAIR": "auto"}), \
+                 patch.object(ci, "verify_overlap_pair") as verify:
+                self.assertEqual(ci.select_overlap(repo, host, root, baseline, new, False), old)
+                verify.assert_called_once_with(repo, host, root, baseline, new)
+                verify.reset_mock()
+                self.assertIsNone(ci.select_overlap(repo, host, root, baseline, new, True))
+                verify.assert_not_called()
+                verify.side_effect = DeploymentError("overlap_rehearsal_failed")
+                with self.assertRaisesRegex(DeploymentError, "overlap_rehearsal_failed"):
+                    ci.select_overlap(repo, host, root, baseline, new, False)
+
+    def test_automatic_deployment_binds_rehearsal_to_verified_binaries_and_plan(self):
+        from deploy_test import check_plan
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            plan, host, repo = plan_fixture(root)
+            old = plan["baseline"]["deployment_manifest"]
+            sha = plan["source"]["git_sha"]
+            host.verify_existing = Mock(return_value={"verified": True, "git_sha": old["source"]["git_sha"]})
+            repo.candidate = Mock(return_value={"status": "current", "candidate_sha": sha})
+            checks = {"failures": 0, "admin_refresh_rotations": 10, "in_flight_lexicon_writes": 1,
+                      "persisted_entries": 2, "persisted_revisions": 2, "old_reads_candidate_write": True,
+                      "worker_handoff": True, "rollback": True, "routing_reconciled": True}
+            with patch.dict(os.environ, {"TSZ_TEST_API_OVERLAP_PAIR": "auto"}), \
+                 patch.object(ci, "inputs_changed", return_value=True), \
+                 patch.object(ci, "prepare_bundle", return_value=root), \
+                 patch.object(ci, "download_baseline", return_value=(root / "previous", False)), \
+                 patch.object(ci, "run_overlap_rehearsal", return_value=checks) as rehearse, \
+                 patch.object(ci, "Controller") as controller:
+                controller.return_value.apply.return_value = {"status": "accepted"}
+                result = ci.deploy(repo, host, sha, 17, 2, root / "deployment")
+            self.assertEqual(result["status"], "accepted")
+            rehearse.assert_called_once_with(root / "previous/tsz-rust", root / "tsz-rust")
+            saved, = controller.return_value.apply.call_args.args
+            self.assertEqual(saved, json.loads((root / "deployment/plan.json").read_text()))
+            self.assertEqual(saved["overlap_from"], old["source"]["git_sha"])
+            proof = saved["overlap_evidence"]
+            self.assertEqual(proof, json.loads((root / "overlap-receipt.json").read_text()))
+            for field in ("candidate_sha", "candidate_sha256", "baseline_sha", "baseline_sha256"):
+                with self.subTest(field=field), patch.dict(proof, {field: "invalid"}):
+                    with self.assertRaisesRegex(DeploymentError, "overlap_artifact_identity_mismatch"):
+                        check_plan(saved)
+            proof["checks"]["old_reads_candidate_write"] = False
+            with self.assertRaisesRegex(DeploymentError, "overlap_rehearsal_incomplete"):
+                check_plan(saved)
+
     def test_unchanged_inputs_verify_old_identity_without_artifact_download_or_apply(self):
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
