@@ -218,14 +218,16 @@ class DeploymentTransactionTests(unittest.TestCase):
             self.assertFalse((controller.directory/'active').exists())
 
     def test_slow_round_trip_stays_outside_the_host_downtime_window(self):
-        measurements = []
         for round_trip in (0, 0.2):
             with tempfile.TemporaryDirectory() as directory, self.transaction(Path(directory)) as (plan, controller, adapter, _):
                 original = adapter.cutover
+                host_window = {}
 
                 def delayed(candidate, *, seconds):
                     time.sleep(round_trip / 2)
+                    host_window['start'] = time.monotonic_ns()
                     result = original(candidate, seconds=seconds)
+                    host_window['end'] = time.monotonic_ns()
                     time.sleep(round_trip / 2)
                     return result
 
@@ -235,15 +237,21 @@ class DeploymentTransactionTests(unittest.TestCase):
                 self.assertEqual(adapter.calls, ['backup', 'upload', 'cutover', *host.AFTER_CUTOVER])
                 marks = result['remote_progress']['cutover']['milestones']
                 runner = next(row['elapsed_seconds'] for row in result['timings'] if row['phase'] == 'cutover')
-                listen = (marks['formal_listening']['monotonic_ns'] - marks['formal_stopped']['monotonic_ns']) / 1e9
-                ready = (marks['formal_ready']['monotonic_ns'] - marks['formal_stopped']['monotonic_ns']) / 1e9
-                measurements.append((runner, ready))
+                stopped_at = marks['formal_stopped']['monotonic_ns']
+                listening_at = marks['formal_listening']['monotonic_ns']
+                ready_at = marks['formal_ready']['monotonic_ns']
                 print(json.dumps({'round_trip_seconds': round_trip, 'runner_cutover_seconds': runner,
-                                  'host_stop_to_listen_seconds': round(listen, 6),
-                                  'host_stop_to_ready_seconds': round(ready, 6)}))
-                self.assertGreaterEqual(runner - ready + 0.001, round_trip)
-        self.assertGreaterEqual(measurements[1][0] - measurements[0][0], 0.15)
-        self.assertLess(abs(measurements[1][1] - measurements[0][1]), 0.15)
+                                  'host_stop_to_listen_seconds': round((listening_at - stopped_at) / 1e9, 6),
+                                  'host_stop_to_ready_seconds': round((ready_at - stopped_at) / 1e9, 6)}))
+                # The local adapter and host share a monotonic clock. Use this run's
+                # host interval so variations in actual filesystem work cancel out.
+                self.assertLessEqual(host_window['start'], stopped_at)
+                self.assertLessEqual(stopped_at, listening_at)
+                self.assertLessEqual(listening_at, ready_at)
+                self.assertLessEqual(ready_at, host_window['end'])
+                host_seconds = (host_window['end'] - host_window['start']) / 1e9
+                # The runner receipt rounds elapsed time to milliseconds.
+                self.assertGreaterEqual(runner + 0.001, host_seconds + round_trip)
 
     def test_disconnect_during_cutover_keeps_owner_lock_until_host_finishes(self):
         with tempfile.TemporaryDirectory() as directory, self.transaction(Path(directory)) as (plan, controller, adapter, service):
