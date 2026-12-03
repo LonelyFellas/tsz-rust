@@ -42,7 +42,7 @@
 
 测试层选择、隔离与结果复用见 [test](.agents/skills/test/SKILL.md)；生成与兼容见 [contract-sync](.agents/skills/contract-sync/SKILL.md)。项目约定已覆盖的通用编码原则不重复加载全局技能。
 
-- 本地 pre-commit 按变更范围执行 SQLx/Clippy；pre-push 仅执行 `cargo fmt --all -- --check`，不依赖 PostgreSQL/Redis。开发时按风险运行定向测试，全量测试保留在 PR/main CI。
+- 本地 pre-commit 按变更范围执行 SQLx/Clippy；pre-push 仅执行 `cargo fmt --all -- --check`，不依赖 PostgreSQL/Redis。开发时按风险运行定向测试。main 推送只有能核对到同仓 PR 的成功 CI、相同的测试文件树和本次合并来源时，才复用单元、文档和集成测试结果；手动 CI 始终重跑。
 - 验收写明可执行命令与预期；只能人工验收时给步骤与判据。按实际 Cargo、CI 与 `.githooks` 选择检查，不套前端命令。
 - 迁移 up/down 成对，在隔离库验证并说明数据损失与回退限制；SQL/API 变化同步 `.sqlx` / OpenAPI，新增测试 target 纳入 CI 分区清单。
 - 不清空共享数据库或 Redis，不以启动服务试探未知数据库；启动会执行迁移。环境与连接核对按需使用 [dev-env](.agents/skills/dev-env/SKILL.md)。

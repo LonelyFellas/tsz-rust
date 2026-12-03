@@ -28,7 +28,7 @@ description: 为 tsz-rust 选择和执行有回归价值的 Rust、SQLx、迁移
 ## 统一最终门
 
 迭代使用受影响的 `--lib`、`--test <target>` 或过滤命令。代码改动没有紧接 ship 时运行 fmt、clippy 与受影响测试；clippy 已含编译检查，不重复 cargo check。数据库全量集成仅在跨模块风险或明确要求时运行。
-紧接已授权 [ship](../ship/SKILL.md) 时，正常 pre-commit 承接 SQLx/Clippy，pre-push 承接 fmt；全量测试由 PR/main CI 执行，已有同状态定向结果复用，hooks 不跳过。实际门禁以当前配置为准。
+紧接已授权 [ship](../ship/SKILL.md) 时，正常 pre-commit 承接 SQLx/Clippy，pre-push 承接 fmt；PR/main 的全量测试与复用条件遵循 AGENTS.md，已有同状态定向结果复用，hooks 不跳过。实际门禁以当前配置为准。
 
 跨仓页面链路读取选定前端 checkout 的 `.agents/skills/test/references/real-backend-acceptance.md`，核实目标版本和 mock；涉及 Agent 时同时读取其项目 test/dev-env。各仓测试或 mock 通过不能代替真实联调。
 临时数据按项目规则彻底清理并独立复查，失败和中断也须处理。报告行为、命令、退出码、未验证项和清理结果，不把未来 CI 写成已通过。

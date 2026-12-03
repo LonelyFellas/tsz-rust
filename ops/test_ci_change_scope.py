@@ -55,7 +55,7 @@ class ChangeScopeTests(unittest.TestCase):
     def test_summary_does_not_allow_skipped_runtime_without_successful_doc_classification(self):
         workflow = (pathlib.Path(__file__).resolve().parents[1] / ".github/workflows/ci.yml").read_text()
         job = workflow.split("  ci-summary:\n", 1)[1].split("  release-artifact:\n", 1)[0]
-        script = job.split("        run: |\n", 1)[1]
+        script = job.split("        run: |\n", 1)[1].split("\n\n", 1)[0]
         defaults = {"AUDIT_RESULT": "success", "QUALITY_RESULT": "success", "INVENTORY_RESULT": "success",
                     "SCOPE_RESULT": "success", "DOCS_ONLY": "false", "UNIT_DOC_RESULT": "success", "INTEGRATION_RESULT": "success"}
         docs = {"DOCS_ONLY": "true", "UNIT_DOC_RESULT": "skipped", "INTEGRATION_RESULT": "success"}

@@ -70,7 +70,7 @@ class CiWorkflowTests(unittest.TestCase):
         summary = self._job("ci-summary")
 
         self.assertIn("name: Format, lint and test", summary)
-        self.assertIn("needs: [quality, unit-doc, integration, lexicon-summary, dependency-audit, change-scope]", summary)
+        self.assertIn("needs: [quality, unit-doc, integration, lexicon-summary, dependency-audit, change-scope, pr-test-reuse]", summary)
         self.assertIn("if: ${{ always() && github.event_name != 'schedule' }}", summary)
         self.assertIn("needs['dependency-audit'].result", summary)
         self.assertIn('test "$AUDIT_RESULT" = "success"', summary)
@@ -79,7 +79,7 @@ class CiWorkflowTests(unittest.TestCase):
         self.assertIn("needs.integration.result", summary)
         inventory = self._job("lexicon-summary")
         self.assertIn("name: Integration (lexicon)", inventory)
-        self.assertIn("needs: [integration, change-scope]", inventory)
+        self.assertIn("needs: [integration, change-scope, pr-test-reuse]", inventory)
         self.assertIn("ci_test_shards.py verify integration-inventories", inventory)
         self.assertIn("pattern: integration-inventory-*", inventory)
         self.assertIn("needs['lexicon-summary'].result", summary)
@@ -88,6 +88,36 @@ class CiWorkflowTests(unittest.TestCase):
         self.assertIn("name: identity-phase-measurements", self._job("integration"))
         self.assertIn("if: (matrix.module == 'lexicon-handler') && needs.change-scope.outputs.docs_only != 'true'", self._job("integration"))
         self.assertIn("name: lexicon-handler-phase-measurements", self._job("integration"))
+
+    def test_main_can_skip_runtime_jobs_only_with_a_verified_pr_run(self):
+        reuse = self._job("pr-test-reuse")
+        self.assertIn("github.event_name == 'push' && github.ref == 'refs/heads/main'", reuse)
+        for job in ("unit-doc", "integration", "lexicon-summary"):
+            self.assertIn("needs.pr-test-reuse.outputs.reuse != 'true'", self._job(job))
+
+        summary = self._job("ci-summary")
+        script = summary.split("        run: |\n", 1)[1].split("\n\n", 1)[0]
+        for reuse, results, expected in (
+            ("true", "skipped", True),
+            ("false", "skipped", False),
+            ("", "skipped", False),
+            ("false", "success", True),
+            ("true", "failure", False),
+        ):
+            env = {
+                **os.environ,
+                "AUDIT_RESULT": "success",
+                "QUALITY_RESULT": "success",
+                "SCOPE_RESULT": "success",
+                "DOCS_ONLY": "false",
+                "REUSE_PR_TESTS": reuse,
+                "UNIT_DOC_RESULT": results,
+                "INTEGRATION_RESULT": results,
+                "INVENTORY_RESULT": results,
+            }
+            with self.subTest(reuse=reuse, results=results):
+                result = subprocess.run(["bash", "-e", "-c", script], env=env)
+                self.assertEqual(result.returncode == 0, expected)
 
     def test_dependency_audit_blocks_ci_and_runs_alone_on_schedule(self) -> None:
         audit = self._job("dependency-audit")
