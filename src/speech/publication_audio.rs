@@ -368,6 +368,46 @@ fn add_side_selected(
     add_selected(root, &selected, path, target, content, out)
 }
 
+pub(super) fn default_recording(owner: &Value, accent: AccentGroup) -> Option<&Value> {
+    owner["audio_assets"].as_array()?.iter().find(|asset| {
+        asset["is_default"] == true
+            && asset["locale"]
+                .as_str()
+                .and_then(super::locale::EnglishLocale::parse)
+                .is_some_and(|locale| locale.accent_group() == accent)
+    })
+}
+
+fn unmarked_recording(owner: &Value, accent: AccentGroup) -> Option<&Value> {
+    let mut recordings = owner["audio_assets"].as_array()?.iter().filter(|asset| {
+        asset["locale"]
+            .as_str()
+            .and_then(super::locale::EnglishLocale::parse)
+            .is_some_and(|locale| locale.accent_group() == accent)
+    });
+    let first = recordings.next()?;
+    (first["is_default"].is_null() && recordings.all(|asset| asset["is_default"].is_null()))
+        .then_some(first)
+}
+
+fn add_recording_requirement(
+    root: &Value,
+    recording: &Value,
+    path: &str,
+    identity: (Uuid, Option<Uuid>),
+    side: &str,
+    out: &mut Vec<AudioRequirement>,
+) -> Result<(), AppError> {
+    add_selected(
+        root,
+        &serde_json::json!({"dialect": side, "audio_assets": [recording]}),
+        path,
+        identity.0,
+        identity.1,
+        out,
+    )
+}
+
 fn variant(
     root: &Value,
     value: &Value,
@@ -384,7 +424,22 @@ fn variant(
                 .any(|side| item["synthesis"][side]["source"].is_string())
         })
     });
-    if !explicit_sources && let Some(spelling) = value.get("spelling_speech") {
+    let legacy_uses_spelling = value["pronunciations"].as_array().is_some_and(|items| {
+        items.iter().any(|row| {
+            let synthesis = &row["synthesis"];
+            if synthesis.is_null() {
+                return row["voice_profile"].is_null()
+                    && row["audio_assets"].as_array().is_none_or(Vec::is_empty);
+            }
+            synthesis["use_spelling"] == true
+                && ["uk", "us"]
+                    .iter()
+                    .all(|side| synthesis[side]["source"].is_null())
+        })
+    });
+    if (!explicit_sources || legacy_uses_spelling)
+        && let Some(spelling) = value.get("spelling_speech")
+    {
         add_selected(root, spelling, &spelling_path, variant_id, content, out)?;
     }
     let accents: &[(&str, AccentGroup)] = match path
@@ -420,21 +475,63 @@ fn variant(
                     continue;
                 }
                 let start = out.len();
-                match source {
-                    "spelling" => {
-                        if let Some(spelling) = value.get("spelling_speech") {
-                            add_side_selected(
-                                root,
-                                spelling,
-                                &spelling_path,
-                                (target, content),
-                                side,
-                                false,
-                                out,
-                            )?;
+                let legacy_recording = synthesis[side]["source"]
+                    .is_null()
+                    .then(|| default_recording(pronunciation, *accent))
+                    .flatten();
+                let spelling_owner = (source == "spelling")
+                    .then(|| {
+                        synthesis[side]
+                            .get("spelling_speech")
+                            .map(|spelling| {
+                                (
+                                    spelling,
+                                    format!("{pron_path}/synthesis/{side}/spelling_speech"),
+                                )
+                            })
+                            .or_else(|| {
+                                value
+                                    .get("spelling_speech")
+                                    .map(|spelling| (spelling, spelling_path.clone()))
+                            })
+                    })
+                    .flatten();
+                match (source, legacy_recording) {
+                    (_, Some(recording)) => {
+                        add_recording_requirement(
+                            root,
+                            recording,
+                            &pron_path,
+                            (target, content),
+                            side,
+                            out,
+                        )?;
+                    }
+                    ("spelling", None) => {
+                        if let Some((spelling, path)) = &spelling_owner {
+                            if let Some(recording) = default_recording(spelling, *accent) {
+                                add_recording_requirement(
+                                    root,
+                                    recording,
+                                    path,
+                                    (target, content),
+                                    side,
+                                    out,
+                                )?;
+                            } else {
+                                add_side_selected(
+                                    root,
+                                    spelling,
+                                    path,
+                                    (target, content),
+                                    side,
+                                    false,
+                                    out,
+                                )?;
+                            }
                         }
                     }
-                    "ipa" | "ups" => {
+                    ("ipa" | "ups", None) => {
                         let field = format!("{source}_speech");
                         if let Some(speech) = synthesis
                             .get(*side)
@@ -451,7 +548,7 @@ fn variant(
                             )?;
                         }
                     }
-                    "upload" => add_side_selected(
+                    ("upload", None) => add_side_selected(
                         root,
                         pronunciation,
                         &pron_path,
@@ -461,6 +558,24 @@ fn variant(
                         out,
                     )?,
                     _ => {}
+                }
+                // A source selected on the other accent must not displace an
+                // unmarked legacy recording when this side has no saved TTS.
+                if synthesis[side]["source"].is_null()
+                    && !out[start..].iter().any(|item| item.asset_id.is_some())
+                    && let Some((recording, path)) = spelling_owner
+                        .as_ref()
+                        .and_then(|(owner, path)| {
+                            unmarked_recording(owner, *accent)
+                                .map(|recording| (recording, path.as_str()))
+                        })
+                        .or_else(|| {
+                            unmarked_recording(pronunciation, *accent)
+                                .map(|recording| (recording, pron_path.as_str()))
+                        })
+                {
+                    out.truncate(start);
+                    add_recording_requirement(root, recording, path, (target, content), side, out)?;
                 }
                 if let Some(index) = (start..out.len()).min_by_key(|index| {
                     let item = &out[*index];
@@ -678,6 +793,121 @@ mod tests {
             }]}
         }}]}})
     }
+    #[test]
+    fn reading_spelling_keeps_the_sibling_legacy_asset_and_has_its_own_binding() {
+        let mut value = fixture("common");
+        let variant = &mut value["forms"]["contents"][0]["regional_variants"]["common"];
+        let legacy = Uuid::now_v7();
+        let dedicated = Uuid::now_v7();
+        let sibling = Uuid::now_v7();
+        let speech = |asset| {
+            json!({
+                "content": {"version": 2, "text": "endurance", "annotations": []},
+                "voice_profile": {"voices": [voice("en-GB", true, Some(asset))]}
+            })
+        };
+        variant["spelling_speech"] = speech(legacy);
+        let first = &mut variant["pronunciations"][0];
+        let first_id = id(&first["id"]).unwrap();
+        first["synthesis"]["uk"]["source"] = json!("spelling");
+        first["synthesis"]["us"] = json!({"source":"none"});
+        first["synthesis"]["uk"]["spelling_speech"] = speech(dedicated);
+        let mut second = first.clone();
+        second["id"] = json!(sibling);
+        second["synthesis"]["uk"]
+            .as_object_mut()
+            .unwrap()
+            .remove("spelling_speech");
+        variant["pronunciations"]
+            .as_array_mut()
+            .unwrap()
+            .push(second);
+
+        let items = collect(&value).unwrap();
+        assert_eq!(items.len(), 2);
+        assert!(items.iter().any(|item| item.target_id == first_id
+            && item.source_path.ends_with("/synthesis/uk/spelling_speech")
+            && item.asset_id == Some(dedicated)));
+        assert!(items.iter().any(|item| item.target_id == sibling
+            && !item.source_path.contains("/synthesis/")
+            && item.asset_id == Some(legacy)));
+    }
+
+    #[test]
+    fn reading_spelling_retains_implicit_recordings_after_the_other_side_is_configured() {
+        let mut value = fixture("common");
+        let variant = &mut value["forms"]["contents"][0]["regional_variants"]["common"];
+        let variant_id = id(&variant["id"]).unwrap();
+        let sibling = Uuid::now_v7();
+        let row_asset = Uuid::now_v7();
+        let shared_asset = Uuid::now_v7();
+        let uk_asset = Uuid::now_v7();
+        variant["spelling_speech"] = json!({
+            "content": {"version":2,"text":"endurance","annotations":[]},
+            "voice_profile":{"voices":[]},
+            "audio_assets":[{"id":shared_asset,"locale":"en-US","is_default":true}]
+        });
+        let first = &mut variant["pronunciations"][0];
+        let first_id = id(&first["id"]).unwrap();
+        first["synthesis"] = json!({
+            "use_spelling":true, "uk":{"source":"spelling","spelling_speech":{
+                "content":{"version":2,"text":"endurance","annotations":[]},
+                "voice_profile":{"voices":[voice("en-GB",true,Some(uk_asset))]}
+            }}
+        });
+        variant["pronunciations"]
+            .as_array_mut()
+            .unwrap()
+            .push(json!({"id":sibling}));
+
+        let items = collect(&value).unwrap();
+        assert!(items.iter().any(|item| item.target_id == first_id
+            && item.default_for.contains(&AccentGroup::Us)
+            && item.asset_id == Some(shared_asset)));
+        assert!(
+            items
+                .iter()
+                .any(|item| item.target_id == variant_id && item.asset_id == Some(shared_asset))
+        );
+
+        value["forms"]["contents"][0]["regional_variants"]["common"]["pronunciations"][0]["audio_assets"] =
+            json!([{"id":row_asset,"locale":"en-US","is_default":true}]);
+        let items = collect(&value).unwrap();
+        assert!(items.iter().any(|item| item.target_id == first_id
+            && item.default_for.contains(&AccentGroup::Us)
+            && item.asset_id == Some(row_asset)));
+        assert!(
+            items
+                .iter()
+                .any(|item| item.target_id == variant_id && item.asset_id == Some(shared_asset))
+        );
+        let variant = &mut value["forms"]["contents"][0]["regional_variants"]["common"];
+        variant["spelling_speech"]["audio_assets"][0]
+            .as_object_mut()
+            .unwrap()
+            .remove("is_default");
+        variant["pronunciations"][0]["audio_assets"][0]
+            .as_object_mut()
+            .unwrap()
+            .remove("is_default");
+        let us_asset = |value: &Value| {
+            collect(value)
+                .unwrap()
+                .into_iter()
+                .find(|item| {
+                    item.target_id == first_id && item.default_for.contains(&AccentGroup::Us)
+                })
+                .and_then(|item| item.asset_id)
+        };
+        assert_eq!(us_asset(&value), Some(shared_asset));
+        value["forms"]["contents"][0]["regional_variants"]["common"]["spelling_speech"]["audio_assets"]
+            [0]["is_default"] = false.into();
+        assert_eq!(us_asset(&value), Some(row_asset));
+        value["forms"]["contents"][0]["regional_variants"]["common"]["pronunciations"][0]["audio_assets"]
+            [0]["is_default"] = false.into();
+        assert_eq!(us_asset(&value), None);
+    }
+
     #[test]
     fn explicit_sources_are_independent_and_paused_caches_do_not_require_audio() {
         let mut value = fixture("common");

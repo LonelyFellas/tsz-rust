@@ -61,6 +61,9 @@ pub(super) async fn full_call(
     ] {
         req = req.header(format!("x-tsz-next-{header}"), "v1");
     }
+    if !path.ends_with("?legacy-spelling") {
+        req = req.header("X-TSZ-Reading-Spelling-Speech", "v1");
+    }
     if !path.ends_with("?legacy-links") {
         req = req.header("x-tsz-next-grammar-form-links", "v1");
     }
@@ -200,6 +203,242 @@ async fn unified_spelling_publishes_distinct_regional_voices(pool: PgPool) {
         read["current"]["snapshot"]["draft"]["form_editor"],
         saved["draft"]["form_editor"]
     );
+}
+
+#[sqlx::test]
+async fn reading_spelling_audio_round_trips_in_next_draft_and_publication(pool: PgPool) {
+    let actor = admin(&pool, PUBLISH).await;
+    let state = AppState::for_test(pool.clone());
+    let (path, entry) = fixture(&state, &pool, actor).await;
+    let (_, capabilities) = full_call(&state, actor, "GET", "/capabilities", Value::Null).await;
+    assert_eq!(capabilities["reading_spelling_speech"], true);
+    let mut draft = entry["draft"].clone();
+    let editor = &mut draft["form_editor"];
+    let reading_path = "/contents/0/regional_variants/uk/pronunciations";
+    let rows = editor
+        .pointer_mut(reading_path)
+        .unwrap()
+        .as_array_mut()
+        .unwrap();
+    let slot = Uuid::now_v7();
+    let mut sibling = rows[0].clone();
+    sibling["id"] = json!(slot);
+    sibling["style"] = json!("citation");
+    sibling["dict_phonetic"] = json!("sɛntə");
+    sibling["actual_pron"] = json!("sɛntə");
+    rows.push(sibling);
+    let mut assets = Vec::new();
+    for row in rows {
+        let asset = Uuid::now_v7();
+        let metadata: Value = sqlx::query_scalar("INSERT INTO lexicon.audio_assets(id,object_key,source_key,content_type,size_bytes,locale,gender,original_name,created_by_admin_id) VALUES($1,$2,$2,'audio/mpeg',3,'en-GB','female','fixture.mp3',$3) RETURNING jsonb_build_object('id',id,'locale',locale,'gender',gender,'content_type',content_type,'size_bytes',size_bytes,'original_name',original_name,'created_at',created_at,'is_default',true)")
+            .bind(asset).bind(format!("local-fixture/{asset}")).bind(actor).fetch_one(&pool).await.unwrap();
+        row["synthesis"] = json!({"alphabet":"ipa","ipa":"","ups":"","uk":{"source":"spelling","ipa":"","ups":"","spelling_speech":{
+            "content":{"version":2,"text":"centre","annotations":[]},"voice_profile":{"voices":[]},"audio_assets":[metadata]
+        }}});
+        assets.push(json!(asset));
+    }
+    editor["pos"][0]["forms"][0]["regional_bindings"]["uk"]["pronunciations"]
+        .as_array_mut()
+        .unwrap()
+        .push(json!({"id":Uuid::now_v7(),"content_slot_id":slot}));
+
+    let assert_readings = |draft: &Value| {
+        let rows = draft["form_editor"]
+            .pointer(reading_path)
+            .unwrap()
+            .as_array()
+            .unwrap();
+        assert_eq!(rows.len(), assets.len());
+        for (row, asset) in rows.iter().zip(&assets) {
+            assert_eq!(
+                row["synthesis"]["uk"]["spelling_speech"]["audio_assets"][0]["id"],
+                *asset
+            );
+        }
+    };
+    let (status, saved) = full_call(
+        &state,
+        actor,
+        "PUT",
+        &path,
+        json!({"expected_revision":entry["revision"],"draft":draft}),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{saved}");
+    assert_readings(&saved["draft"]);
+    let mismatched = definition_recording(&pool, actor, "en-US").await;
+    let mut invalid = saved["draft"].clone();
+    invalid["form_editor"].pointer_mut(reading_path).unwrap()[0]["synthesis"]["uk"]["spelling_speech"]
+        ["audio_assets"][0]["id"] = mismatched["id"].clone();
+    let (status, problem) = full_call(
+        &state,
+        actor,
+        "PUT",
+        &path,
+        json!({"expected_revision":saved["revision"],"draft":invalid}),
+    )
+    .await;
+    assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{problem}");
+    assert_eq!(
+        problem["field_issues"][0]["field"],
+        "synthesis.uk.spelling_speech"
+    );
+    let legacy_path = format!("{path}?legacy-spelling");
+    let (_, legacy) = full_call(&state, actor, "GET", &legacy_path, Value::Null).await;
+    assert_eq!(legacy["revision"], saved["revision"]);
+    let mut draft = legacy["draft"].clone();
+    let rows = draft["form_editor"]
+        .pointer_mut(reading_path)
+        .unwrap()
+        .as_array_mut()
+        .unwrap();
+    assert!(
+        rows.iter()
+            .all(|row| row["synthesis"]["uk"].get("spelling_speech").is_none())
+    );
+    rows[0]["dict_phonetic"] = json!("sɛn.tə");
+    let (status, compatibility_save) = full_call(
+        &state,
+        actor,
+        "PUT",
+        &legacy_path,
+        json!({"expected_revision":legacy["revision"],"draft":draft}),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{compatibility_save}");
+    let (_, loaded) = full_call(&state, actor, "GET", &path, Value::Null).await;
+    assert_readings(&loaded["draft"]);
+
+    let preview = checked(
+        &state,
+        actor,
+        &path,
+        loaded["revision"].as_i64().unwrap(),
+        1,
+    )
+    .await;
+    assert_eq!(preview["can_publish"], true, "{preview}");
+    let (status, publication) = full_call(
+        &state,
+        actor,
+        "POST",
+        &format!("{path}/publications"),
+        command(&preview),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{publication}");
+    let (_, read) = full_call(
+        &state,
+        actor,
+        "GET",
+        &format!("{path}/publication"),
+        Value::Null,
+    )
+    .await;
+    assert_readings(&read["current"]["snapshot"]["draft"]);
+    let (_, legacy_publication) = full_call(
+        &state,
+        actor,
+        "GET",
+        &format!("{path}/publication?legacy-spelling"),
+        Value::Null,
+    )
+    .await;
+    let legacy_editor = &legacy_publication["current"]["snapshot"]["draft"]["form_editor"];
+    assert!(
+        legacy_editor
+            .pointer(reading_path)
+            .unwrap()
+            .as_array()
+            .unwrap()
+            .iter()
+            .all(|row| row["synthesis"]["uk"].get("spelling_speech").is_none())
+    );
+}
+
+#[sqlx::test]
+async fn reading_spelling_retains_existing_inherited_audio_after_recommendation_change(
+    pool: PgPool,
+) {
+    let actor = admin(&pool, PUBLISH).await;
+    let state = AppState::for_test(pool.clone());
+    let (path, entry) = fixture(&state, &pool, actor).await;
+    tsz_rust::speech::preview::PreviewRepository::new(pool.clone())
+        .ensure_catalog_voices()
+        .await
+        .unwrap();
+    let alias = "en-gb-sonianeural";
+    let version = Uuid::now_v7();
+    let group = Uuid::now_v7();
+    let groups = |rate: i16| {
+        json!([{"id":group,"name":"word","areas":["word"],"uk":[{
+            "id":version,"name":"自然","voice_alias":alias,"selected":true,
+            "parameters":{"rate_percent":rate,"pitch_semitones":0,"volume_percent":85,"style":null}
+        }],"us":[]}])
+    };
+    sqlx::query("UPDATE speech.dubbing_groups SET groups=$1 WHERE singleton")
+        .bind(groups(-10))
+        .execute(&pool)
+        .await
+        .unwrap();
+    let asset = definition_recording(&pool, actor, "en-GB").await;
+    let content = json!({"version":2,"text":"centre","annotations":[]});
+    sqlx::query("INSERT INTO lexicon.audio_generations(asset_id,request_id,created_by_admin_id,input_hash,source,voice,resolved_content,state) VALUES($1,$2,$3,$4,$5,$6,$7,'ready')")
+        .bind(Uuid::parse_str(asset["id"].as_str().unwrap()).unwrap())
+        .bind(Uuid::now_v7()).bind(actor).bind(vec![0u8;32])
+        .bind(json!({"kind":"text","content":content,"form_links":[]}))
+        .bind(json!({"version_id":version,"voice_id":alias,"locale":"en-GB","rate_percent":-10,"pitch_semitones":0,"volume_percent":85,"style":""}))
+        .bind(&content).execute(&pool).await.unwrap();
+    let mut draft = entry["draft"].clone();
+    let row = "/form_editor/contents/0/regional_variants/uk/pronunciations/0";
+    draft.pointer_mut(row).unwrap()["synthesis"] = json!({
+        "alphabet":"ipa","ipa":"","ups":"","uk":{"source":"spelling","ipa":"","ups":"",
+            "spelling_speech":{"content":content,"voice_profile":{
+                "dubbing":{"area":"word","uk":{"mode":"inherit"},"us":{"mode":"inherit"}},
+                "voices":[{"version_id":version,"version_name":"自然","voice_id":alias,"locale":"en-GB",
+                    "rate_percent":-10,"volume_percent":85,"enabled":true,"audio_asset_id":asset["id"]}]
+            }}
+        }
+    });
+    let (status, saved) = full_call(
+        &state,
+        actor,
+        "PUT",
+        &path,
+        json!({"expected_revision":entry["revision"],"draft":draft}),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{saved}");
+
+    sqlx::query("UPDATE speech.dubbing_groups SET groups=$1 WHERE singleton")
+        .bind(groups(-20))
+        .execute(&pool)
+        .await
+        .unwrap();
+    let mut draft = saved["draft"].clone();
+    draft.pointer_mut(row).unwrap()["dict_phonetic"] = json!("sɛn.tə");
+    let (status, edited) = full_call(
+        &state,
+        actor,
+        "PUT",
+        &path,
+        json!({"expected_revision":saved["revision"],"draft":draft}),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{edited}");
+
+    draft.pointer_mut(row).unwrap()["synthesis"]["uk"]["spelling_speech"]["voice_profile"]["voices"]
+        [0]["volume_percent"] = json!(75);
+    let (status, rejected) = full_call(
+        &state,
+        actor,
+        "PUT",
+        &path,
+        json!({"expected_revision":edited["revision"],"draft":draft}),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CONFLICT, "{rejected}");
+    assert_eq!(rejected["meta"]["code"], "speech_recommendation_changed");
 }
 
 #[sqlx::test]

@@ -206,10 +206,12 @@ pub(super) async fn save_publishable_forms(
     save_v3_forms_after_impact(state, bearer, id, revision, intent, forms).await
 }
 
-tokio::task_local! { static GENERATED_CONTRACT: (); }
-pub(super) fn generated_contract() -> bool {
-    GENERATED_CONTRACT.try_with(|_| ()).is_ok()
+tokio::task_local! { pub(super) static VOICE_CONTRACT: &'static str; }
+
+pub(super) fn voice_contract() -> &'static str {
+    VOICE_CONTRACT.try_with(|version| *version).unwrap_or("v1")
 }
+
 pub(super) async fn with_generated_contract<F: std::future::Future<Output = ()>>(body: F) {
-    GENERATED_CONTRACT.scope((), body).await;
+    VOICE_CONTRACT.scope("v3", body).await;
 }

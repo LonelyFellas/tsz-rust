@@ -631,6 +631,11 @@ pub(crate) fn business_accents<'a>(
         .into_iter()
         .filter(|accent| {
             let side = if *accent == "gb" { "uk" } else { "us" };
+            let group = if *accent == "gb" {
+                super::locale::AccentGroup::Uk
+            } else {
+                super::locale::AccentGroup::Us
+            };
             if let Some((candidate_path, field)) = path.rsplit_once('/')
                 && matches!(field, "ipa_speech" | "ups_speech")
                 && let Some(source) = root
@@ -638,6 +643,17 @@ pub(crate) fn business_accents<'a>(
                     .and_then(|candidate| candidate["source"].as_str())
             {
                 return source == field.trim_end_matches("_speech");
+            }
+            if let Some((candidate_path, "spelling_speech")) = path.rsplit_once('/')
+                && let Some(candidate) = root.pointer(candidate_path)
+                && let Some(source) = candidate["source"].as_str()
+            {
+                return source == "spelling"
+                    && super::publication_audio::default_recording(
+                        &candidate["spelling_speech"],
+                        group,
+                    )
+                    .is_none();
             }
             if let Some(variant_path) = path.strip_suffix("/spelling_speech")
                 && let Some(pronunciations) = root
@@ -649,14 +665,30 @@ pub(crate) fn business_accents<'a>(
                         .any(|side| pronunciation["synthesis"][side]["source"].is_string())
                 })
             {
-                return pronunciations.iter().any(|pronunciation| {
-                    let synthesis = &pronunciation["synthesis"];
-                    synthesis[side]["source"]
-                        .as_str()
-                        .map_or(synthesis["use_spelling"] == true, |source| {
-                            source == "spelling"
-                        })
-                });
+                return root
+                    .pointer(path)
+                    .and_then(|speech| super::publication_audio::default_recording(speech, group))
+                    .is_none()
+                    && pronunciations.iter().any(|pronunciation| {
+                        let synthesis = &pronunciation["synthesis"];
+                        synthesis[side].get("spelling_speech").is_none()
+                            && synthesis[side]["source"].as_str().map_or_else(
+                                || {
+                                    super::publication_audio::default_recording(
+                                        pronunciation,
+                                        group,
+                                    )
+                                    .is_none()
+                                        && (synthesis["use_spelling"] == true
+                                            || (synthesis.is_null()
+                                                && pronunciation["voice_profile"].is_null()
+                                                && pronunciation["audio_assets"]
+                                                    .as_array()
+                                                    .is_none_or(Vec::is_empty)))
+                                },
+                                |source| source == "spelling",
+                            )
+                    });
             }
             if let Some(owner) = root.pointer(path)
                 && owner["synthesis"][side]["source"].is_string()
@@ -666,11 +698,6 @@ pub(crate) fn business_accents<'a>(
             }
             // Legacy recording selection is scoped to its own accent. Explicit
             // phoneme/spelling sources above remain authoritative over caches.
-            let group = if *accent == "gb" {
-                super::locale::AccentGroup::Uk
-            } else {
-                super::locale::AccentGroup::Us
-            };
             let mut ancestor = Some(path);
             while let Some(pointer) = ancestor {
                 if let Some(assets) = root

@@ -205,3 +205,126 @@ async fn markup_negotiation_preserves_cached_publish_history_and_lifecycle(pool:
         router_stats,
     );
 }
+
+#[sqlx::test]
+async fn reading_spelling_speech_survives_legacy_save_and_publishes_per_reading(pool: PgPool) {
+    let redis = platform::connect_redis(&test_redis_url()).await.unwrap();
+    let state = fixture_state(pool.clone(), redis)
+        .with_smart_lexicon_v3_flags_for_test(SmartLexiconV3Flags::all_enabled());
+    publication_audio::VOICE_CONTRACT
+        .scope("v6", async {
+            let actor = seed_admin(&pool).await;
+            let bearer = token(&state, actor);
+            let ready = create_ready_v3_draft_with_sentences(&state, &pool, &bearer, &[]).await;
+            let id = ready["word"]["id"].as_str().unwrap();
+            let uri = format!("{ROOT}/entries/{id}");
+            let path = "/pos/0/forms/0/regional_variants/uk";
+            let settings = "spelling_speech";
+            let mut forms = ready["word"]["forms"].clone();
+            let variant = forms.pointer_mut(path).unwrap();
+            let mut sibling = variant["pronunciations"][0].clone();
+            sibling["id"] = json!(Uuid::now_v7());
+            sibling["dict_phonetic"] = json!("hɑːbɔː");
+            sibling["actual_pron"] = json!("hɑːbɔː");
+            sibling["audio_assets"] = json!([]);
+            variant["pronunciations"]
+                .as_array_mut()
+                .unwrap()
+                .push(sibling);
+            let mut forms = audio_forms(&state, id, forms).await;
+            let variant = forms.pointer_mut(path).unwrap();
+            let spelling = variant["spelling"].clone();
+            let mut assets = Vec::new();
+            for row in variant["pronunciations"].as_array_mut().unwrap().iter_mut() {
+                let mut recording = row["audio_assets"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .find(|asset| asset["locale"] == "en-GB")
+                    .unwrap()
+                    .clone();
+                recording["is_default"] = json!(true);
+                assets.push(recording["id"].clone());
+                row.as_object_mut().unwrap().remove("audio_assets");
+                row["synthesis"] = json!({"alphabet":"ipa","ipa":"","ups":"","uk":{
+                    "source":"spelling","ipa":"","ups":"","spelling_speech":{
+                        "content":{"version":2,"text":spelling,"annotations":[]},
+                        "voice_profile":{"voices":[]},"audio_assets":[recording]
+                    }
+                }});
+            }
+            assert_ne!(assets[0], assets[1]);
+            let (_, saved) = save_v3_forms_after_impact(
+                &state,
+                &bearer,
+                id,
+                ready["word"]["revision"].as_i64().unwrap(),
+                "complete",
+                forms,
+            )
+            .await;
+            let mut old_forms = saved["word"]["forms"].clone();
+            let old = old_forms.pointer_mut(path).unwrap();
+            assert!(
+                old["pronunciations"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .all(|row| { row["synthesis"]["uk"].get(settings).is_none() })
+            );
+            old["pronunciations"][0]["dict_phonetic"] = json!("hɑːbə");
+            let (_, legacy_saved) = save_v3_forms_after_impact(
+                &state,
+                &bearer,
+                id,
+                saved["word"]["revision"].as_i64().unwrap(),
+                "complete",
+                old_forms,
+            )
+            .await;
+            let reload = Request::builder()
+                .method(Method::GET)
+                .uri(&uri)
+                .header(header::AUTHORIZATION, format!("Bearer {bearer}"))
+                .header("X-TSZ-Reading-Spelling-Speech", "v1")
+                .header("X-TSZ-Voice-Versions", "v6")
+                .header("X-TSZ-Voice-Locales", "v1")
+                .body(Body::empty())
+                .unwrap();
+            let response = test_router(&state, "other").oneshot(reload).await.unwrap();
+            assert_eq!(response.status(), StatusCode::OK);
+            let loaded: Value =
+                serde_json::from_slice(&response.into_body().collect().await.unwrap().to_bytes())
+                    .unwrap();
+            assert_eq!(loaded["word"]["revision"], legacy_saved["word"]["revision"]);
+            assert_eq!(
+                loaded["word"]["capabilities"]["reading_spelling_speech"],
+                true
+            );
+            let rows = loaded["word"]["forms"].pointer(path).unwrap()["pronunciations"]
+                .as_array()
+                .unwrap();
+            for (row, asset) in rows.iter().zip(&assets) {
+                assert_eq!(
+                    row["synthesis"]["uk"][settings]["audio_assets"][0]["id"],
+                    *asset
+                );
+            }
+
+            let (status, published) = publish_reviewed_v3(&state, &bearer, &loaded).await;
+            assert_eq!(status, StatusCode::CREATED, "{published}");
+            let current = current_publication_snapshot(&pool, Uuid::parse_str(id).unwrap()).await;
+            let forms = expanded_publication_forms(&current);
+            let rows = forms.pointer(path).unwrap()["pronunciations"]
+                .as_array()
+                .unwrap();
+            assert_eq!(published["word"]["id"], id);
+            for (row, asset) in rows.iter().zip(&assets) {
+                assert_eq!(
+                    row["synthesis"]["uk"][settings]["audio_assets"][0]["id"],
+                    *asset
+                );
+            }
+        })
+        .await;
+}

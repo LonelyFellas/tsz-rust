@@ -9,6 +9,44 @@ use crate::lexicon::dto::DraftFormsStepContentV3;
 const HEADER: &str = "x-tsz-spelling-markup";
 const SPEECH_HEADER: &str = "x-tsz-spelling-speech";
 const ACCENT_HEADER: &str = "x-tsz-spelling-accent-content";
+const READING_SPEECH_HEADER: &str = "x-tsz-reading-spelling-speech";
+
+fn project_reading_spelling(value: &mut serde_json::Value, supported: bool) {
+    match value {
+        serde_json::Value::Object(fields) => {
+            if supported
+                && fields
+                    .get("schema_version")
+                    .and_then(serde_json::Value::as_u64)
+                    == Some(3)
+                && let Some(capabilities) = fields
+                    .get_mut("capabilities")
+                    .and_then(serde_json::Value::as_object_mut)
+            {
+                capabilities.insert("reading_spelling_speech".into(), true.into());
+            }
+            if !supported && let Some(synthesis) = fields.get_mut("synthesis") {
+                for side in ["uk", "us"] {
+                    if let Some(candidate) = synthesis
+                        .get_mut(side)
+                        .and_then(serde_json::Value::as_object_mut)
+                    {
+                        candidate.remove("spelling_speech");
+                    }
+                }
+            }
+            for child in fields.values_mut() {
+                project_reading_spelling(child, supported);
+            }
+        }
+        serde_json::Value::Array(items) => {
+            for child in items {
+                project_reading_spelling(child, supported);
+            }
+        }
+        _ => {}
+    }
+}
 
 /// Only project the owned response after the service has preserved canonical data.
 pub(super) fn project_spelling_markup(headers: &HeaderMap, forms: &mut DraftFormsStepContentV3) {
@@ -60,11 +98,17 @@ pub(super) fn spelling_markup_response<T: Serialize>(
 ) -> Result<Response, crate::error::AppError> {
     let mut value = serde_json::to_value(body).map_err(crate::error::AppError::internal)?;
     super::super::shared_forms::project_response(headers, &mut value)?;
+    project_reading_spelling(
+        &mut value,
+        headers
+            .get(READING_SPEECH_HEADER)
+            .is_some_and(|value| value == "v1"),
+    );
     let mut response = crate::lexicon::sentence_formatting::response(headers, status, value)?;
     response.headers_mut().insert(
         header::VARY,
         axum::http::HeaderValue::from_static(
-            "x-tsz-spelling-markup, x-tsz-spelling-speech, x-tsz-spelling-accent-content, x-tsz-phoneme-speech, x-tsz-sentence-formatting, x-tsz-form-contents, x-tsz-form-content-reassignment, x-tsz-multiple-spellings, x-tsz-voice-versions, x-tsz-voice-locales, x-tsz-voice-models",
+            "x-tsz-spelling-markup, x-tsz-spelling-speech, x-tsz-spelling-accent-content, x-tsz-phoneme-speech, x-tsz-reading-spelling-speech, x-tsz-sentence-formatting, x-tsz-form-contents, x-tsz-form-content-reassignment, x-tsz-multiple-spellings, x-tsz-voice-versions, x-tsz-voice-locales, x-tsz-voice-models",
         ),
     );
     Ok(response)

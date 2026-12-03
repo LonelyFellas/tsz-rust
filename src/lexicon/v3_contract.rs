@@ -1392,6 +1392,45 @@ fn validate_variant(
                         pronunciation_location.clone(),
                     ));
                 }
+                if let Some(speech) = &candidate.spelling_speech {
+                    let field = format!("synthesis.{side}.spelling_speech");
+                    let accent = if side == "uk" {
+                        crate::speech::locale::AccentGroup::Uk
+                    } else {
+                        crate::speech::locale::AccentGroup::Us
+                    };
+                    if candidate.source.is_none()
+                        || speech.content_by_accent.is_some()
+                        || speech.content.text != spelling
+                        || !crate::lexicon::rich_text::canonicalize_spelling_speech(
+                            &mut speech.content.clone(),
+                        )
+                        || speech
+                            .audio_assets
+                            .iter()
+                            .any(|asset| asset.locale.accent_group() != accent)
+                        || speech
+                            .voice_profile
+                            .voices
+                            .iter()
+                            .any(|voice| voice.accent_group().is_some_and(|owner| owner != accent))
+                    {
+                        issues.push(issue(
+                            V3ValidationIssueCode::SpellingRichTextInvalid,
+                            &field,
+                            pronunciation.id,
+                            "reading spelling speech must match the spelling, source and accent",
+                            pronunciation_location.clone(),
+                        ));
+                    }
+                    let offset = issues.len();
+                    validate_voice_profile(Some(&speech.voice_profile), pronunciation.id, issues);
+                    for issue in &mut issues[offset..] {
+                        issue.field.clone_from(&field);
+                        issue.step = PersistedWordStep::Forms;
+                        issue.node_location = Some(pronunciation_location.clone());
+                    }
+                }
                 for (alphabet, speech) in [
                     ("ipa", &candidate.ipa_speech),
                     ("ups", &candidate.ups_speech),

@@ -1,7 +1,9 @@
 use super::dto::*;
 use crate::{
     error::{AppError, ErrorCode},
-    lexicon::{dto::*, normalization::normalize_headword, published},
+    lexicon::{
+        audio_assets::dto::AudioAsset, dto::*, normalization::normalize_headword, published,
+    },
     wordlists::{dto::*, service as reading},
 };
 use sqlx::{PgPool, Postgres, Transaction};
@@ -228,7 +230,21 @@ pub(crate) fn own_audio(native: &published::PublishedContentV3) -> Vec<Dictionar
                         })
                     })
                 });
-                if !explicit_sources && let Some(speech) = spelling_speech {
+                let legacy_uses_spelling = pronunciations.iter().any(|row| {
+                    if let Some(synthesis) = &row.synthesis {
+                        synthesis.use_spelling == Some(true)
+                            && [&synthesis.uk, &synthesis.us].iter().all(|candidate| {
+                                candidate
+                                    .as_ref()
+                                    .is_none_or(|candidate| candidate.source.is_none())
+                            })
+                    } else {
+                        row.voice_profile.is_none() && row.audio_assets.is_empty()
+                    }
+                });
+                if (!explicit_sources || legacy_uses_spelling)
+                    && let Some(speech) = spelling_speech
+                {
                     generated_audio(
                         &mut audio,
                         variant_id,
@@ -264,8 +280,14 @@ pub(crate) fn own_audio(native: &published::PublishedContentV3) -> Vec<Dictionar
                                 continue;
                             }
                             let selected = synthesis.for_locale(locale, source_dialect);
-                            let source = synthesis.source_for(locale).unwrap_or(
-                                if selected.use_spelling == Some(true) {
+                            let explicit_source = synthesis.source_for(locale);
+                            let source = explicit_source.unwrap_or(
+                                if pronunciation.audio_assets.iter().any(|asset| {
+                                    asset.locale.accent_group() == accent
+                                        && asset.is_default == Some(true)
+                                }) {
+                                    Source::Upload
+                                } else if selected.use_spelling == Some(true) {
                                     Source::Spelling
                                 } else if selected.alphabet == RichTextPhonemeAlphabet::Ipa {
                                     Source::Ipa
@@ -273,6 +295,19 @@ pub(crate) fn own_audio(native: &published::PublishedContentV3) -> Vec<Dictionar
                                     Source::Ups
                                 },
                             );
+                            let spelling = (source == Source::Spelling)
+                                .then(|| {
+                                    let candidate = if side == Dialect::Uk {
+                                        &synthesis.uk
+                                    } else {
+                                        &synthesis.us
+                                    };
+                                    candidate
+                                        .as_ref()
+                                        .and_then(|candidate| candidate.spelling_speech.as_deref())
+                                        .or(spelling_speech.as_deref())
+                                })
+                                .flatten();
                             let start = audio.len();
                             match source {
                                 Source::None => continue,
@@ -293,13 +328,27 @@ pub(crate) fn own_audio(native: &published::PublishedContentV3) -> Vec<Dictionar
                                     uploaded_audio(&mut audio, pronunciation.id, side, &selected);
                                 }
                                 Source::Spelling => {
-                                    if let Some(speech) = spelling_speech {
-                                        generated_audio(
-                                            &mut audio,
-                                            pronunciation.id,
-                                            side,
-                                            Some(&speech.voice_profile),
-                                        );
+                                    if let Some(speech) = spelling {
+                                        if let Some(recording) =
+                                            speech.audio_assets.iter().find(|asset| {
+                                                asset.locale.accent_group() == accent
+                                                    && asset.is_default == Some(true)
+                                            })
+                                        {
+                                            uploaded_audio(
+                                                &mut audio,
+                                                pronunciation.id,
+                                                side,
+                                                std::slice::from_ref(recording),
+                                            );
+                                        } else {
+                                            generated_audio(
+                                                &mut audio,
+                                                pronunciation.id,
+                                                side,
+                                                Some(&speech.voice_profile),
+                                            );
+                                        }
                                     }
                                 }
                                 Source::Ipa | Source::Ups => {
@@ -324,6 +373,25 @@ pub(crate) fn own_audio(native: &published::PublishedContentV3) -> Vec<Dictionar
                                         }
                                     }
                                 }
+                            }
+                            if explicit_source.is_none()
+                                && !audio[start..]
+                                    .iter()
+                                    .any(|item| item.accent_group == accent)
+                                && let Some(recording) = spelling
+                                    .and_then(|speech| {
+                                        unmarked_recording(&speech.audio_assets, accent)
+                                    })
+                                    .or_else(|| {
+                                        unmarked_recording(&pronunciation.audio_assets, accent)
+                                    })
+                            {
+                                uploaded_audio(
+                                    &mut audio,
+                                    pronunciation.id,
+                                    side,
+                                    std::slice::from_ref(recording),
+                                );
                             }
                             let selected = audio
                                 .drain(start..)
@@ -514,11 +582,23 @@ fn sourced_english_variants(
     }
 }
 
+fn unmarked_recording(
+    assets: &[AudioAsset],
+    accent: crate::speech::locale::AccentGroup,
+) -> Option<&AudioAsset> {
+    let mut recordings = assets
+        .iter()
+        .filter(|asset| asset.locale.accent_group() == accent);
+    let first = recordings.next()?;
+    (first.is_default.is_none() && recordings.all(|asset| asset.is_default.is_none()))
+        .then_some(first)
+}
+
 fn uploaded_audio(
     audio: &mut Vec<DictionaryAudio>,
     target_id: Uuid,
     source_dialect: Dialect,
-    assets: &[crate::lexicon::audio_assets::dto::AudioAsset],
+    assets: &[AudioAsset],
 ) {
     for asset in assets {
         let item = DictionaryAudio {
@@ -827,6 +907,76 @@ mod recording_default_tests {
         forms["pos"][0]["forms"][0]["regional_variants"]["common"]["pronunciations"][0]["audio_assets"]
             [0]["is_default"] = json!(false);
         assert_eq!(selected(&forms), Some(spelling_id));
+
+        let dedicated = Uuid::now_v7();
+        let sibling_id = Uuid::now_v7();
+        let rows = forms
+            .pointer_mut("/pos/0/forms/0/regional_variants/common/pronunciations")
+            .unwrap()
+            .as_array_mut()
+            .unwrap();
+        rows[0]["synthesis"]["uk"] = json!({
+            "source":"spelling", "ipa":"", "ups":"",
+            "spelling_speech": {
+                "content":{"version":2,"text":"word","annotations":[]},
+                "voice_profile":{"voices":[setting("en-GB",dedicated)]}
+            }
+        });
+        let mut sibling = rows[0].clone();
+        sibling["id"] = json!(sibling_id);
+        sibling["synthesis"]["uk"]
+            .as_object_mut()
+            .unwrap()
+            .remove("spelling_speech");
+        rows.push(sibling);
+        let native = published::PublishedContentV3 {
+            excluded_form_ids: Default::default(),
+            forms: serde_json::from_value(forms.clone()).unwrap(),
+            meanings: Default::default(),
+        };
+        let audio = own_audio(&native);
+        assert!(
+            audio
+                .iter()
+                .any(|item| item.target_id == target && item.asset_id == dedicated)
+        );
+        assert!(
+            audio
+                .iter()
+                .any(|item| item.target_id == sibling_id && item.asset_id == spelling_id)
+        );
+        let shared_us = Uuid::now_v7();
+        let row_us = Uuid::now_v7();
+        let variant = forms
+            .pointer_mut("/pos/0/forms/0/regional_variants/common")
+            .unwrap();
+        let unmarked_us = |asset_id| {
+            let mut recording = asset(asset_id);
+            recording["locale"] = json!("en-US");
+            recording.as_object_mut().unwrap().remove("is_default");
+            recording
+        };
+        variant["spelling_speech"]["voice_profile"]["voices"] = json!([]);
+        variant["spelling_speech"]["audio_assets"] = json!([unmarked_us(shared_us)]);
+        variant["pronunciations"][0]["audio_assets"] = json!([unmarked_us(row_us)]);
+        let us_asset = |forms: &serde_json::Value| {
+            own_audio(&published::PublishedContentV3 {
+                excluded_form_ids: Default::default(),
+                forms: serde_json::from_value(forms.clone()).unwrap(),
+                meanings: Default::default(),
+            })
+            .into_iter()
+            .find(|item| {
+                item.target_id == target
+                    && item.accent_group == crate::speech::locale::AccentGroup::Us
+            })
+            .map(|item| item.asset_id)
+        };
+        assert_eq!(us_asset(&forms), Some(shared_us));
+        forms
+            .pointer_mut("/pos/0/forms/0/regional_variants/common/spelling_speech/audio_assets/0")
+            .unwrap()["is_default"] = json!(false);
+        assert_eq!(us_asset(&forms), Some(row_us));
     }
 
     #[test]

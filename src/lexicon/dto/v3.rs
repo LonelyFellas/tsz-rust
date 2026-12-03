@@ -316,6 +316,13 @@ pub struct PronunciationSynthesisCandidateV3 {
     )]
     #[schema(nullable = false)]
     pub ups_speech: Option<Box<SynthesisSpeechV3>>,
+    #[serde(
+        default,
+        deserialize_with = "deserialize_optional_spelling_speech",
+        skip_serializing_if = "Option::is_none"
+    )]
+    #[schema(nullable = false)]
+    pub spelling_speech: Option<Box<SpellingSpeechV3>>,
 }
 
 /// Independent Azure synthesis candidates; dictionary notation remains display-only.
@@ -1915,6 +1922,9 @@ pub struct AdminWordV3Capabilities {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[schema(nullable = false)]
     pub multiple_form_spellings: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[schema(nullable = false)]
+    pub reading_spelling_speech: Option<bool>,
     /// 支持在词形影响预览及保存中原子更新既有词义绑定。
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[schema(nullable = false)]

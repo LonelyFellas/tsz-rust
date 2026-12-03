@@ -849,6 +849,12 @@ fn preserve_missing_phoneme_speech(
                     let (Some(candidate), Some(previous)) = (candidate, previous) else {
                         continue;
                     };
+                    if candidate.spelling_speech.is_none() && previous.spelling_speech.is_some() {
+                        candidate
+                            .spelling_speech
+                            .clone_from(&previous.spelling_speech);
+                        candidate.source = candidate.source.or(previous.source);
+                    }
                     if candidate.ipa_speech.is_none() && candidate.ipa == previous.ipa {
                         candidate.ipa_speech.clone_from(&previous.ipa_speech);
                     }
@@ -1080,6 +1086,7 @@ impl LexiconService {
             presentation,
             capabilities: AdminWordV3Capabilities {
                 shared_form_contents: None,
+                reading_spelling_speech: None,
                 form_content_reassignment: None,
                 multiple_form_spellings: None,
                 atomic_form_sense_bindings: Some(true),
@@ -1799,6 +1806,7 @@ impl LexiconService {
             presentation,
             capabilities: AdminWordV3Capabilities {
                 shared_form_contents: None,
+                reading_spelling_speech: None,
                 form_content_reassignment: None,
                 multiple_form_spellings: None,
                 atomic_form_sense_bindings: Some(true),
@@ -4471,6 +4479,20 @@ pub(super) fn requested_pronunciation_audio_assets(
                 )
             }),
     );
+    for row in pronunciation_rows(forms) {
+        if let Some(synthesis) = &row.synthesis {
+            for candidate in [&synthesis.uk, &synthesis.us].into_iter().flatten() {
+                if let Some(speech) = &candidate.spelling_speech
+                    && !speech.audio_assets.is_empty()
+                {
+                    requested.push((
+                        row.id,
+                        speech.audio_assets.iter().map(|asset| asset.id).collect(),
+                    ));
+                }
+            }
+        }
+    }
     requested.extend(crate::speech::generated_references::asset_references(
         &serde_json::to_value(forms).expect("serializable forms"),
     ));
@@ -4508,6 +4530,16 @@ pub(super) async fn normalize_pronunciation_audio_assets(
     }
     for row in pronunciation_rows_mut(forms) {
         crate::lexicon::audio_assets::hydrate_recordings(&mut row.audio_assets, &canonical)?;
+        if let Some(synthesis) = &mut row.synthesis {
+            for candidate in [&mut synthesis.uk, &mut synthesis.us].into_iter().flatten() {
+                if let Some(speech) = &mut candidate.spelling_speech {
+                    crate::lexicon::audio_assets::hydrate_recordings(
+                        &mut speech.audio_assets,
+                        &canonical,
+                    )?;
+                }
+            }
+        }
     }
     Ok(())
 }
@@ -6176,6 +6208,11 @@ fn canonicalize_pronunciation_extensions(pronunciations: &mut [WordPronunciation
         }
         if let Some(synthesis) = &mut pronunciation.synthesis {
             for candidate in [&mut synthesis.uk, &mut synthesis.us].into_iter().flatten() {
+                if let Some(speech) = &mut candidate.spelling_speech {
+                    for content in speech.contents_mut() {
+                        crate::lexicon::rich_text::canonicalize_spelling_speech(content);
+                    }
+                }
                 for speech in [&mut candidate.ipa_speech, &mut candidate.ups_speech]
                     .into_iter()
                     .flatten()
@@ -6938,10 +6975,10 @@ mod tests {
         let mut raw = serde_json::to_value(current).unwrap();
         let path = "/pos/0/forms/0/regional_variants/common";
         let speech = json!({"content":{"version":2,"text":raw.pointer(path).unwrap()["spelling"],"annotations":[]},"voice_profile":{"voices":[{"voice_id":"sonia","enabled":true,"rate_percent":0}]}});
-        raw.pointer_mut(path).unwrap()["pronunciations"][0]["synthesis"] = json!({"alphabet":"ipa","ipa":"","ups":"","uk":{"ipa":"kæt","ups":"K AE T","ipa_speech":speech,"ups_speech":speech}});
+        raw.pointer_mut(path).unwrap()["pronunciations"][0]["synthesis"] = json!({"alphabet":"ipa","ipa":"","ups":"","uk":{"source":"spelling","ipa":"kæt","ups":"K AE T","ipa_speech":speech,"ups_speech":speech,"spelling_speech":speech}});
         let current: DraftFormsStepContentV3 = serde_json::from_value(raw.clone()).unwrap();
         let candidate_path = format!("{path}/pronunciations/0/synthesis/uk");
-        for field in ["ipa_speech", "ups_speech"] {
+        for field in ["ipa_speech", "ups_speech", "spelling_speech"] {
             raw.pointer_mut(&candidate_path)
                 .unwrap()
                 .as_object_mut()

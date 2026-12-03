@@ -223,6 +223,13 @@ impl FormContentRegionalVariantsV3 {
                 .collect(),
         }
     }
+    pub(crate) fn variants_mut(&mut self) -> Vec<&mut FormContentVariantV3> {
+        match self {
+            Self::Common { common } => vec![common],
+            Self::UkUs { uk, us } => vec![uk, us],
+            Self::UkUsMany { uk, us } => uk.iter_mut().chain(us).collect(),
+        }
+    }
 }
 
 impl FormRegionalBindingsV3 {

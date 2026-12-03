@@ -276,6 +276,14 @@ pub(crate) fn preserve_audio_profile_fields(
                     after.entry(key).or_insert_with(|| value.clone());
                 }
             }
+            if before.contains_key("ipa")
+                && before.contains_key("ups")
+                && let Some(spelling) = before.get("spelling_speech")
+            {
+                after
+                    .entry("spelling_speech")
+                    .or_insert_with(|| spelling.clone());
+            }
             for (key, value) in before {
                 if let Some(after) = after.get_mut(key) {
                     preserve_audio_profile_fields(value, after);

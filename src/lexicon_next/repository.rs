@@ -336,6 +336,7 @@ pub async fn save(
         .await
         .map_err(AppError::internal)?
         .entry()?;
+    super::forms::preserve_reading_spelling(draft, &previous.draft);
     super::forms::prepare_question_eligibility(conn, draft, &previous.draft).await?;
     if !capabilities.grammar_form_links {
         super::grammar::preserve_form_links(draft, &previous.draft);
