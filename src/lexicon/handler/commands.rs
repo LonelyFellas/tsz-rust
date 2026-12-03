@@ -35,57 +35,17 @@ pub async fn detect(
     Ok((StatusCode::OK, Json(response)))
 }
 
-#[utoipa::path(
-    post,
-    path = "/api/v1/admin/lexicon/entries",
-    tag = "admin-lexicon",
-    security(("bearer_auth" = [])),
-    params(("Idempotency-Key" = Uuid, Header, description = "创建命令幂等键（UUID）"), ("X-TSZ-Spelling-Markup" = Option<String>, Header, description = "v1 返回拼写标注；缺省或未知值返回旧客户端兼容视图，不改变存储与幂等命令。", example = "v1"), ("X-TSZ-Spelling-Speech" = Option<String>, Header, description = "v1 返回独立拼写试听配置；缺省或未知值省略该字段，不改变存储。", example = "v1"), ("X-TSZ-Spelling-Accent-Content" = Option<String>, Header, description = "v1 返回 spelling_speech.content_by_accent；缺省时返回旧客户端兼容视图。", example = "v1"), ("X-TSZ-Phoneme-Speech" = Option<String>, Header, description = "v1 返回各口音 IPA/UPS 独立停顿与音色配置；缺省或未知值省略配置，不改变存储。", example = "v1"), ("X-TSZ-Voice-Models" = Option<String>, Header, description = "v1 支持已验证模型；旧读取隐藏模型配置并保护旧写"), ("X-TSZ-Voice-Versions" = Option<String>, Header, description = "v1 返回命名版本；v2 另返回正式音频引用。与 X-TSZ-Voice-Locales:v1 组合支持原生英语地区及补充音频；旧客户端读取兼容视图并拒绝有损保存。 v5 为旧整份多选推荐模型；v6 使用逐侧继承/独立、推荐来源数组、发音来源及归属；旧客户端读取兼容视图并保护旧写。", example = "v1"), ("X-TSZ-Sentence-Formatting" = Option<String>, Header, description = "v1 返回完整句子格式；缺省或未知值隐藏新增格式，并拒绝可能覆盖已有格式的旧保存。", example = "v1"), ("X-TSZ-Form-Contents" = Option<String>, Header, description = "v1 使用 shared_v1 共享内容及绑定协议；无法无损展开时旧客户端收到 409 form_contents_client_upgrade_required。", example = "v1"), ("X-TSZ-Form-Content-Reassignment" = Option<String>, Header, description = "v1 且共享内容已启用时返回 form_content_reassignment 能力；缺省或未知值省略该字段，兼容旧页面。", example = "v1"), ("X-TSZ-Multiple-Spellings" = Option<String>, Header, description = "v1 支持英美独立有序拼写列表并返回 multiple_form_spellings 能力；含多条格式的读取及写入要求此请求头。", example = "v1")),
-    request_body = CreateAdminWordV3Input,
-    responses(
-        (status = 201, description = "词条草稿创建成功", body = AdminWordV3Envelope),
-        (status = 400, description = "主词为空、过长、含控制字符，或不是英文词条（含非拉丁字符或不含字母）"),
-        (status = 401, description = "管理员身份无效"),
-        (status = 403, description = "账号已禁用、必须先改密，或 annotation_updates 里带了非超管无权改的他人词条"),
-        (status = 409, description = "匹配确认、标注、版本或幂等键冲突"),
-        (status = 410, description = "检测上下文已过期"),
-        (status = 422, description = "请求结构非法、检测上下文不匹配、词典不可用或 schema_version 不是 3"),
-        (status = 503, description = "检测上下文存储不可用")
-    )
-)]
+#[utoipa::path(post,path="/api/v1/admin/lexicon/entries",tag="admin-lexicon",security(("bearer_auth"=[])), request_body=CreateAdminWordV3Input,
+    responses((status=401,description="需要管理员登录"),(status=403,description="需要创建权限"),(status=410,description="旧版词库已停止新增，请使用新版智能词库")))]
 pub async fn create(
     State(state): State<AppState>,
     auth: AdminAuth,
-    Extension(request_id): Extension<RequestId>,
-    headers: HeaderMap,
-    ApiJson(input): ApiJson<Value>,
-) -> Result<impl IntoResponse, AppError> {
-    let admin = require_active_admin(&state, &auth).await?;
-    let idempotency_key = required_idempotency_key(&headers).map_err(idempotency_key_error)?;
-    v3_contract::require_schema_version_3(&input)?;
-    let input: CreateAdminWordV3Input = v3_contract::decode_request(input)?;
-    if !state.smart_lexicon_v3_flags.create || !state.smart_lexicon_v3_flags.projection {
-        return Err(v3_storage_unavailable());
-    }
-    let mut response = service(&state)
-        .with_form_contents_support(crate::lexicon::shared_forms::supported(&headers))
-        .with_multiple_spellings_support(
-            headers
-                .get("x-tsz-multiple-spellings")
-                .is_some_and(|value| value == "v1"),
-        )
-        .create_v3(
-            admin.id,
-            admin.is_super_admin(),
-            request_id.as_uuid(),
-            idempotency_key,
-            input,
-            state.smart_lexicon_v3_flags.projection,
-        )
-        .await
-        .map_err(map_error)?;
-    project_spelling_markup(&headers, &mut response.word.forms);
-    spelling_markup_response(&headers, StatusCode::CREATED, response)
+) -> Result<StatusCode, AppError> {
+    require_active_admin(&state, &auth).await?;
+    Err(AppError::gone(
+        ErrorCode::CapabilityUnavailable,
+        "旧版词库已停止新增，请使用新版智能词库",
+    ))
 }
 
 // --- editor ---

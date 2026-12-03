@@ -32,7 +32,7 @@ pub fn project(
         form_labels,
     ))
 }
-pub(super) fn project_content(
+pub(crate) fn project_content(
     entry_id: Uuid,
     publication_id: Uuid,
     label: String,

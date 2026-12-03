@@ -431,7 +431,9 @@ async fn qualify_fixture(pool: &PgPool, auth: &AuthUser) {
 async fn prepare_qualification(state: &AppState, auth: &AuthUser) -> (String, Value) {
     let mut ids = Vec::new();
     for i in 0..10 {
-        ids.push(wordlists_support::full_entry(&state.pool, &format!("invitationword{i}")).await);
+        ids.push(
+            wordlists_support::next::full_entry(&state.pool, &format!("invitationword{i}")).await,
+        );
     }
     let list = call(
         state,

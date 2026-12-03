@@ -16,6 +16,38 @@ async fn enroll(pool: &PgPool, user: Uuid) {
 }
 
 #[sqlx::test]
+async fn historical_spelling_answer_is_graded_without_creating_memory(pool: PgPool) {
+    let (mut state, auth, list) = setup(&pool).await;
+    state.learning_memory_enabled = true;
+    enroll(&pool, auth.subject).await;
+    let task = create(&state, &auth, list, "longterm").await;
+    let run = start(&state, &auth, &task).await;
+    let original = sqlx::query_scalar("SELECT entry_id FROM wordlist_items WHERE wordlist_id=$1")
+        .bind(list)
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+    let legacy = wordlists_support::historical_run_entry(&pool, list, original, "apple").await;
+    // Keep all node IDs and answers consistent, as in a genuinely issued legacy question.
+    sqlx::query("UPDATE lexicon.entry_publications legacy SET snapshot=legacy.snapshot || jsonb_build_object('forms',p.snapshot->'forms','meanings',p.snapshot->'meanings') FROM learning_source.current_publications p JOIN lexicon.entries e ON e.id=$1 WHERE p.entry_id=$2 AND legacy.id=e.current_publication_id")
+        .bind(legacy).bind(original).execute(&pool).await.unwrap();
+    let page = questions(&state, &auth, &run).await;
+    let (status, answer) = call(
+        &state,
+        &auth,
+        "POST",
+        &answer_path(&run),
+        answer_body(&page["items"][0], "apple"),
+    )
+    .await;
+    assert_eq!(status, 200, "{answer}");
+    assert_eq!(answer["is_correct"], true);
+    let counts: (i64,i64,i64) = sqlx::query_as("SELECT (SELECT count(*) FROM learning_memories WHERE user_id=$1),(SELECT count(*) FROM learning_memory_sources WHERE user_id=$1),(SELECT count(*) FROM learning_memory_events WHERE user_id=$1)")
+        .bind(auth.subject).fetch_one(&pool).await.unwrap();
+    assert_eq!(counts, (0, 0, 0));
+}
+
+#[sqlx::test]
 async fn default_disabled_then_cross_wordlist_and_concurrent_replay(pool: PgPool) {
     let (mut state, auth, list) = setup(&pool).await;
     state.learning_memory_enabled = true;
@@ -268,18 +300,10 @@ async fn content_epoch_protects_new_memory_from_old_questions(pool: PgPool) {
             .fetch_one(&pool)
             .await
             .unwrap();
-    let mut snapshot:Value=sqlx::query_scalar("SELECT p.snapshot FROM lexicon.entries e JOIN lexicon.entry_publications p ON p.id=e.current_publication_id WHERE e.id=$1").bind(entry).fetch_one(&pool).await.unwrap();
-    snapshot["meanings"]["pos"][0]["senses"][0]["definitions"][0]["content"]["text"] =
-        json!("新的中文释义");
-    let publication = Uuid::now_v7();
-    let admin = wordlists_support::admin(&pool).await;
-    sqlx::query("INSERT INTO lexicon.entry_publications(id,entry_id,publication_number,source_revision,content_schema_version,snapshot,snapshot_hash,published_by_admin_id) VALUES($1,$2,3,3,3,$3,$4,$5)").bind(publication).bind(entry).bind(snapshot).bind(publication.as_bytes().to_vec()).bind(admin).execute(&pool).await.unwrap();
-    sqlx::query("UPDATE lexicon.entries SET current_publication_id=$2 WHERE id=$1")
-        .bind(entry)
-        .bind(publication)
-        .execute(&pool)
-        .await
-        .unwrap();
+    wordlists_support::next::republish(&pool, entry, |draft| {
+        draft["senses"][0]["definitions"][0]["text"] = json!("新的中文释义");
+    })
+    .await;
     assert_eq!(
         call(
             &state,
@@ -290,13 +314,13 @@ async fn content_epoch_protects_new_memory_from_old_questions(pool: PgPool) {
         )
         .await
         .0,
-        200
+        409
     );
     let memory: (i64, String) = sqlx::query_as("SELECT memory_epoch,stage FROM learning_memories")
         .fetch_one(&pool)
         .await
         .unwrap();
-    assert_eq!(memory, (2, "unverified".into()));
+    assert_eq!(memory, (1, "learning".into()));
     let fresh_task = create(&state, &auth, list, "longterm").await;
     let fresh = start(&state, &auth, &fresh_task).await;
     let fq = questions(&state, &auth, &fresh).await;
@@ -616,7 +640,13 @@ async fn revoked_review_hides_snapshots_and_rejects_answers(pool: PgPool) {
     )
     .await;
     assert_eq!(s.0, 200, "{}", s.1);
-    sqlx::query("UPDATE lexicon.entries SET archived_at=clock_timestamp() WHERE id IN(SELECT entry_id FROM wordlist_items WHERE wordlist_id=$1)").bind(list).execute(&pool).await.unwrap();
+    let entry: Uuid =
+        sqlx::query_scalar("SELECT entry_id FROM wordlist_items WHERE wordlist_id=$1")
+            .bind(list)
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+    wordlists_support::next::review(&pool, entry, false).await;
     let path = format!("/api/v1/me/review-sessions/{}", s.1["id"].as_str().unwrap());
     let hidden = call(&state, &auth, "GET", &path, Value::Null).await;
     assert_eq!(hidden.0, 200);
@@ -972,7 +1002,7 @@ async fn due_listing_and_pause_respect_source_budget_and_publication_checks(pool
     .await;
     assert_eq!(page.0, 200, "{}", page.1);
     assert!(page.1["items"].as_array().unwrap().is_empty());
-    let (id,revision):(Uuid,i64)=sqlx::query_as("UPDATE learning_memories SET content_available=false,checked_publication_id=(SELECT current_publication_id FROM lexicon.entries WHERE id=entry_id),checked_cefr_level='A1',retest_issued=0 RETURNING id,revision").fetch_one(&pool).await.unwrap();
+    let (id,revision):(Uuid,i64)=sqlx::query_as("UPDATE learning_memories SET content_available=false,checked_publication_id=(SELECT publication_id FROM learning_source.current_publications p WHERE p.entry_id=learning_memories.entry_id),checked_cefr_level='A1',retest_issued=0 RETURNING id,revision").fetch_one(&pool).await.unwrap();
     let paused = call(
         &state,
         &auth,
@@ -1016,19 +1046,12 @@ async fn content_reset_does_not_reissue_retest_or_spend_its_budget(pool: PgPool)
             .fetch_one(&pool)
             .await
             .unwrap();
-    let mut snapshot:Value=sqlx::query_scalar("SELECT p.snapshot FROM lexicon.entries e JOIN lexicon.entry_publications p ON p.id=e.current_publication_id WHERE e.id=$1").bind(entry).fetch_one(&pool).await.unwrap();
-    snapshot["meanings"]["pos"][0]["senses"][0]["definitions"][0]["content"]["text"] =
-        json!("更新后的独立中文释义");
-    let publication = Uuid::now_v7();
-    let admin = wordlists_support::admin(&pool).await;
-    sqlx::query("INSERT INTO lexicon.entry_publications(id,entry_id,publication_number,source_revision,content_schema_version,snapshot,snapshot_hash,published_by_admin_id) VALUES($1,$2,3,3,3,$3,$4,$5)").bind(publication).bind(entry).bind(snapshot).bind(publication.as_bytes().to_vec()).bind(admin).execute(&pool).await.unwrap();
-    sqlx::query("UPDATE lexicon.entries SET current_publication_id=$2 WHERE id=$1")
-        .bind(entry)
-        .bind(publication)
-        .execute(&pool)
-        .await
-        .unwrap();
-    let s = call(
+    wordlists_support::next::republish(&pool, entry, |draft| {
+        draft["senses"][0]["definitions"][0]["text"] = json!("更新后的独立中文释义");
+    })
+    .await;
+    // The old observation no longer grants access after the new publication was reviewed.
+    let stale = call(
         &state,
         &auth,
         "POST",
@@ -1036,41 +1059,32 @@ async fn content_reset_does_not_reissue_retest_or_spend_its_budget(pool: PgPool)
         review_body("due"),
     )
     .await;
-    assert_eq!(s.0, 200, "{}", s.1);
-    assert_eq!(s.1["items"][0]["kind"], "due");
+    assert_eq!(stale.0, 409, "{}", stale.1);
     assert_eq!(
-        sqlx::query_scalar::<_, i16>("SELECT retest_issued FROM learning_memories")
+        sqlx::query_scalar::<_, i64>("SELECT count(*) FROM learning_review_items WHERE user_id=$1")
+            .bind(auth.subject)
             .fetch_one(&pool)
             .await
             .unwrap(),
         0
     );
-    let reveal = format!(
-        "/api/v1/me/review-sessions/{}/items/{}/reveal",
-        s.1["id"].as_str().unwrap(),
-        s.1["items"][0]["id"].as_str().unwrap()
-    );
-    assert_eq!(call(&state, &auth, "POST", &reveal, json!({})).await.0, 200);
     let task = create(&state, &auth, list, "longterm").await;
     let run = start(&state, &auth, &task).await;
     let qs = questions(&state, &auth, &run).await;
-    assert_eq!(
-        call(
-            &state,
-            &auth,
-            "POST",
-            &answer_path(&run),
-            answer_body(&qs["items"][0], "apple")
-        )
-        .await
-        .0,
-        200
-    );
-    assert_eq!(
-        sqlx::query_scalar::<_, String>("SELECT stage FROM learning_memories")
+    let fresh = call(
+        &state,
+        &auth,
+        "POST",
+        &answer_path(&run),
+        answer_body(&qs["items"][0], "apple"),
+    )
+    .await;
+    assert_eq!(fresh.0, 200, "{}", fresh.1);
+    let (epoch, issued): (i64, i16) =
+        sqlx::query_as("SELECT memory_epoch,retest_issued FROM learning_memories WHERE user_id=$1")
+            .bind(auth.subject)
             .fetch_one(&pool)
             .await
-            .unwrap(),
-        "unverified"
-    );
+            .unwrap();
+    assert_eq!((epoch, issued), (2, 0));
 }

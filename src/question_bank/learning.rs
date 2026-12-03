@@ -198,12 +198,16 @@ async fn run_with_vary(request: Request, next: Next) -> Response {
     }
     response
 }
-pub async fn fingerprints(tx: &mut Tx<'_>, entries: &[Uuid]) -> Result<HashSet<String>, AppError> {
+pub async fn fingerprints(
+    tx: &mut Tx<'_>,
+    entries: &[Uuid],
+    usage: crate::lexicon::published::LearningSourceUse,
+) -> Result<HashSet<String>, AppError> {
     let mut result = HashSet::new();
     for profile in ["BrE", "AmE"] {
         for chunk in entries.chunks(64) {
             result.extend(
-                source::candidates(tx, chunk, "C2", profile)
+                source::candidates_for(tx, chunk, "C2", profile, usage)
                     .await?
                     .into_iter()
                     .map(|c| c.content_fingerprint),

@@ -1,5 +1,8 @@
 //! `GrammarVariantV3.audio_assets` 的草稿侧行为：活过 V2 往返、元数据以库为准、引用行随保存重建。
 
+#[path = "lexicon_handler/historical.rs"]
+mod historical;
+
 use std::{sync::Arc, time::Duration};
 
 use axum::{
@@ -665,15 +668,8 @@ async fn create_entry(state: &AppState, pool: &PgPool, bearer: &str, surface: &s
     if let Some(token) = detection["surface_match_page"]["surface_confirmation_token"].as_str() {
         create_input["confirmed_surface_match_token"] = json!(token);
     }
-    let (status, created) = call(
-        state,
-        Method::POST,
-        &format!("{ROOT}/entries"),
-        bearer,
-        Some(Uuid::now_v7()),
-        Some(create_input),
-    )
-    .await;
+    let (status, created) =
+        historical::historical_word(state, bearer, Uuid::now_v7(), create_input).await;
     assert_eq!(status, StatusCode::CREATED, "{created}");
     let entry_id: Uuid = created["word"]["id"].as_str().unwrap().parse().unwrap();
 

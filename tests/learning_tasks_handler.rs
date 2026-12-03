@@ -6,6 +6,35 @@ use learning_tasks_support::*;
 use serde_json::{Value, json};
 use sqlx::PgPool;
 use uuid::Uuid;
+use wordlists_support::historical_run_entry;
+
+#[sqlx::test]
+async fn mixed_historical_wordlist_preview_counts_the_retired_source(pool: PgPool) {
+    let (state, auth, list) = setup(&pool).await;
+    let legacy = wordlists_support::full_entry(&pool, "historical").await;
+    sqlx::query("INSERT INTO wordlist_items(wordlist_id,entry_id,position) VALUES($1,$2,1)")
+        .bind(list)
+        .bind(legacy)
+        .execute(&pool)
+        .await
+        .unwrap();
+    let (status, preview) = call(
+        &state,
+        &auth,
+        "POST",
+        "/api/v1/me/learning-tasks/preview",
+        json!({"task_type":"longterm","wordlist_ids":[list]}),
+    )
+    .await;
+    assert_eq!(status, 200, "{preview}");
+    assert_eq!(preview["entry_count"], 2);
+    assert_eq!(
+        preview["eligible_count"], 2,
+        "only the reviewed entry's two senses qualify"
+    );
+    assert_eq!(preview["exclusions"]["unavailable_entries"], 1);
+}
+
 #[sqlx::test]
 async fn archive_impact_is_private_aggregate_deduplicated_and_revision_checked(pool: PgPool) {
     use wordlists_support::{admin, admin_call};
@@ -20,6 +49,7 @@ async fn archive_impact_is_private_aggregate_deduplicated_and_revision_checked(p
             .fetch_one(&pool)
             .await
             .unwrap();
+    let entry = historical_run_entry(&pool, list, entry, "apple").await;
     let actor = admin(&pool).await;
     let path = "/api/v1/admin/lexicon/entries/archive-impact";
     let target = json!({"id":entry,"base_revision":1,"base_lifecycle_revision":1});
@@ -28,8 +58,12 @@ async fn archive_impact_is_private_aggregate_deduplicated_and_revision_checked(p
     assert_eq!(impact.0, 200, "{}", impact.1);
     assert_eq!(impact.1, json!({"wordlist_count":1,"active_run_count":1}));
     let second = wordlists_support::entry(&pool, "batch-second").await;
-    let updated = call(&state, &auth, "PUT", &format!("/api/v1/me/wordlists/{list}"), json!({"expected_revision":1,"content":{"name":"batch impact","entry_ids":[entry,second]},"note_updates":[]})).await;
-    assert_eq!(updated.0, 200, "{}", updated.1);
+    sqlx::query("INSERT INTO wordlist_items(wordlist_id,entry_id,position) VALUES($1,$2,1)")
+        .bind(list)
+        .bind(second)
+        .execute(&pool)
+        .await
+        .unwrap();
     let batch = admin_call(&state, actor, "POST", path, json!({"entries":[target.clone(),{"id":second,"base_revision":1,"base_lifecycle_revision":1}]})).await;
     assert_eq!(batch.0, 200, "{}", batch.1);
     assert_eq!(batch.1, json!({"wordlist_count":1,"active_run_count":1}));
@@ -101,7 +135,7 @@ async fn archive_impact_excludes_runs_with_unavailable_non_target_sources(pool: 
             .fetch_one(&pool)
             .await
             .unwrap();
-    let second = wordlists_support::full_entry(&pool, "banana").await;
+    let second = wordlists_support::next::full_entry(&pool, "banana").await;
     let updated = call(
         &state,
         &auth,
@@ -128,6 +162,8 @@ async fn archive_impact_excludes_runs_with_unavailable_non_target_sources(pool: 
     .await;
     assert_eq!(run.0, 200, "{}", run.1);
     let run_id = Uuid::parse_str(run.1["id"].as_str().unwrap()).unwrap();
+    let entry = historical_run_entry(&pool, list, entry, "apple").await;
+    let second = historical_run_entry(&pool, list, second, "banana").await;
     let sources: Vec<Uuid> = sqlx::query_scalar(
         "SELECT DISTINCT entry_id FROM learning_questions WHERE run_id=$1 ORDER BY entry_id",
     )
@@ -199,12 +235,11 @@ async fn archive_impact_excludes_runs_with_unavailable_non_target_sources(pool: 
         start_body(None),
     )
     .await;
-    assert_eq!(fresh.0, 200, "{}", fresh.1);
-    assert_ne!(fresh.1["id"], run.1["id"]);
-    let impact = admin_call(&state, actor, "POST", path, body.clone()).await;
-    assert_eq!(impact.0, 200, "{}", impact.1);
-    assert_eq!(impact.1, json!({"wordlist_count":1,"active_run_count":1}));
-
+    assert!(
+        fresh.0.is_client_error(),
+        "a historical list cannot start a fresh all-legacy run: {}",
+        fresh.1
+    );
     sqlx::query("DELETE FROM wordlist_items WHERE wordlist_id=$1 AND entry_id=$2")
         .bind(list)
         .bind(second)
@@ -424,8 +459,10 @@ async fn candidate_projection_obeys_cefr_context_and_form_relationships(pool: Pg
         dto::LearningContext,
         question::{LearningSource, build_candidates},
     };
-    let (_, _, list) = setup(&pool).await;
-    let (entry,publication,generation,snapshot):(Uuid,Uuid,i64,Value)=sqlx::query_as("SELECT e.id,p.id,e.wordlist_archive_generation,p.snapshot FROM wordlist_items i JOIN lexicon.entries e ON e.id=i.entry_id JOIN lexicon.entry_publications p ON p.id=e.current_publication_id WHERE i.wordlist_id=$1").bind(list).fetch_one(&pool).await.unwrap();
+    // Exercise the legacy V3 decoder on a historical publication without creating a new learning reference.
+    let entry = wordlists_support::full_entry(&pool, "apple").await;
+    let list = Uuid::now_v7();
+    let (publication,generation,snapshot):(Uuid,i64,Value)=sqlx::query_as("SELECT p.id,e.wordlist_archive_generation,p.snapshot FROM lexicon.entries e JOIN lexicon.entry_publications p ON p.id=e.current_publication_id WHERE e.id=$1").bind(entry).fetch_one(&pool).await.unwrap();
     let source = |snapshot: Value| {
         let word: tsz_rust::lexicon::dto::AdminWordV3 = serde_json::from_value(snapshot).unwrap();
         LearningSource {
@@ -823,7 +860,7 @@ async fn entry_archive_still_invalidates_grace(pool: PgPool) {
     let task = create(&borrower_state, &borrower_auth, list, "longterm").await;
     let run = start(&borrower_state, &borrower_auth, &task).await;
     assert_eq!(admin_delete(&state, actor, list).await.0, 204);
-    sqlx::query("UPDATE lexicon.entries SET archived_at=clock_timestamp() WHERE id=(SELECT entry_id FROM wordlist_items WHERE wordlist_id=$1)")
+    sqlx::query("UPDATE lexicon_next.entries SET status='archived', lifecycle_revision=lifecycle_revision+1 WHERE id=(SELECT entry_id FROM wordlist_items WHERE wordlist_id=$1)")
         .bind(list)
         .execute(&pool)
         .await

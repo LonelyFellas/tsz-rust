@@ -7,6 +7,12 @@ const DOWN: &str = include_str!("../migrations/20261006040000_wordlists.down.sql
 async fn empty_roundtrip_and_content_prevents_destructive_down(pool: PgPool) {
     let mut tx = pool.begin().await.unwrap();
     sqlx::raw_sql(include_str!(
+        "../migrations/20261203090000_lexicon_next_consumers.down.sql"
+    ))
+    .execute(&mut *tx)
+    .await
+    .unwrap();
+    sqlx::raw_sql(include_str!(
         "../migrations/20261126020000_assessed_learning_sources.down.sql"
     ))
     .execute(&mut *tx)
@@ -128,6 +134,12 @@ async fn empty_roundtrip_and_content_prevents_destructive_down(pool: PgPool) {
     .execute(&mut *tx)
     .await
     .unwrap();
+    sqlx::raw_sql(include_str!(
+        "../migrations/20261203090000_lexicon_next_consumers.up.sql"
+    ))
+    .execute(&mut *tx)
+    .await
+    .unwrap();
     sqlx::query("SET LOCAL enable_seqscan=off")
         .execute(&mut *tx)
         .await
@@ -140,7 +152,7 @@ async fn empty_roundtrip_and_content_prevents_destructive_down(pool: PgPool) {
     );
     tx.commit().await.unwrap();
     let (state, auth) = account_deletion_support::setup_bound(&pool).await;
-    let id = wordlists_support::entry(&pool, "schema").await;
+    let id = wordlists_support::next::entry(&pool, "schema").await;
     let created = account_deletion_support::call(
         &state,
         &auth,

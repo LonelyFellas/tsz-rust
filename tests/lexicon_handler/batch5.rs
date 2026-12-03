@@ -175,7 +175,6 @@ async fn batch5_list_references_and_maximum_batch_measurement(pool: PgPool) {
     .await;
     let expected_requests = BTreeMap::from([
         ("detection", 1),
-        ("create", 1),
         ("forms-impact", 50),
         ("forms-save", 50),
         ("meanings-save", 100),
@@ -187,7 +186,7 @@ async fn batch5_list_references_and_maximum_batch_measurement(pool: PgPool) {
     ]);
     assert_eq!(router_stats.router_builds, 1);
     assert_eq!(router_stats.requests, expected_requests);
-    assert_eq!(router_stats.request_ids.len(), 343);
+    assert_eq!(router_stats.request_ids.len(), 342);
     eprintln!(
         "SQLX_CI_ROUTER_PILOT {}",
         json!({

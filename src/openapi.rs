@@ -2971,13 +2971,13 @@ mod tests {
             );
         }
 
+        let retired = &paths["/api/v1/admin/lexicon/entries"]["post"]["responses"];
+        assert!(retired.get("201").is_none());
+        assert_eq!(
+            retired["410"]["content"]["application/problem+json"]["schema"]["$ref"],
+            "#/components/schemas/ProblemDetails"
+        );
         for (method, path, status, response_schema) in [
-            (
-                "post",
-                "/api/v1/admin/lexicon/entries",
-                "201",
-                "AdminWordV3Envelope",
-            ),
             (
                 "get",
                 "/api/v1/admin/lexicon/entries/{id}",
@@ -3098,7 +3098,6 @@ mod tests {
         }
 
         for path in [
-            "/api/v1/admin/lexicon/entries",
             "/api/v1/admin/lexicon/entries/{id}/publications",
             "/api/v1/admin/lexicon/entries/{id}/publications/{publication_id}/rollback",
         ] {
@@ -3137,7 +3136,7 @@ mod tests {
             );
         }
         for (path, status) in [
-            ("/api/v1/admin/lexicon/entries", "503"),
+            ("/api/v1/admin/lexicon/entries", "410"),
             ("/api/v1/admin/lexicon/entries/{id}/publications", "409"),
             (
                 "/api/v1/admin/lexicon/entries/{id}/publications/{publication_id}/rollback",

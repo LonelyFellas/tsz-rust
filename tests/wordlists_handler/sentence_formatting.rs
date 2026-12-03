@@ -55,7 +55,7 @@ async fn negotiated_read(state: &AppState, bearer: &str, path: &str, capable: bo
 #[sqlx::test]
 async fn sentence_formatting_negotiates_personal_review_and_public_wordlist_content(pool: PgPool) {
     let (state, user) = setup_bound(&pool).await;
-    let entry = full_entry(&pool, "harbour").await;
+    let entry = wordlists_support::full_entry(&pool, "harbour").await;
     let mut snapshot: Value = sqlx::query_scalar("SELECT p.snapshot FROM lexicon.entries e JOIN lexicon.entry_publications p ON p.id=e.current_publication_id WHERE e.id=$1").bind(entry).fetch_one(&pool).await.unwrap();
     let grammar = snapshot["meanings"]["pos"][0]["grammar_structures"][0]["id"].clone();
     let rich = json!({"version":2,"text":"a harbour","annotations":[{"type":"bold","start":2,"end":9},{"type":"underline","start":2,"end":9},{"type":"italic","start":2,"end":5}]});
@@ -85,16 +85,7 @@ async fn sentence_formatting_negotiates_personal_review_and_public_wordlist_cont
         .admin_token_manager
         .generate_with_version(reviewer, "super_admin", 0)
         .unwrap();
-    let (status, created) = call(
-        &state,
-        &user,
-        "POST",
-        "/api/v1/me/wordlists",
-        create_body(&[entry]),
-    )
-    .await;
-    assert_eq!(status, StatusCode::OK, "{created}");
-    let id = created["id"].as_str().unwrap();
+    let id = historical_list(&pool, user.subject, &[entry]).await;
     let private_path = format!("/api/v1/me/wordlists/{id}/items?view=full");
     let old = negotiated_read(&state, &user_token, &private_path, false).await;
     let new = negotiated_read(&state, &user_token, &private_path, true).await;

@@ -368,7 +368,7 @@ async fn english_levels_do_not_displace_eligible_chinese_definitions(pool: PgPoo
         question::{LearningSource, build_candidates, build_wordlist_candidates},
     };
     let (_, _, list) = fixture(&pool, 1).await;
-    let (entry, publication, mut snapshot): (Uuid, Uuid, Value) = sqlx::query_as("SELECT e.id,p.id,p.snapshot FROM wordlist_items i JOIN lexicon.entries e ON e.id=i.entry_id JOIN lexicon.entry_publications p ON p.id=e.current_publication_id WHERE i.wordlist_id=$1")
+    let (entry, publication, mut snapshot): (Uuid, Uuid, Value) = sqlx::query_as("SELECT p.entry_id,p.publication_id,p.snapshot FROM wordlist_items i JOIN learning_source.current_publications p USING(entry_id) WHERE i.wordlist_id=$1")
         .bind(list).fetch_one(&pool).await.unwrap();
     let mut english = snapshot["meanings"]["pos"][0]["senses"][0]["definitions"][0].clone();
     english.as_object_mut().unwrap().remove("content_id");
@@ -380,7 +380,6 @@ async fn english_levels_do_not_displace_eligible_chinese_definitions(pool: PgPoo
         .as_array_mut()
         .unwrap()
         .push(english);
-    let word: tsz_rust::lexicon::dto::AdminWordV3 = serde_json::from_value(snapshot).unwrap();
     let source = LearningSource {
         wordlist_id: list,
         revision: 1,
@@ -391,8 +390,8 @@ async fn english_levels_do_not_displace_eligible_chinese_definitions(pool: PgPoo
         publication_id: publication,
         content: tsz_rust::lexicon::published::PublishedContentV3 {
             excluded_form_ids: Default::default(),
-            forms: word.forms,
-            meanings: word.meanings,
+            forms: serde_json::from_value(snapshot["forms"].take()).unwrap(),
+            meanings: serde_json::from_value(snapshot["meanings"].take()).unwrap(),
         },
     };
     let context = LearningContext {
@@ -419,8 +418,11 @@ async fn english_levels_do_not_displace_eligible_chinese_definitions(pool: PgPoo
 #[sqlx::test]
 async fn platform_wordlist_questions_do_not_reveal_the_english_answer(pool: PgPool) {
     let (state, auth, list) = fixture(&pool, 1).await;
-    sqlx::query("UPDATE lexicon.entry_publications SET snapshot=jsonb_set(snapshot,'{meanings,pos,0,senses,0,definitions,0,content,text}','\"苹果 apple\"') WHERE id=(SELECT e.current_publication_id FROM wordlist_items i JOIN lexicon.entries e ON e.id=i.entry_id WHERE i.wordlist_id=$1)")
-        .bind(list).execute(&pool).await.unwrap();
+    let entry = list_entry(&pool, list).await;
+    crate::wordlists_support::next::republish(&pool, entry, |draft| {
+        draft["senses"][0]["definitions"][0]["text"] = json!("苹果 apple");
+    })
+    .await;
     let p = call(
         &state,
         &auth,

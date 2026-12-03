@@ -7,14 +7,24 @@ use serde_json::Value;
 use sqlx::PgPool;
 #[sqlx::test]
 async fn source_update_archive_and_deleted_source_receipt(pool: PgPool) {
-    let (state, auth, list) = setup(&pool).await;
-    let shared_entry: uuid::Uuid =
-        sqlx::query_scalar("SELECT entry_id FROM wordlist_items WHERE wordlist_id=$1")
-            .bind(list)
-            .fetch_one(&pool)
-            .await
-            .unwrap();
-    wordlists_support::share_current_publication(&pool, shared_entry).await;
+    let (state, auth, _) = setup(&pool).await;
+    let source = wordlists_support::next::reviewed_entry_with_alias(
+        &pool,
+        "apple",
+        &["测试中文", "专用词义"],
+        Some("alternate-base"),
+    )
+    .await;
+    let (status, list) = call(
+        &state,
+        &auth,
+        "POST",
+        "/api/v1/me/wordlists",
+        wordlists_support::create_body(&[source]),
+    )
+    .await;
+    assert_eq!(status, 200, "{list}");
+    let list = serde_json::from_value(list["id"].clone()).unwrap();
     let task = create(&state, &auth, list, "longterm").await;
     let start_input = start_body(None);
     let start_path = format!(
@@ -32,12 +42,9 @@ async fn source_update_archive_and_deleted_source_receipt(pool: PgPool) {
         .execute(&pool)
         .await
         .unwrap();
-    let entry: uuid::Uuid =
-        sqlx::query_scalar("SELECT entry_id FROM wordlist_items WHERE wordlist_id=$1")
-            .bind(list)
-            .fetch_one(&pool)
-            .await
-            .unwrap();
+    // This run predates the source cutover. Reopening it retains its frozen answers.
+    let entry = wordlists_support::historical_run_entry(&pool, list, source, "apple").await;
+    wordlists_support::share_current_publication(&pool, entry).await;
     let admin = wordlists_support::admin(&pool).await;
     let mut snapshot: Value = sqlx::query_scalar("SELECT p.snapshot FROM lexicon.entries e JOIN lexicon.entry_publications p ON p.id=e.current_publication_id WHERE e.id=$1")
         .bind(entry).fetch_one(&pool).await.unwrap();
@@ -72,26 +79,22 @@ async fn source_update_archive_and_deleted_source_receipt(pool: PgPool) {
         a.1["question"]["feedback"]["accepted_answers"],
         serde_json::json!(["apple", "alternate-base"])
     );
-    let fresh_task = create(&state, &auth, list, "longterm").await;
-    let fresh_run = start(&state, &auth, &fresh_task).await;
-    let fresh_questions = questions(&state, &auth, &fresh_run).await;
-    assert_eq!(
-        fresh_questions["items"][0]["prompt"]["definition"],
-        "重发后的释义"
-    );
-    let fresh_answer = call(
+    let fresh = create(&state, &auth, list, "longterm").await;
+    let rejected = call(
         &state,
         &auth,
         "POST",
-        &answer_path(&fresh_run),
-        answer_body(&fresh_questions["items"][0], "new-answer"),
+        &format!(
+            "/api/v1/me/learning-tasks/{}/runs",
+            fresh["id"].as_str().unwrap()
+        ),
+        start_body(None),
     )
     .await;
-    assert_eq!(fresh_answer.0, 200, "{}", fresh_answer.1);
-    assert_eq!(fresh_answer.1["is_correct"], true);
     assert_eq!(
-        fresh_answer.1["question"]["feedback"]["accepted_answers"],
-        serde_json::json!(["new-answer", "alternate-base"])
+        rejected.0, 409,
+        "a retired-only list cannot generate new questions: {}",
+        rejected.1
     );
     sqlx::query("UPDATE lexicon.entries SET archived_at=clock_timestamp() WHERE id=$1")
         .bind(entry)
@@ -424,7 +427,7 @@ async fn restored_membership_and_public_access_do_not_revive_old_runs(pool: PgPo
             .fetch_one(&pool)
             .await
             .unwrap();
-    let other = wordlists_support::entry(&pool, "unrelated").await;
+    let other = wordlists_support::next::entry(&pool, "unrelated").await;
     let edit = |revision, ids: Vec<uuid::Uuid>| serde_json::json!({"expected_revision":revision,"content":{"name":"source","entry_ids":ids},"note_updates":[]});
     let path = format!("/api/v1/me/wordlists/{list}");
     assert_eq!(
@@ -534,7 +537,11 @@ async fn source_owner_expiring_while_read_waits_hides_questions_and_receipts(poo
     for receipt in [false, true] {
         account_deletion_support::deadline(&pool, request.id, 1500).await;
         let mut blocker = pool.begin().await.unwrap();
-        sqlx::query("SELECT id FROM lexicon.entries WHERE id=$1 FOR UPDATE")
+        let blocker_pid: i32 = sqlx::query_scalar("SELECT pg_backend_pid()")
+            .fetch_one(&mut *blocker)
+            .await
+            .unwrap();
+        sqlx::query("SELECT id FROM lexicon_next.entries WHERE id=$1 FOR UPDATE")
             .bind(entry)
             .fetch_one(&mut *blocker)
             .await
@@ -557,7 +564,7 @@ async fn source_owner_expiring_while_read_waits_hides_questions_and_receipts(poo
         let read = tokio::spawn(async move {
             call(&s, &auth, if receipt { "POST" } else { "GET" }, &p, body).await
         });
-        tokio::time::timeout(std::time::Duration::from_secs(2),async{loop{let waiting:bool=sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM pg_stat_activity WHERE datname=current_database() AND wait_event_type='Lock' AND query LIKE 'SELECT id,current_publication_id%')").fetch_one(&pool).await.unwrap();if waiting{break;}tokio::time::sleep(std::time::Duration::from_millis(10)).await;}}).await.unwrap();
+        tokio::time::timeout(std::time::Duration::from_secs(2),async{loop{let waiting:bool=sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM pg_stat_activity WHERE datname=current_database() AND $1=ANY(pg_blocking_pids(pid)))").bind(blocker_pid).fetch_one(&pool).await.unwrap();if waiting{break;}tokio::time::sleep(std::time::Duration::from_millis(10)).await;}}).await.unwrap();
         tokio::time::sleep(std::time::Duration::from_millis(1600)).await;
         blocker.commit().await.unwrap();
         let result = read.await.unwrap();
@@ -604,6 +611,14 @@ async fn answer_audio_is_private_fixed_and_uses_question_publication(pool: PgPoo
         StoragePolicy::new(StoragePrivacy::Private, 1024, Duration::from_secs(60), None).unwrap(),
     );
     state.object_storage = StorageRegistry::from_stores([Arc::clone(&store)]).unwrap();
+    let task = create(&state, &auth, list, "longterm").await;
+    let run = start(&state, &auth, &task).await;
+    let original = sqlx::query_scalar("SELECT entry_id FROM wordlist_items WHERE wordlist_id=$1")
+        .bind(list)
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+    wordlists_support::historical_run_entry(&pool, list, original, "apple").await;
     let (entry, publication, mut snapshot, actor): (Uuid, Uuid, Value, Uuid) = sqlx::query_as("SELECT e.id,p.id,p.snapshot,p.published_by_admin_id FROM wordlist_items i JOIN lexicon.entries e ON e.id=i.entry_id JOIN lexicon.entry_publications p ON p.id=e.current_publication_id WHERE i.wordlist_id=$1")
         .bind(list).fetch_one(&pool).await.unwrap();
     let mut assets = Vec::new();
@@ -654,8 +669,6 @@ async fn answer_audio_is_private_fixed_and_uses_question_publication(pool: PgPoo
         .execute(&pool)
         .await
         .unwrap();
-    let task = create(&state, &auth, list, "longterm").await;
-    let run = start(&state, &auth, &task).await;
     let qs = questions(&state, &auth, &run).await;
     let first = &qs["items"][0];
     // Different senses may retain disjoint form links; their vocabulary occurrence is shared.

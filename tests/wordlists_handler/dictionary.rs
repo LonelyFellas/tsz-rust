@@ -11,10 +11,10 @@ use uuid::Uuid;
 async fn dictionary_requires_login_and_reads_only_current_publications(pool: PgPool) {
     let (state, auth) = setup_bound(&pool).await;
     let apple = full_entry(&pool, "apple").await;
-    share_current_publication(&pool, apple).await;
+
     let other = entry(&pool, "pineapple").await;
     let hidden = entry(&pool, "apple-hidden").await;
-    sqlx::query("UPDATE lexicon.entries SET archived_at=now() WHERE id=$1")
+    sqlx::query("UPDATE lexicon_next.entries SET status='archived' WHERE id=$1")
         .bind(hidden)
         .execute(&pool)
         .await
@@ -92,7 +92,7 @@ async fn dictionary_requires_login_and_reads_only_current_publications(pool: PgP
         .0,
         StatusCode::NOT_FOUND
     );
-    sqlx::query("UPDATE lexicon.entries SET current_publication_id=NULL WHERE id=$1")
+    sqlx::query("UPDATE lexicon_next.entries SET status='draft' WHERE id=$1")
         .bind(apple)
         .execute(&pool)
         .await
@@ -130,35 +130,36 @@ async fn dictionary_requires_login_and_reads_only_current_publications(pool: PgP
 #[sqlx::test]
 async fn dictionary_matches_published_surface_but_not_draft_or_old_publication(pool: PgPool) {
     let (state, auth) = setup_bound(&pool).await;
-    let id = full_entry(&pool, "centre").await;
-    let (publication, revision): (Uuid, i64) =
-        sqlx::query_as("SELECT current_publication_id,revision FROM lexicon.entries WHERE id=$1")
-            .bind(id)
-            .fetch_one(&pool)
+    let id = wordlists_support::next::reviewed_entry_with_alias(
+        &pool,
+        "centre",
+        &["中心"],
+        Some("center"),
+    )
+    .await;
+    let read = |q: &str| format!("/api/v1/dictionary?q={q}");
+    let (status, found) = call(&state, &auth, "GET", &read("center"), Value::Null).await;
+    assert_eq!(status, StatusCode::OK, "{found}");
+    assert_eq!(found["items"][0]["content"]["entry_id"], json!(id));
+    wordlists_support::next::republish(&pool, id, |draft| {
+        for side in ["uk", "us"] {
+            draft["form_editor"]["contents"][1]["regional_variants"][side]["spelling"] =
+                json!("middle");
+        }
+    })
+    .await;
+    assert_eq!(
+        call(&state, &auth, "GET", &read("center"), Value::Null)
             .await
-            .unwrap();
-    let variant = Uuid::now_v7();
-    sqlx::query("INSERT INTO lexicon.surface_sources(entry_id,source_id,source_kind,source_node_id,language,entry_kind,dialect,dialect_scope,surface,normalized_surface,normalization_version,source_revision,content_scope,publication_id,pos_id,pos,form_type,content_schema_version,form_id,variant_id,group_ids,projection_version) VALUES($1,$2,'form_variant',$3,'en','word','us','us','center','center',1,$4,'current_publication',$5,$6,'noun','base',3,$7,$3,ARRAY[$8]::uuid[],'v3-test')").bind(id).bind(variant.to_string()).bind(variant).bind(revision).bind(publication).bind(Uuid::now_v7()).bind(Uuid::now_v7()).bind(Uuid::now_v7()).execute(&pool).await.unwrap();
-    let (_, found) = call(
-        &state,
-        &auth,
-        "GET",
-        "/api/v1/dictionary?q=center",
-        Value::Null,
-    )
-    .await;
-    assert_eq!(found["pagination"]["total"], 1, "{found}");
-    let manager = admin(&pool).await;
-    publish(&pool, id, manager, "new spelling", 3).await;
-    let (_, gone) = call(
-        &state,
-        &auth,
-        "GET",
-        "/api/v1/dictionary?q=center",
-        Value::Null,
-    )
-    .await;
-    assert_eq!(gone["pagination"]["total"], 0);
+            .1["pagination"]["total"],
+        0
+    );
+    assert_eq!(
+        call(&state, &auth, "GET", &read("middle"), Value::Null)
+            .await
+            .1["items"][0]["content"]["entry_id"],
+        json!(id)
+    );
 }
 
 #[sqlx::test]
@@ -182,19 +183,15 @@ async fn dictionary_audio_signs_only_current_published_references(pool: PgPool) 
     let manager = admin(&pool).await;
     let asset = Uuid::now_v7();
     sqlx::query("INSERT INTO lexicon.audio_assets(id,object_key,source_key,content_type,size_bytes,locale,gender,original_name,created_by_admin_id) VALUES($1,$2,$3,'audio/mpeg',10,'en-GB','female','sound.mp3',$4)").bind(asset).bind(format!("assets/{asset}.mp3")).bind(format!("uploads/{asset}.mp3")).bind(manager).execute(&pool).await.unwrap();
-    let (publication, mut snapshot): (Uuid,Value) = sqlx::query_as("SELECT p.id,p.snapshot FROM lexicon.entries e JOIN lexicon.entry_publications p ON p.id=e.current_publication_id WHERE e.id=$1").bind(id).fetch_one(&pool).await.unwrap();
+    let mut snapshot = current_snapshot(&pool, id).await;
     formal_audio_fixture(&pool, id, asset, "sonia", "en-GB", true).await;
     let unselected = Uuid::now_v7();
-    snapshot["forms"]["pos"][0]["forms"][0]["regional_variants"]["uk"]["pronunciations"][0]["voice_profile"] = json!({"voices":[
+    snapshot["draft"]["form_editor"]["contents"][0]["regional_variants"]["uk"]["pronunciations"]
+        [0]["voice_profile"] = json!({"voices":[
         {"voice_id":"sonia","enabled":false,"rate_percent":-25,"version_id":Uuid::now_v7(),"version_name":"备选","locale":"en-GB","audio_asset_id":unselected},
         {"voice_id":"sonia","enabled":true,"rate_percent":0,"version_id":Uuid::now_v7(),"version_name":"正式","locale":"en-GB","audio_asset_id":asset}
     ]});
-    sqlx::query("UPDATE lexicon.entry_publications SET snapshot=$2 WHERE id=$1")
-        .bind(publication)
-        .bind(snapshot)
-        .execute(&pool)
-        .await
-        .unwrap();
+    append_frozen(&pool, id, &snapshot).await;
     let path = format!("/api/v1/dictionary/entries/{id}/audio/{asset}");
     let signed = call(&state, &auth, "GET", &path, Value::Null).await;
     assert_eq!(signed.0, StatusCode::OK, "{}", signed.1);
@@ -224,7 +221,7 @@ async fn dictionary_audio_signs_only_current_published_references(pool: PgPool) 
         .0,
         StatusCode::NOT_FOUND
     );
-    sqlx::query("UPDATE lexicon.entries SET archived_at=now() WHERE id=$1")
+    sqlx::query("UPDATE lexicon_next.entries SET status='archived' WHERE id=$1")
         .bind(id)
         .execute(&pool)
         .await
@@ -239,18 +236,27 @@ async fn dictionary_audio_signs_only_current_published_references(pool: PgPool) 
 async fn dictionary_v3_keeps_native_regions_and_supplements_without_legacy_fallback(pool: PgPool) {
     let (state, auth) = setup_bound(&pool).await;
     let id = full_entry(&pool, "regions").await;
-    let (publication, mut snapshot): (Uuid,Value) = sqlx::query_as("SELECT p.id,p.snapshot FROM lexicon.entries e JOIN lexicon.entry_publications p ON p.id=e.current_publication_id WHERE e.id=$1").bind(id).fetch_one(&pool).await.unwrap();
+    let mut snapshot = current_snapshot(&pool, id).await;
     let version = |locale: &str, enabled| json!({"voice_id":locale.to_ascii_lowercase(),"enabled":enabled,"rate_percent":0,"version_id":Uuid::now_v7(),"version_name":"自然","locale":locale,"audio_asset_id":Uuid::now_v7()});
-    snapshot["forms"]["pos"][0]["forms"][0]["regional_variants"]["uk"]["pronunciations"][0]["voice_profile"] = json!({"voices":[version("en-AU",true),version("en-CA",true),version("en-IN",true),version("en-IE",true),version("en-GB",false)]});
-    for setting in snapshot["forms"]["pos"][0]["forms"][0]["regional_variants"]["uk"]["pronunciations"][0]["voice_profile"]["voices"].as_array().unwrap() {
-        formal_audio_fixture(&pool,id,Uuid::parse_str(setting["audio_asset_id"].as_str().unwrap()).unwrap(),setting["voice_id"].as_str().unwrap(),setting["locale"].as_str().unwrap(),true).await;
+    snapshot["draft"]["form_editor"]["contents"][0]["regional_variants"]["uk"]["pronunciations"]
+        [0]["voice_profile"] = json!({"voices":[version("en-AU",true),version("en-CA",true),version("en-IN",true),version("en-IE",true),version("en-GB",false)]});
+    for setting in
+        snapshot["draft"]["form_editor"]["contents"][0]["regional_variants"]["uk"]["pronunciations"]
+            [0]["voice_profile"]["voices"]
+            .as_array()
+            .unwrap()
+    {
+        formal_audio_fixture(
+            &pool,
+            id,
+            Uuid::parse_str(setting["audio_asset_id"].as_str().unwrap()).unwrap(),
+            setting["voice_id"].as_str().unwrap(),
+            setting["locale"].as_str().unwrap(),
+            true,
+        )
+        .await;
     }
-    sqlx::query("UPDATE lexicon.entry_publications SET snapshot=$2 WHERE id=$1")
-        .bind(publication)
-        .bind(snapshot)
-        .execute(&pool)
-        .await
-        .unwrap();
+    append_frozen(&pool, id, &snapshot).await;
     let path = format!("/api/v1/dictionary/entries/{id}");
     let token = state
         .token_manager
@@ -322,20 +328,10 @@ async fn dictionary_v3_keeps_native_regions_and_supplements_without_legacy_fallb
         true,
     )
     .await;
-    let mut snapshot: Value =
-        sqlx::query_scalar("SELECT snapshot FROM lexicon.entry_publications WHERE id=$1")
-            .bind(publication)
-            .fetch_one(&pool)
-            .await
-            .unwrap();
-    snapshot["forms"]["pos"][0]["forms"][0]["regional_variants"]["uk"]["pronunciations"][0]["voice_profile"]
-        ["voices"] = json!([flash]);
-    sqlx::query("UPDATE lexicon.entry_publications SET snapshot=$2 WHERE id=$1")
-        .bind(publication)
-        .bind(snapshot)
-        .execute(&pool)
-        .await
-        .unwrap();
+    let mut snapshot = current_snapshot(&pool, id).await;
+    snapshot["draft"]["form_editor"]["contents"][0]["regional_variants"]["uk"]["pronunciations"]
+        [0]["voice_profile"]["voices"] = json!([flash]);
+    append_frozen(&pool, id, &snapshot).await;
     assert_eq!(
         call(&state, &auth, "GET", &path, Value::Null).await.1["audio"],
         json!([])
@@ -360,7 +356,7 @@ async fn dictionary_v3_keeps_native_regions_and_supplements_without_legacy_fallb
 }
 
 #[sqlx::test]
-async fn dictionary_shared_examples_respect_hides_and_withdrawal(pool: PgPool) {
+async fn dictionary_only_exposes_examples_frozen_with_the_current_word(pool: PgPool) {
     use tsz_rust::platform::storage::{
         MemoryAdapter, StoragePolicy, StoragePrivacy, StorageRegistry, StorageSpace,
     };
@@ -377,65 +373,30 @@ async fn dictionary_shared_examples_respect_hides_and_withdrawal(pool: PgPool) {
     );
     state.object_storage = StorageRegistry::from_stores([store]).unwrap();
     let id = full_entry(&pool, "apple").await;
-    let manager = admin(&pool).await;
+    let actor = admin(&pool).await;
     let asset = Uuid::now_v7();
-    sqlx::query("INSERT INTO lexicon.audio_assets(id,object_key,source_key,content_type,size_bytes,locale,gender,original_name,created_by_admin_id) VALUES($1,$2,$2,'audio/mpeg',3,'en-GB','female','fixture.mp3',$3)")
-        .bind(asset).bind(format!("assets/{asset}.mp3")).bind(manager).execute(&pool).await.unwrap();
-    let (publication, snapshot): (Uuid,Value) = sqlx::query_as("SELECT p.id,p.snapshot FROM lexicon.entries e JOIN lexicon.entry_publications p ON p.id=e.current_publication_id WHERE e.id=$1").bind(id).fetch_one(&pool).await.unwrap();
-    let sense = Uuid::parse_str(
-        snapshot["meanings"]["pos"][0]["senses"][0]["id"]
-            .as_str()
-            .unwrap(),
-    )
-    .unwrap();
-    sqlx::query("INSERT INTO lexicon.nodes(id,entry_id,node_type) VALUES($1,$2,'sense')")
-        .bind(sense)
-        .bind(id)
-        .execute(&pool)
-        .await
-        .unwrap();
+    formal_audio_fixture(&pool, id, asset, "recorded", "en-GB", false).await;
+    let mut raw = current_snapshot(&pool, id).await;
     let sentence = Uuid::now_v7();
-    let published = Uuid::now_v7();
-    let rich = |text: &str| json!({"version":1,"text":text,"spans":[],"liaisons":[]});
-    let mut content = json!({"sentence":{"id":sentence,"level":"A1","en_text":{"mode":"unified","common":{"id":Uuid::now_v7(),"origin":"manual","value":rich("An apple.")}},"zh_text_id":Uuid::now_v7(),"zh_text":rich("一个苹果。"),"zh_translations":[],"links":[]},"annotations":[]});
-    content["sentence"]["en_text"]["common"]["audio_assets"] = json!([{"id":asset,"locale":"en-GB","gender":"female","content_type":"audio/mpeg","size_bytes":3,"duration_ms":null,"original_name":"fixture.mp3","created_at":"2026-10-29T00:00:00Z"}]);
-    sqlx::query("INSERT INTO lexicon.shared_sentences(id,content,create_digest,created_by_admin_id) VALUES($1,$2,'dictionary-test',$3)").bind(sentence).bind(&content).bind(manager).execute(&pool).await.unwrap();
-    sqlx::query("INSERT INTO lexicon.shared_sentence_publications(id,sentence_id,publication_number,source_revision,snapshot,published_by_admin_id) VALUES($1,$2,1,1,$3,$4)").bind(published).bind(sentence).bind(content).bind(manager).execute(&pool).await.unwrap();
-    sqlx::query("UPDATE lexicon.shared_sentences SET current_publication_id=$2 WHERE id=$1")
-        .bind(sentence)
-        .bind(published)
-        .execute(&pool)
-        .await
-        .unwrap();
-    let target = json!({"state":"linked","target_entry_id":id,"target_sense_id":sense,"target_publication_id":publication});
-    sqlx::query("INSERT INTO lexicon.shared_sentence_publication_annotations(publication_id,sentence_id,id,source_dialect,source_segments,target_entry_id,target_sense_id,target_ref) VALUES($1,$2,$3,'common',$4,$5,$6,$7)").bind(published).bind(sentence).bind(Uuid::now_v7()).bind(json!([{"start":3,"end":8,"surface":"apple"}])).bind(id).bind(sense).bind(target).execute(&pool).await.unwrap();
+    let rich = |text: &str| json!({"version":2,"text":text,"annotations":[]});
+    raw["draft"]["senses"][0]["sentence_ids"] = json!([sentence]);
+    raw["sentence_resources"] = json!([{"id":sentence,"owner_id":actor,"target_language":"en","revision":1,"updated_at":"2026-11-01T00:00:00Z","reference_count":1,"draft":{"schema_version":1,"variants":[{"id":Uuid::now_v7(),"locale":"en","level":"A1","content":rich("An apple."),"translations":[{"id":Uuid::now_v7(),"locale":"zh-Hans","style":"balanced_fluency","content":rich("一个苹果。")}],"audio_assets":[{"id":asset,"locale":"en-GB","gender":"female","content_type":"audio/mpeg","size_bytes":3,"duration_ms":null,"original_name":"fixture.mp3","created_at":"2026-11-01T00:00:00Z"}]}]}}]);
+    append_frozen(&pool, id, &raw).await;
     let path = format!("/api/v1/dictionary/entries/{id}");
     let audio_path = format!("{path}/audio/{asset}");
+    let (_, shown) = call(&state, &auth, "GET", &path, Value::Null).await;
+    assert_eq!(
+        shown["examples"][0]["translation"]["text"], "一个苹果。",
+        "{shown}"
+    );
+    assert!(!shown.to_string().contains("owner_id"));
     assert_eq!(
         call(&state, &auth, "GET", &audio_path, Value::Null).await.0,
         StatusCode::OK
     );
-    let visible = call(&state, &auth, "GET", &path, Value::Null).await;
-    assert_eq!(visible.0, StatusCode::OK, "{}", visible.1);
-    assert_eq!(
-        visible.1["examples"][0]["translation"]["text"],
-        "一个苹果。"
-    );
-    sqlx::query("INSERT INTO lexicon.shared_sentence_publication_hides(publication_id,entry_id,sense_id,sentence_id) VALUES($1,$2,$3,$4)").bind(publication).bind(id).bind(sense).bind(sentence).execute(&pool).await.unwrap();
-    assert_eq!(
-        call(&state, &auth, "GET", &path, Value::Null).await.1["examples"],
-        json!([])
-    );
-    assert_eq!(
-        call(&state, &auth, "GET", &audio_path, Value::Null).await.0,
-        StatusCode::NOT_FOUND
-    );
-    sqlx::query("DELETE FROM lexicon.shared_sentence_publication_hides WHERE publication_id=$1")
-        .bind(publication)
-        .execute(&pool)
-        .await
-        .unwrap();
-    sqlx::query("UPDATE lexicon.shared_sentences SET withdrawn_at=now(),withdrawn_reason='test' WHERE id=$1").bind(sentence).execute(&pool).await.unwrap();
+    raw["draft"]["senses"][0]["sentence_ids"] = json!([]);
+    raw["sentence_resources"] = json!([]);
+    append_frozen(&pool, id, &raw).await;
     assert_eq!(
         call(&state, &auth, "GET", &path, Value::Null).await.1["examples"],
         json!([])
@@ -450,16 +411,19 @@ async fn dictionary_shared_examples_respect_hides_and_withdrawal(pool: PgPool) {
 async fn dictionary_audio_keeps_source_text_dialect_separate_from_voice_locale(pool: PgPool) {
     let (state, auth) = setup_bound(&pool).await;
     let id = full_entry(&pool, "sourceaudio").await;
-    let (publication, mut snapshot): (Uuid, Value) = sqlx::query_as("SELECT p.id,p.snapshot FROM lexicon.entries e JOIN lexicon.entry_publications p ON p.id=e.current_publication_id WHERE e.id=$1").bind(id).fetch_one(&pool).await.unwrap();
-    let grammar = &mut snapshot["meanings"]["pos"][0]["grammar_structures"][0];
-    let mut uk = grammar["variants"][0].clone();
+    let mut snapshot = current_snapshot(&pool, id).await;
+    let grammar_id = Uuid::now_v7();
+    snapshot["draft"]["grammar_structures"] =
+        json!([{"id":grammar_id,"part_of_speech":"noun","variants":[]}]);
+    let grammar = &mut snapshot["draft"]["grammar_structures"][0];
+    let mut uk = json!({"id":Uuid::now_v7(),"locale":"en-GB","content":{"version":2,"text":"colour","annotations":[]}});
     let mut us = uk.clone();
     let uk_asset = Uuid::now_v7();
     let us_asset = Uuid::now_v7();
-    uk["dialect"] = json!("uk");
+    uk["locale"] = json!("en-GB");
     uk["content"]["text"] = json!("colour");
     us["id"] = json!(Uuid::now_v7());
-    us["dialect"] = json!("us");
+    us["locale"] = json!("en-US");
     us["content"]["text"] = json!("color");
     for (variant, asset) in [(&mut uk, uk_asset), (&mut us, us_asset)] {
         variant["voice_profile"] = json!({"voices":[{"voice_id":"neerja","enabled":true,"rate_percent":0,"version_id":Uuid::now_v7(),"version_name":"印度补充","locale":"en-IN","audio_asset_id":asset}]});
@@ -467,12 +431,7 @@ async fn dictionary_audio_keeps_source_text_dialect_separate_from_voice_locale(p
     formal_audio_fixture(&pool, id, uk_asset, "neerja", "en-IN", true).await;
     formal_audio_fixture(&pool, id, us_asset, "neerja", "en-IN", true).await;
     grammar["variants"] = json!([uk, us]);
-    sqlx::query("UPDATE lexicon.entry_publications SET snapshot=$2 WHERE id=$1")
-        .bind(publication)
-        .bind(snapshot)
-        .execute(&pool)
-        .await
-        .unwrap();
+    append_frozen(&pool, id, &snapshot).await;
     let path = format!("/api/v1/dictionary/entries/{id}");
     let token = state
         .token_manager
@@ -522,8 +481,7 @@ async fn dictionary_prefers_active_speech_and_spelling_recordings_before_legacy_
 ) {
     let (state, auth) = setup_bound(&pool).await;
     let id = full_entry(&pool, "activesource").await;
-    let (publication, original): (Uuid, Value) = sqlx::query_as("SELECT p.id,p.snapshot FROM lexicon.entries e JOIN lexicon.entry_publications p ON p.id=e.current_publication_id WHERE e.id=$1")
-        .bind(id).fetch_one(&pool).await.unwrap();
+    let original = current_snapshot(&pool, id).await;
     let legacy = Uuid::now_v7();
     let inactive = Uuid::now_v7();
     let profile = |asset| json!({"voices":[{"voice_id":"sonia","enabled":true,"rate_percent":0,"version_id":Uuid::now_v7(),"version_name":"saved","locale":"en-GB","audio_asset_id":asset}]});
@@ -532,10 +490,11 @@ async fn dictionary_prefers_active_speech_and_spelling_recordings_before_legacy_
         let active = Uuid::now_v7();
         formal_audio_fixture(&pool, id, active, "sonia", "en-GB", !spelling).await;
         let mut snapshot = original.clone();
-        let variant = &mut snapshot["forms"]["pos"][0]["forms"][0]["regional_variants"]["uk"];
+        let target = snapshot["draft"]["form_editor"]["pos"][0]["forms"][0]["regional_bindings"]["uk"]["pronunciations"][0]["id"].clone();
+        let variant =
+            &mut snapshot["draft"]["form_editor"]["contents"][0]["regional_variants"]["uk"];
         let text = variant["spelling"].clone();
         let pronunciation = &mut variant["pronunciations"][0];
-        let target = pronunciation["id"].clone();
         pronunciation["voice_profile"] = profile(legacy);
         pronunciation["synthesis"] = json!({"alphabet":"ipa","ipa":"test","ups":"","use_spelling":spelling,
             "uk":{"ipa":"test","ups":"","ipa_speech":{"content":{"version":2,"text":text,"annotations":[]},"voice_profile":profile(active)},
@@ -544,12 +503,7 @@ async fn dictionary_prefers_active_speech_and_spelling_recordings_before_legacy_
             variant["spelling_speech"] = json!({"content":{"version":2,"text":text,"annotations":[]},"voice_profile":{"voices":[]},
                 "audio_assets":[{"id":active,"locale":"en-GB","gender":"female","content_type":"audio/mpeg","size_bytes":3,"duration_ms":null,"original_name":"fixture.mp3","created_at":"2026-10-29T00:00:00Z"}]});
         }
-        sqlx::query("UPDATE lexicon.entry_publications SET snapshot=$2 WHERE id=$1")
-            .bind(publication)
-            .bind(snapshot)
-            .execute(&pool)
-            .await
-            .unwrap();
+        append_frozen(&pool, id, &snapshot).await;
         let (status, body) = call(
             &state,
             &auth,
@@ -590,11 +544,11 @@ async fn dictionary_batch_audio(pool: &PgPool, generated: bool) {
         for asset in assets {
             formal_audio_fixture(pool, id, asset, "sonia", "en-GB", generated).await;
         }
-        let (publication, mut snapshot): (Uuid, Value) = sqlx::query_as("SELECT p.id,p.snapshot FROM lexicon.entries e JOIN lexicon.entry_publications p ON p.id=e.current_publication_id WHERE e.id=$1")
-            .bind(id).fetch_one(pool).await.unwrap();
-        let variant = &mut snapshot["forms"]["pos"][0]["forms"][0]["regional_variants"]["uk"];
+        let mut snapshot = current_snapshot(pool, id).await;
+        let target=snapshot["draft"]["form_editor"]["pos"][0]["forms"][0]["regional_bindings"]["uk"]["pronunciations"][0]["id"].clone();
+        let variant =
+            &mut snapshot["draft"]["form_editor"]["contents"][0]["regional_variants"]["uk"];
         let pronunciation = &mut variant["pronunciations"][0];
-        let target = pronunciation["id"].clone();
         if generated {
             let failed = Uuid::now_v7();
             formal_audio_fixture(pool, id, failed, "sonia", "en-GB", true).await;
@@ -609,13 +563,8 @@ async fn dictionary_batch_audio(pool: &PgPool, generated: bool) {
             pronunciation["audio_assets"] = json!(([assets[1],assets[0]].map(|asset|
                 json!({"id":asset,"locale":"en-GB","gender":"female","content_type":"audio/mpeg","size_bytes":3,"duration_ms":null,"original_name":"fixture.mp3","created_at":"2026-11-01T00:00:00Z"}))));
         }
-        sqlx::query("UPDATE lexicon.entry_publications SET snapshot=$2 WHERE id=$1")
-            .bind(publication)
-            .bind(snapshot)
-            .execute(pool)
-            .await
-            .unwrap();
-        share_current_publication(pool, id).await;
+        append_frozen(pool, id, &snapshot).await;
+
         expected.push((id, target, vec![assets[1], assets[0]]));
     }
     let path = "/api/v1/dictionary?q=catalogbatch";
@@ -662,12 +611,11 @@ async fn formal_audio_fixture(
     locale: &str,
     generated: bool,
 ) {
-    let actor: Uuid =
-        sqlx::query_scalar("SELECT created_by_admin_id FROM lexicon.entries WHERE id=$1")
-            .bind(entry)
-            .fetch_one(pool)
-            .await
-            .unwrap();
+    let actor: Uuid = sqlx::query_scalar("SELECT owner_id FROM lexicon_next.entries WHERE id=$1")
+        .bind(entry)
+        .fetch_one(pool)
+        .await
+        .unwrap();
     sqlx::query("INSERT INTO lexicon.audio_assets(id,object_key,source_key,content_type,size_bytes,locale,gender,original_name,created_by_admin_id) VALUES($1,$2,$2,'audio/mpeg',3,$3,'female','fixture.mp3',$4) ON CONFLICT(id) DO NOTHING")
         .bind(asset).bind(format!("fixtures/{asset}.mp3")).bind(locale).bind(actor).execute(pool).await.unwrap();
     if generated {
@@ -693,4 +641,28 @@ async fn formal_audio_fixture(
         sqlx::query("INSERT INTO lexicon.audio_generations(asset_id,request_id,created_by_admin_id,input_hash,source,voice,resolved_content,state) VALUES($1,$2,$3,$4,$5,'{}',$6,'ready')")
             .bind(asset).bind(Uuid::now_v7()).bind(actor).bind(vec![0u8;32]).bind(json!({"kind":"text","content":content,"form_links":[]})).bind(content).execute(pool).await.unwrap();
     }
+}
+
+async fn current_snapshot(pool: &PgPool, id: Uuid) -> Value {
+    sqlx::query_scalar(
+        "SELECT snapshot FROM lexicon_next.dictionary_publications WHERE entry_id=$1",
+    )
+    .bind(id)
+    .fetch_one(pool)
+    .await
+    .unwrap()
+}
+
+// Reader fixtures include historical voice settings. Append an immutable version and
+// register only the assets present in its owned word or sentence document.
+async fn append_frozen(pool: &PgPool, id: Uuid, raw: &Value) {
+    let mut tx = pool.begin().await.unwrap();
+    let (revision,lifecycle,actor):(i64,i64,Uuid)=sqlx::query_as("UPDATE lexicon_next.entries SET revision=revision+1,lifecycle_revision=lifecycle_revision+1 WHERE id=$1 RETURNING revision,lifecycle_revision,owner_id").bind(id).fetch_one(&mut *tx).await.unwrap();
+    let pub_id = Uuid::now_v7();
+    sqlx::query("INSERT INTO lexicon_next.draft_revisions(entry_id,revision,actor_id,document) VALUES($1,$2,$3,$4)").bind(id).bind(revision).bind(actor).bind(&raw["draft"]).execute(&mut *tx).await.unwrap();
+    sqlx::query("INSERT INTO lexicon_next.publications(id,entry_id,revision,lifecycle_revision,published_by_admin_id,snapshot) VALUES($1,$2,$3,$4,$5,$6)").bind(pub_id).bind(id).bind(revision).bind(lifecycle).bind(actor).bind(raw).execute(&mut *tx).await.unwrap();
+    sqlx::query("WITH docs AS (SELECT $2::uuid AS resource_id,$3::jsonb->'draft' AS doc UNION ALL SELECT (s->>'id')::uuid,s->'draft' FROM jsonb_array_elements($3->'sentence_resources') s)
+        INSERT INTO lexicon_next.publication_audio_references(publication_id,asset_id,resource_id)
+        SELECT DISTINCT $1,a.id,d.resource_id FROM docs d CROSS JOIN LATERAL (SELECT v FROM jsonb_path_query(d.doc,'$.**.audio_asset_id') v UNION SELECT v FROM jsonb_path_query(d.doc,'$.**.audio_assets[*].id') v) assets JOIN lexicon.audio_assets a ON a.id::text=assets.v#>>'{}'").bind(pub_id).bind(id).bind(raw).execute(&mut *tx).await.unwrap();
+    tx.commit().await.unwrap();
 }

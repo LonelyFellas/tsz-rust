@@ -4,6 +4,8 @@ use account_deletion_support::{apply, call, deadline, setup_bound};
 use axum::http::StatusCode;
 use serde_json::{Value, json};
 use sqlx::PgPool;
+use wordlists_support::next::entry;
+use wordlists_support::next::full_entry;
 use wordlists_support::*;
 
 #[sqlx::test]
@@ -93,7 +95,7 @@ async fn private_roundtrip_idempotency_revision_and_archive_boundary(pool: PgPoo
     let saved = call(&state, &auth, "PUT", &path, note).await;
     assert_eq!(saved.0, StatusCode::OK);
     assert_eq!(saved.1["revision"], 2);
-    sqlx::query("UPDATE lexicon.entries SET archived_at=clock_timestamp() WHERE id=$1")
+    sqlx::query("UPDATE lexicon_next.entries SET status='archived' WHERE id=$1")
         .bind(a)
         .execute(&pool)
         .await
@@ -131,15 +133,7 @@ async fn private_roundtrip_idempotency_revision_and_archive_boundary(pool: PgPoo
         .0,
         StatusCode::BAD_REQUEST
     );
-    let legacy = uuid::Uuid::now_v7();
-    let publisher = admin(&pool).await;
-    sqlx::query("INSERT INTO lexicon.entry_publications(id,entry_id,publication_number,source_revision,content_schema_version,snapshot,snapshot_hash,published_by_admin_id) VALUES($1,$2,2,2,2,'{\"schema_version\":2}',$3,$4)").bind(legacy).bind(b).bind(legacy.as_bytes().to_vec()).bind(publisher).execute(&pool).await.unwrap();
-    sqlx::query("UPDATE lexicon.entries SET current_publication_id=$2 WHERE id=$1")
-        .bind(b)
-        .bind(legacy)
-        .execute(&pool)
-        .await
-        .unwrap();
+    wordlists_support::next::review(&pool, b, false).await;
     let legacy_items = call(&state, &auth, "GET", &format!("{path}/items"), Value::Null).await;
     assert_eq!(legacy_items.0, StatusCode::OK);
     assert!(legacy_items.1["items"][0]["entry"].is_null());
@@ -149,7 +143,7 @@ async fn private_roundtrip_idempotency_revision_and_archive_boundary(pool: PgPoo
             .1,
         json!({"revision":2,"available_count":0,"unavailable_count":2})
     );
-    sqlx::query("UPDATE lexicon.entries SET archived_at=NULL WHERE id=$1")
+    sqlx::query("UPDATE lexicon_next.entries SET status='published' WHERE id=$1")
         .bind(a)
         .execute(&pool)
         .await
@@ -304,20 +298,11 @@ async fn writer_waiting_on_list_rechecks_deletion_deadline(pool: PgPool) {
 async fn full_reading_is_opt_in_and_sorting_precedes_pagination_without_editing(pool: PgPool) {
     let (state, auth) = setup_bound(&pool).await;
     let (_, other) = setup_bound(&pool).await;
-    let z = full_entry(&pool, "zebra").await;
+    let z = wordlists_support::full_entry(&pool, "zebra").await;
     share_current_publication(&pool, z).await;
     let a = entry(&pool, "apple").await;
     let same = entry(&pool, "APPLE").await;
-    let created = call(
-        &state,
-        &auth,
-        "POST",
-        "/api/v1/me/wordlists",
-        create_body(&[z, a, same]),
-    )
-    .await;
-    assert_eq!(created.0, StatusCode::OK, "{}", created.1);
-    let id = created.1["id"].as_str().unwrap();
+    let id = historical_list(&pool, auth.subject, &[z, a, same]).await;
     let path = format!("/api/v1/me/wordlists/{id}");
     let standard = call(&state, &auth, "GET", &format!("{path}/items"), Value::Null).await;
     let pos = &standard.1["items"][0]["entry"]["pos"][0];
@@ -386,7 +371,7 @@ async fn full_reading_is_opt_in_and_sorting_precedes_pagination_without_editing(
     let edit = call(&state, &auth, "GET", &format!("{path}/edit"), Value::Null).await;
     assert_eq!(edit.1["entry_ids"], json!([z, a, same]));
     assert_eq!(edit.1["wordlist"]["revision"], 1);
-    sqlx::query("UPDATE lexicon.entries SET archived_at=clock_timestamp() WHERE id=$1")
+    sqlx::query("UPDATE lexicon_next.entries SET status='archived' WHERE id=$1")
         .bind(a)
         .execute(&pool)
         .await

@@ -5,7 +5,10 @@ use axum::http::StatusCode;
 use serde_json::{Value, json};
 use sqlx::PgPool;
 use uuid::Uuid;
+use wordlists_support::next::entry;
+use wordlists_support::next::full_entry;
 use wordlists_support::*;
+
 #[sqlx::test]
 async fn review_snapshot_notes_publication_and_disabled_author_withdraw(pool: PgPool) {
     let (state, auth) = setup_bound(&pool).await;
@@ -472,7 +475,10 @@ async fn private_drafts_are_not_discovered_and_live_publications_never_leak_arch
         .0,
         StatusCode::OK
     );
-    publish(&pool, a, reviewer, "updated publication", 2).await;
+    wordlists_support::next::republish(&pool, a, |draft| {
+        draft["headword"] = json!("updated publication")
+    })
+    .await;
     let public = call(
         &state,
         &auth,
@@ -485,7 +491,7 @@ async fn private_drafts_are_not_discovered_and_live_publications_never_leak_arch
         public.1["items"][0]["entry"]["label"],
         "updated publication"
     );
-    sqlx::query("UPDATE lexicon.entries SET archived_at=clock_timestamp() WHERE id=$1")
+    sqlx::query("UPDATE lexicon_next.entries SET status='archived' WHERE id=$1")
         .bind(a)
         .execute(&pool)
         .await
@@ -508,7 +514,7 @@ async fn private_drafts_are_not_discovered_and_live_publications_never_leak_arch
     )
     .await;
     assert!(audit.1["items"][0]["entry"].is_null());
-    sqlx::query("UPDATE lexicon.entries SET archived_at=NULL WHERE id=$1")
+    sqlx::query("UPDATE lexicon_next.entries SET status='published' WHERE id=$1")
         .bind(a)
         .execute(&pool)
         .await
@@ -528,8 +534,8 @@ async fn private_drafts_are_not_discovered_and_live_publications_never_leak_arch
     );
     assert!(!restored.1.to_string().contains("private_note"));
     assert_eq!(
-        restored.1["items"][0]["entry"]["pos"][0]["forms"],
-        json!([])
+        restored.1["items"][0]["entry"]["pos"][0]["forms"][0]["variants"][0]["spelling"],
+        "first publication"
     );
 }
 

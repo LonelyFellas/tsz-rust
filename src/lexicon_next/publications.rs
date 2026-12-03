@@ -293,6 +293,26 @@ async fn prepare(
         .await
         .map_err(AppError::internal)?;
     let sentence_resources = super::sentence_drafts::resources(tx, &entry.draft).await?;
+    for variant in entry
+        .draft
+        .grammar_structures
+        .iter()
+        .flatten()
+        .flat_map(|g| &g.variants)
+    {
+        if variant.form_links.iter().flatten().any(|link| {
+            !matches!(
+                link.target_source,
+                Some(crate::lexicon::dto::AssociationTargetSource::LexiconNext)
+            )
+        }) {
+            issues.push(issue(
+                variant.id,
+                "form_links",
+                "发布前请移除或更换旧版词条关联",
+            ));
+        }
+    }
     let mut warnings = Vec::new();
     for sentence in &sentence_resources {
         access.require_owned_action("sentences.publish", sentence.owner_id)?;
@@ -304,6 +324,27 @@ async fn prepare(
             ));
         }
         for variant in &sentence.draft.variants {
+            if variant
+                .associations
+                .iter()
+                .flatten()
+                .any(|a| match &a.target {
+                    super::sentence_model::NextSentenceTarget::Linked { target_source, .. }
+                    | super::sentence_model::NextSentenceTarget::EntryOnly {
+                        target_source, ..
+                    } => !matches!(
+                        target_source,
+                        Some(crate::lexicon::dto::AssociationTargetSource::LexiconNext)
+                    ),
+                    super::sentence_model::NextSentenceTarget::Pending { .. } => false,
+                })
+            {
+                issues.push(issue(
+                    variant.id,
+                    "associations",
+                    "发布前请移除或更换旧版词条关联",
+                ));
+            }
             if variant.content.text().trim().is_empty() {
                 issues.push(issue(variant.id, "content", "请填写例句原文"));
             }

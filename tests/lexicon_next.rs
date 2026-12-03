@@ -2264,6 +2264,12 @@ async fn workspace_annotations_preserve_content_and_reject_races(pool: PgPool) {
 
 #[sqlx::test]
 async fn workspace_migration_round_trip_preserves_language_content(pool: PgPool) {
+    sqlx::raw_sql(include_str!(
+        "../migrations/20261203090000_lexicon_next_consumers.down.sql"
+    ))
+    .execute(&pool)
+    .await
+    .unwrap();
     let actor = admin(&pool, EDIT).await;
     let state = AppState::for_test(pool.clone());
     let entry = create(&state, actor).await;
@@ -2594,24 +2600,7 @@ async fn homonym_annotations_use_only_initial_headwords(pool: PgPool) {
 }
 
 fn form_editor() -> Value {
-    let pos = Uuid::now_v7();
-    let content = Uuid::now_v7();
-    let form = Uuid::now_v7();
-    let uk = Uuid::now_v7();
-    let us = Uuid::now_v7();
-    let uk_pron = Uuid::now_v7();
-    let us_pron = Uuid::now_v7();
-    json!({"forms_format":"shared_v1","contents":[{
-        "id":content,"dialect_rules":{"spelling_mode":"distinguish","phonetic_mode":"distinguish"},
-        "regional_variants":{"mode":"uk_us",
-            "uk":{"id":uk,"spelling":"centre","origin":"manual","pronunciations":[{"id":uk_pron,"dict_phonetic":"sentə","actual_pron":"sentə","style":"citation"}]},
-            "us":{"id":us,"spelling":"center","origin":"manual","pronunciations":[{"id":us_pron,"dict_phonetic":"sentər","actual_pron":"sentər","style":"citation"}]}
-        }}],"pos":[{"pos_id":pos,"pos":"noun","forms":[{
-            "id":form,"form_type":"base","content_id":content,
-            "regional_bindings":{"mode":"uk_us",
-                "uk":{"id":Uuid::now_v7(),"content_slot_id":uk,"is_regular":true,"component_usages":[],"pronunciations":[{"id":Uuid::now_v7(),"content_slot_id":uk_pron}]},
-                "us":{"id":Uuid::now_v7(),"content_slot_id":us,"is_regular":true,"component_usages":[],"pronunciations":[{"id":Uuid::now_v7(),"content_slot_id":us_pron}]}
-            }}],"form_groups":[{"id":Uuid::now_v7(),"is_regular":true,"scope":"general","members":[{"id":Uuid::now_v7(),"form_id":form}]}]}]})
+    wordlists_support::next::form_editor("centre", "center")
 }
 
 async fn merge_regional_pronunciations(pool: PgPool, kept: &str, retired: &str) {
@@ -3954,6 +3943,12 @@ async fn medium_ownership_keeps_empty_drafts_isolated_across_workspace_and_match
 
 #[sqlx::test]
 async fn medium_ownership_migration_preserves_legacy_text_and_round_trips(pool: PgPool) {
+    sqlx::raw_sql(include_str!(
+        "../migrations/20261203090000_lexicon_next_consumers.down.sql"
+    ))
+    .execute(&pool)
+    .await
+    .unwrap();
     let actor = admin(&pool, EDIT).await;
     let state = AppState::for_test(pool.clone());
     let mut documents = Vec::new();

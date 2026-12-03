@@ -159,7 +159,12 @@ pub(crate) async fn record_answer(
     answer_id: Uuid,
     access: &SourceAccess,
 ) -> Result<(), AppError> {
-    if question.custom_item_id.is_some()
+    if question
+        .entry_id
+        .as_ref()
+        .and_then(|id| access.new_learning_publication(id))
+        .is_none()
+        || question.custom_item_id.is_some()
         || question
             .answer_snapshot
             .get("wordlist_fallback")

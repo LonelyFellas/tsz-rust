@@ -18,31 +18,44 @@ struct Fixture {
     entries: Vec<Uuid>,
 }
 async fn fixture(pool: &PgPool) -> Fixture {
-    let (state, auth, list) = learning_tasks_support::setup(pool).await;
-    let target = sqlx::query_scalar("SELECT entry_id FROM wordlist_items WHERE wordlist_id=$1")
-        .bind(list)
-        .fetch_one(pool)
-        .await
-        .unwrap();
-    let mut entries = vec![target];
-    for word in ["banana", "orange", "tomato"] {
-        entries.push(wordlists_support::full_entry(pool, word).await);
+    let (state, auth) = account_deletion_support::setup_bound(pool).await;
+    sqlx::query(
+        "INSERT INTO student_profiles(user_id,cefr_level,english_variant) VALUES($1,'A1','BrE')",
+    )
+    .bind(auth.subject)
+    .execute(pool)
+    .await
+    .unwrap();
+    let mut entries = vec![];
+    for (i, (label, gloss)) in [
+        ("apple", "苹果"),
+        ("banana", "香蕉"),
+        ("orange", "橙子"),
+        ("tomato", "番茄"),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        entries.push(
+            wordlists_support::next::reviewed_entry_with_alias(
+                pool,
+                label,
+                &[gloss],
+                Some(&format!("alternate{i}")),
+            )
+            .await,
+        );
     }
-    for (i, id) in entries.iter().enumerate() {
-        let mut snapshot:Value=sqlx::query_scalar("SELECT p.snapshot FROM lexicon.entries e JOIN lexicon.entry_publications p ON p.id=e.current_publication_id WHERE e.id=$1").bind(id).fetch_one(pool).await.unwrap();
-        // These choice/mastery fixtures model one target per word; context fallback has its own plan regression.
-        snapshot["meanings"]["pos"][0]["senses"]
-            .as_array_mut()
-            .unwrap()
-            .truncate(1);
-        for side in ["uk", "us"] {
-            snapshot["forms"]["pos"][0]["forms"][1]["regional_variants"][side]["spelling"] =
-                json!(format!("alternate{i}"));
-        }
-        snapshot["meanings"]["pos"][0]["senses"][0]["definitions"][0]["content"]["text"] =
-            json!(["苹果", "香蕉", "橙子", "番茄"][i]);
-        sqlx::query("UPDATE lexicon.entry_publications SET snapshot=$2 WHERE id=(SELECT current_publication_id FROM lexicon.entries WHERE id=$1)").bind(id).bind(snapshot).execute(pool).await.unwrap();
-    }
+    let (status, list) = account_deletion_support::call(
+        &state,
+        &auth,
+        "POST",
+        "/api/v1/me/wordlists",
+        wordlists_support::create_body(&entries[..1]),
+    )
+    .await;
+    assert_eq!(status, 200, "{list}");
+    let list = serde_json::from_value(list["id"].clone()).unwrap();
     seed_semantics(pool).await;
     Fixture {
         state,
@@ -226,15 +239,7 @@ async fn configured_mixed_practice_uses_tiered_choices_and_records_actual_skills
         .await
         .unwrap();
     sqlx::query("UPDATE dictionary.entry_contents SET senses=(SELECT jsonb_agg(s-'hypernyms') FROM jsonb_array_elements(senses)s)").execute(&pool).await.unwrap();
-    let spelling = wordlists_support::full_entry(&pool, "teach").await;
-    let mut snapshot: Value = sqlx::query_scalar("SELECT p.snapshot FROM lexicon.entries e JOIN lexicon.entry_publications p ON p.id=e.current_publication_id WHERE e.id=$1").bind(spelling).fetch_one(&pool).await.unwrap();
-    snapshot["meanings"]["pos"][0]["senses"]
-        .as_array_mut()
-        .unwrap()
-        .truncate(1);
-    snapshot["meanings"]["pos"][0]["senses"][0]["definitions"][0]["content"]["text"] =
-        json!("教；教授");
-    sqlx::query("UPDATE lexicon.entry_publications SET snapshot=$2 WHERE id=(SELECT current_publication_id FROM lexicon.entries WHERE id=$1)").bind(spelling).bind(snapshot).execute(&pool).await.unwrap();
+    let spelling = wordlists_support::next::reviewed_entry(&pool, "teach", &["教；教授"]).await;
     let target = f.entries[0];
     fixture_list(&mut f, &[target, spelling]).await;
     let mut input = json!({"question_type":"choice_zh_to_en","choice_policy":"mixed_tiered_v1","practice_mode":"mastery_v1","task_type":"longterm","wordlist_ids":[f.list],"daily_question_count":null,"schedule":null});
@@ -260,7 +265,7 @@ async fn configured_mixed_practice_uses_tiered_choices_and_records_actual_skills
         plan.1["question_types"],
         json!(["spelling_zh_to_en", "choice_zh_to_en"])
     );
-    sqlx::query("UPDATE lexicon.entries SET archived_at=clock_timestamp() WHERE id=$1")
+    sqlx::query("UPDATE lexicon_next.entries SET status='archived',lifecycle_revision=lifecycle_revision+1 WHERE id=$1")
         .bind(f.entries[1])
         .execute(&pool)
         .await
@@ -284,11 +289,12 @@ async fn configured_mixed_practice_uses_tiered_choices_and_records_actual_skills
         reused.1["task"]["id"], plan.1["task"]["id"],
         "Changing distractors must not reset the learning scope"
     );
-    sqlx::query("UPDATE lexicon.entries SET archived_at=NULL WHERE id=$1")
+    sqlx::query("UPDATE lexicon_next.entries SET status='published' WHERE id=$1")
         .bind(f.entries[1])
         .execute(&pool)
         .await
         .unwrap();
+    wordlists_support::next::review(&pool, f.entries[1], true).await;
     let replay = call_with_capabilities(&f, "POST", "/api/v1/me/learning-plans", input, CAPS).await;
     assert_eq!(replay.0, 200, "{}", replay.1);
     assert_eq!(replay.1["task"]["id"], plan.1["task"]["id"]);
@@ -409,11 +415,7 @@ async fn strict_choice_keeps_semantic_priority_and_atomically_rejects_lost_optio
     let metadata: Value = sqlx::query_scalar("SELECT answer_snapshot->'choice' FROM learning_cycle_units WHERE cycle_id=(SELECT id FROM learning_cycles WHERE task_id=$1)")
         .bind(task).fetch_one(&pool).await.unwrap();
     assert!(metadata.get("supplemental_entries").is_none());
-    sqlx::query("UPDATE lexicon.entries SET teaching_eligible=false WHERE id=$1")
-        .bind(f.entries[1])
-        .execute(&pool)
-        .await
-        .unwrap();
+    wordlists_support::next::review(&pool, f.entries[1], false).await;
     let r = strict_call(
         &f,
         "POST",
@@ -955,11 +957,9 @@ async fn empty_bank_generates_only_when_run_opens_and_restores_grading_snapshots
 #[sqlx::test]
 async fn insufficient_distractors_fall_back_to_spelling_without_bank_fallback(pool: PgPool) {
     let f = fixture(&pool).await;
-    sqlx::query("UPDATE lexicon.entries SET teaching_eligible=false WHERE id=ANY($1)")
-        .bind(&f.entries[2..])
-        .execute(&pool)
-        .await
-        .unwrap();
+    for entry in &f.entries[2..] {
+        wordlists_support::next::review(&pool, *entry, false).await;
+    }
     let p = call(&f, "POST", "/api/v1/me/learning-plans/preview", preview(&f)).await;
     assert_eq!(p.0, 200);
     assert_eq!(p.1["can_create"], true);
@@ -1051,7 +1051,10 @@ async fn choice_plan_keeps_platform_options_and_custom_spelling_with_persistent_
 #[sqlx::test]
 async fn partial_definition_overlap_is_not_a_valid_fourth_option(pool: PgPool) {
     let f = fixture(&pool).await;
-    sqlx::query("UPDATE lexicon.entry_publications SET snapshot=jsonb_set(snapshot,'{meanings,pos,0,senses,0,definitions,0,content,text}',to_jsonb('苹果的果实'::text)) WHERE id=(SELECT current_publication_id FROM lexicon.entries WHERE id=$1)").bind(f.entries[1]).execute(&pool).await.unwrap();
+    wordlists_support::next::republish(&pool, f.entries[1], |d| {
+        d["senses"][0]["definitions"][0]["text"] = json!("苹果的果实")
+    })
+    .await;
     let p = call(&f, "POST", "/api/v1/me/learning-plans/preview", preview(&f)).await;
     assert_eq!(p.0, 200);
     assert_eq!(p.1["can_create"], true);
@@ -1069,11 +1072,7 @@ async fn source_withdrawal_hides_unanswered_choice_and_blocks_answers(pool: PgPo
     let p = plan(&f).await;
     let run = open(&f, &p).await;
     let qs = questions(&f, &run).await;
-    sqlx::query("UPDATE lexicon.entries SET teaching_eligible=false WHERE id=$1")
-        .bind(f.entries[1])
-        .execute(&pool)
-        .await
-        .unwrap();
+    wordlists_support::next::review(&pool, f.entries[1], false).await;
     let changed = questions(&f, &run).await;
     assert_eq!(changed["items"][0]["content_available"], false);
     assert_eq!(changed["items"][0]["prompt"], Value::Null);
@@ -1092,6 +1091,190 @@ async fn source_withdrawal_hides_unanswered_choice_and_blocks_answers(pool: PgPo
     .await;
     assert_eq!(result.0, 409);
 }
+async fn longterm_spelling_plan(f: &Fixture) -> Value {
+    let mut input = preview(f);
+    input["task_type"] = json!("longterm");
+    input["daily_question_count"] = Value::Null;
+    input["question_type"] = json!("spelling_zh_to_en");
+    let (status, eligibility) = call(
+        f,
+        "POST",
+        "/api/v1/me/learning-plans/preview",
+        input.clone(),
+    )
+    .await;
+    assert_eq!(status, 200, "{eligibility}");
+    input["name"] = json!("切换前的拼写计划");
+    input["idempotency_key"] = json!(Uuid::now_v7());
+    input["preview_fingerprint"] = eligibility["preview_fingerprint"].clone();
+    let (status, created) = call(f, "POST", "/api/v1/me/learning-plans", input).await;
+    assert_eq!(status, 200, "{created}");
+    created
+}
+
+#[sqlx::test]
+async fn longterm_spelling_rejects_revoked_next_source_before_open(pool: PgPool) {
+    let mut f = fixture(&pool).await;
+    let entries = [f.entries[0], f.entries[1]];
+    fixture_list(&mut f, &entries).await;
+    let plan = longterm_spelling_plan(&f).await;
+    assert_eq!(plan["current_cycle"]["total_count"], 2);
+    wordlists_support::next::review(&pool, entries[0], false).await;
+    let task = plan["task"]["id"].as_str().unwrap();
+    let (status, result) = call(
+        &f,
+        "POST",
+        &format!("/api/v1/me/learning-plans/{task}/runs"),
+        learning_tasks_support::start_body(None),
+    )
+    .await;
+    assert_eq!(status, 409, "{result}");
+    let rows: (i64, i64) = sqlx::query_as(
+        "SELECT (SELECT count(*) FROM learning_runs),(SELECT count(*) FROM learning_questions)",
+    )
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    assert_eq!(rows, (0, 0), "failed materialization must be atomic");
+}
+
+#[sqlx::test]
+async fn historical_spelling_cycle_cannot_materialize_retired_units(pool: PgPool) {
+    let mut f = fixture(&pool).await;
+    let entries = [f.entries[0], f.entries[1]];
+    fixture_list(&mut f, &entries).await;
+    let created = longterm_spelling_plan(&f).await;
+    let task = created["task"]["id"].as_str().unwrap();
+    let legacy =
+        wordlists_support::historical_run_entry(&pool, f.list, f.entries[0], "apple").await;
+    let carried: i64 =
+        sqlx::query_scalar("SELECT count(*) FROM learning_cycle_units WHERE entry_id=$1")
+            .bind(legacy)
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+    assert_eq!(carried, 1);
+    let (status, result) = call(
+        &f,
+        "POST",
+        &format!("/api/v1/me/learning-plans/{task}/runs"),
+        learning_tasks_support::start_body(None),
+    )
+    .await;
+    assert_eq!(
+        status, 200,
+        "the remaining reviewed entry can still be practiced: {result}"
+    );
+    let new_questions: Vec<Uuid> =
+        sqlx::query_scalar("SELECT entry_id FROM learning_questions WHERE run_id=$1")
+            .bind(serde_json::from_value::<Uuid>(result["id"].clone()).unwrap())
+            .fetch_all(&pool)
+            .await
+            .unwrap();
+    assert_eq!(
+        new_questions,
+        vec![entries[1]],
+        "retired units must never be copied into a new run"
+    );
+}
+
+async fn historical_distractor(pool: &PgPool, question_id: Uuid) -> (Uuid, Uuid) {
+    use sha2::{Digest, Sha256};
+    use tsz_rust::question_bank::dto::QuestionCandidate;
+    // Reconstruct the stored form of a pre-cutover option from its frozen content.
+    // V3 fingerprints bind the candidate to the publication, without the Next review generation.
+    let mut snapshot: Value =
+        sqlx::query_scalar("SELECT answer_snapshot FROM learning_questions WHERE id=$1")
+            .bind(question_id)
+            .fetch_one(pool)
+            .await
+            .unwrap();
+    let content = &mut snapshot["choice"]["content"];
+    let target = content["target"]["source"]["entry_id"].clone();
+    let stored = content["options"]
+        .as_array_mut()
+        .unwrap()
+        .iter_mut()
+        .find(|opt| opt["candidate"]["source"]["entry_id"] != target)
+        .unwrap();
+    let mut candidate: QuestionCandidate =
+        serde_json::from_value(stored["candidate"].clone()).unwrap();
+    let replaced = candidate.source.entry_id;
+    let legacy = wordlists_support::entry(pool, &candidate.spelling).await;
+    let legacy_publication: Uuid = sqlx::query_scalar(
+        "UPDATE lexicon.entry_publications legacy SET snapshot=legacy.snapshot || jsonb_build_object('forms',p.snapshot->'forms','meanings',p.snapshot->'meanings') FROM learning_source.current_publications p WHERE legacy.entry_id=$1 AND p.entry_id=$2 RETURNING legacy.id")
+        .bind(legacy).bind(replaced).fetch_one(pool).await.unwrap();
+    candidate.source.entry_id = legacy;
+    candidate.source.publication_id = legacy_publication;
+    let fingerprint = |bytes: Vec<u8>| {
+        Sha256::digest(bytes)
+            .iter()
+            .map(|byte| format!("{byte:02x}"))
+            .collect::<String>()
+    };
+    candidate.candidate_ref = fingerprint(serde_json::to_vec(&candidate.source).unwrap());
+    candidate.other_definitions.clear(); // This V3 word has one Chinese definition and no equivalents.
+    candidate.content_fingerprint.clear();
+    candidate.content_fingerprint = fingerprint(serde_json::to_vec(&candidate).unwrap());
+    stored["candidate"] = serde_json::to_value(candidate).unwrap();
+    sqlx::query("UPDATE learning_questions SET answer_snapshot=$1 WHERE id=$2")
+        .bind(snapshot)
+        .bind(question_id)
+        .execute(pool)
+        .await
+        .unwrap();
+
+    (replaced, legacy)
+}
+
+#[sqlx::test]
+async fn answered_choice_with_historical_distractor_obeys_current_visibility(pool: PgPool) {
+    let f = fixture(&pool).await;
+    let run = open(&f, &plan(&f).await).await;
+    let page = questions(&f, &run).await;
+    let question = &page["items"][0];
+    let question_id: Uuid = serde_json::from_value(question["id"].clone()).unwrap();
+    let option = question["options"][0]["option_id"].as_str().unwrap();
+    let (status, answer) = call(
+        &f,
+        "POST",
+        &learning_tasks_support::answer_path(&run),
+        learning_tasks_support::answer_body(question, option),
+    )
+    .await;
+    assert_eq!(status, 200, "{answer}");
+    let before = questions(&f, &run).await;
+
+    let (replaced, legacy) = historical_distractor(&pool, question_id).await;
+    wordlists_support::next::review(&pool, replaced, false).await;
+    let historical = questions(&f, &run).await;
+    assert_eq!(
+        historical["items"][0]["content_available"], true,
+        "{historical}"
+    );
+    assert_eq!(
+        historical["items"][0]["prompt"],
+        before["items"][0]["prompt"]
+    );
+    assert_eq!(
+        historical["items"][0]["feedback"],
+        before["items"][0]["feedback"]
+    );
+    assert!(historical["items"][0]["feedback"].is_object());
+    // Only three eligible Next words remain. A new run cannot fill the fourth slot from V3.
+    assert_spelling_fallback(&f).await;
+    sqlx::query("UPDATE lexicon.entries SET teaching_eligible=false WHERE id=$1")
+        .bind(legacy)
+        .execute(&pool)
+        .await
+        .unwrap();
+    let hidden = questions(&f, &run).await;
+    let row = &hidden["items"][0];
+    assert_eq!(row["answered"], true);
+    assert_eq!(row["content_available"], false);
+    assert!(row["prompt"].is_null() && row["feedback"].is_null());
+}
+
 #[sqlx::test]
 async fn legacy_full_choice_snapshots_do_not_require_bank_records(pool: PgPool) {
     let f = fixture(&pool).await;
@@ -1126,8 +1309,14 @@ async fn retired_workbench_and_generation_routes_are_not_mounted(pool: PgPool) {
 #[sqlx::test]
 async fn published_incoming_synonym_links_are_excluded_even_with_different_glosses(pool: PgPool) {
     let f = fixture(&pool).await;
-    let relation = json!([{"id":Uuid::now_v7(),"relation":"synonym","target_word_id":f.entries[0],"score":"1"}]);
-    sqlx::query("UPDATE lexicon.entry_publications SET snapshot=jsonb_set(snapshot,'{meanings,pos,0,senses,0,relations}',$2) WHERE id=(SELECT current_publication_id FROM lexicon.entries WHERE id=$1)").bind(f.entries[1]).bind(relation).execute(&pool).await.unwrap();
+    let target: Uuid = sqlx::query_scalar(
+        "SELECT id FROM lexicon_next.nodes WHERE entry_id=$1 AND kind='sense' LIMIT 1",
+    )
+    .bind(f.entries[0])
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    wordlists_support::next::republish(&pool,f.entries[1],|d| d["senses"][0]["relations"]=json!([{"id":Uuid::now_v7(),"relation":"synonym","target_word_id":f.entries[0],"target_sense_id":target,"score":"1"}])).await;
     let p = call(&f, "POST", "/api/v1/me/learning-plans/preview", preview(&f)).await;
     assert_eq!(p.0, 200, "{}", p.1);
     assert_eq!(p.1["can_create"], true);
@@ -1143,11 +1332,7 @@ async fn published_incoming_synonym_links_are_excluded_even_with_different_gloss
 async fn losing_distractors_before_open_falls_back_to_spelling(pool: PgPool) {
     let f = fixture(&pool).await;
     let p = plan(&f).await;
-    sqlx::query("UPDATE lexicon.entries SET teaching_eligible=false WHERE id=$1")
-        .bind(f.entries[1])
-        .execute(&pool)
-        .await
-        .unwrap();
+    wordlists_support::next::review(&pool, f.entries[1], false).await;
     let run = open(&f, &p).await;
     let q = questions(&f, &run).await;
     assert_eq!(q["items"][0]["content_available"], true);
@@ -1228,8 +1413,11 @@ async fn retirement_preserves_old_facts_and_refuses_rollback_after_on_demand_cyc
 #[sqlx::test]
 async fn longterm_source_loss_cannot_copy_deferred_empty_questions_into_a_run(pool: PgPool) {
     let mut f = fixture(&pool).await;
-    let grape = wordlists_support::full_entry(&pool, "grape").await;
-    sqlx::query("UPDATE lexicon.entry_publications SET snapshot=jsonb_set(snapshot,'{meanings,pos,0,senses,0,definitions,0,content,text}',to_jsonb('葡萄'::text)) WHERE id=(SELECT current_publication_id FROM lexicon.entries WHERE id=$1)").bind(grape).execute(&pool).await.unwrap();
+    let grape = wordlists_support::next::entry(&pool, "grape").await;
+    wordlists_support::next::republish(&pool, grape, |d| {
+        d["senses"][0]["definitions"][0]["text"] = json!("葡萄")
+    })
+    .await;
     let list = account_deletion_support::call(
         &f.state,
         &f.auth,
@@ -1256,11 +1444,7 @@ async fn longterm_source_loss_cannot_copy_deferred_empty_questions_into_a_run(po
     input["idempotency_key"] = json!(Uuid::now_v7());
     let p = call(&f, "POST", "/api/v1/me/learning-plans", input).await;
     assert_eq!(p.0, 200, "{}", p.1);
-    sqlx::query("UPDATE lexicon.entries SET teaching_eligible=false WHERE id=$1")
-        .bind(f.entries[0])
-        .execute(&pool)
-        .await
-        .unwrap();
+    wordlists_support::next::review(&pool, f.entries[0], false).await;
     let path = format!(
         "/api/v1/me/learning-plans/{}/runs",
         p.1["task"]["id"].as_str().unwrap()
@@ -1274,12 +1458,30 @@ async fn longterm_source_loss_cannot_copy_deferred_empty_questions_into_a_run(po
             .unwrap(),
         0
     );
-    sqlx::query("UPDATE lexicon.entries SET teaching_eligible=true WHERE id=$1")
-        .bind(f.entries[0])
-        .execute(&pool)
-        .await
-        .unwrap();
-    let run = open(&f, &p.1).await;
+    wordlists_support::next::review(&pool, f.entries[0], true).await;
+    // Approval has a new generation; a fresh plan can use the reinstated source.
+    assert_eq!(
+        call(&f, "POST", &path, learning_tasks_support::start_body(None))
+            .await
+            .0,
+        409
+    );
+    let mut fresh_input = preview(&f);
+    fresh_input["task_type"] = json!("longterm");
+    fresh_input["daily_question_count"] = Value::Null;
+    let fresh_preview = call(
+        &f,
+        "POST",
+        "/api/v1/me/learning-plans/preview",
+        fresh_input.clone(),
+    )
+    .await;
+    fresh_input["preview_fingerprint"] = fresh_preview.1["preview_fingerprint"].clone();
+    fresh_input["name"] = json!("重新审核后");
+    fresh_input["idempotency_key"] = json!(Uuid::now_v7());
+    let (code, fresh) = call(&f, "POST", "/api/v1/me/learning-plans", fresh_input).await;
+    assert_eq!(code, 200, "{fresh}");
+    let run = open(&f, &fresh).await;
     let qs = questions(&f, &run).await;
     assert_eq!(qs["items"].as_array().unwrap().len(), 2);
     assert!(qs["items"].as_array().unwrap().iter().all(|q| {
@@ -1298,14 +1500,23 @@ async fn seed_corpus(
     prefix: &str,
     definition: &str,
 ) -> Vec<Uuid> {
-    let (mut content,admin):(Value,Uuid)=sqlx::query_as("SELECT p.snapshot,e.created_by_admin_id FROM lexicon.entries e JOIN lexicon.entry_publications p ON p.id=e.current_publication_id WHERE e.id=$1").bind(template).fetch_one(pool).await.unwrap();
-    content["forms"]["pos"][0]["forms"] = json!([content["forms"]["pos"][0]["forms"][0].clone()]);
-    let mut group = content["forms"]["pos"][0]["form_groups"][0].clone();
-    group["members"] = json!([group["members"][0].clone()]);
-    content["forms"]["pos"][0]["form_groups"] = json!([group]);
-    content["meanings"]["pos"][0]["senses"] =
-        json!([content["meanings"]["pos"][0]["senses"][0].clone()]);
-    content["meanings"]["pos"][0]["senses"][0]["definitions"][0]["content"]["text"] =
+    let (mut native,mut reviewed,admin):(Value,Value,Uuid)=sqlx::query_as("SELECT p.snapshot,r.snapshot,e.owner_id FROM lexicon_next.dictionary_publications p JOIN learning_source.reviewed_publications r ON r.id=p.publication_id JOIN lexicon_next.entries e ON e.id=p.entry_id WHERE e.id=$1").bind(template).fetch_one(pool).await.unwrap();
+    for (doc, pointer) in [
+        (&mut native, "/draft/form_editor"),
+        (&mut reviewed, "/forms"),
+    ] {
+        let forms = doc.pointer_mut(pointer).unwrap();
+        forms["pos"][0]["forms"].as_array_mut().unwrap().truncate(1);
+        forms["pos"][0]["form_groups"][0]["members"]
+            .as_array_mut()
+            .unwrap()
+            .truncate(1);
+        if let Some(c) = forms.get_mut("contents").and_then(Value::as_array_mut) {
+            c.truncate(1);
+        }
+    }
+    native["draft"]["senses"][0]["definitions"][0]["text"] = json!(definition);
+    reviewed["meanings"]["pos"][0]["senses"][0]["definitions"][0]["content"]["text"] =
         json!(definition);
     let ids: Vec<_> = (0..count)
         .map(|i| Uuid::from_u128(entry_base + i as u128))
@@ -1315,22 +1526,10 @@ async fn seed_corpus(
         .collect();
     for (offset, chunk) in ids.chunks(250).enumerate() {
         let begin = offset * 250;
-        let mut entries = sqlx::QueryBuilder::new(
-            "INSERT INTO lexicon.entries(id,content_schema_version,language,kind,detection_snapshot,created_by_admin_id,updated_by_admin_id) ",
-        );
-        entries.push_values(chunk, |mut b, id| {
-            b.push_bind(*id)
-                .push("3")
-                .push("'en'")
-                .push("'word'")
-                .push("'{}'")
-                .push_bind(admin)
-                .push_bind(admin);
-        });
-        entries.build().execute(pool).await.unwrap();
         let mut rows = Vec::new();
         for (j, id) in chunk.iter().enumerate() {
-            let mut c = content.clone();
+            let mut c = reviewed.clone();
+            let mut raw = native.clone();
             let number = begin + j;
             let word = if prefix == "target" {
                 // Spread targets over 676 prefixes rather than measuring a single hot prefix.
@@ -1348,23 +1547,29 @@ async fn seed_corpus(
                 c["forms"]["pos"][0]["forms"][0]["regional_variants"][side]["spelling"] =
                     json!(word);
             }
-            rows.push((pubs[begin + j], *id, c));
+            raw["draft"]["headword"] = json!(word);
+            for side in ["uk", "us"] {
+                raw["draft"]["form_editor"]["contents"][0]["regional_variants"][side]["spelling"] =
+                    json!(word);
+            }
+            rows.push(json!({"id":id,"pub":pubs[begin+j],"word":word,"raw":raw,"doc":c}));
         }
-        let mut insert = sqlx::QueryBuilder::new(
-            "INSERT INTO lexicon.entry_publications(id,entry_id,publication_number,source_revision,content_schema_version,snapshot,snapshot_hash,published_by_admin_id) ",
-        );
-        insert.push_values(&rows, |mut b, (publication, id, c)| {
-            b.push_bind(*publication)
-                .push_bind(*id)
-                .push("1")
-                .push("2")
-                .push("3")
-                .push_bind(c.clone())
-                .push_bind(publication.as_bytes().to_vec())
-                .push_bind(admin);
-        });
-        insert.build().execute(pool).await.unwrap();
-        sqlx::query("UPDATE lexicon.entries e SET current_publication_id=x.publication FROM unnest($1::uuid[],$2::uuid[])x(id,publication) WHERE e.id=x.id").bind(chunk).bind(&pubs[begin..begin+chunk.len()]).execute(pool).await.unwrap();
+        let mut tx = pool.begin().await.unwrap();
+        for statement in [
+            "INSERT INTO lexicon_next.entries(id,kind,target_language,medium_locale,headword,owner_id,revision,lifecycle_revision,status) SELECT id,'word','en','zh-Hans',word,$2,1,1,'published' FROM fixture",
+            "INSERT INTO lexicon_next.draft_revisions(entry_id,revision,actor_id,document) SELECT id,1,$2,raw->'draft' FROM fixture",
+            "INSERT INTO lexicon_next.publications(id,entry_id,revision,lifecycle_revision,published_by_admin_id,snapshot) SELECT pub,id,1,1,$2,raw FROM fixture",
+            "INSERT INTO learning_source.identities(id,next_id) SELECT id,id FROM fixture",
+            "INSERT INTO learning_source.reviewed_publications(id,entry_id,snapshot) SELECT pub,id,doc FROM fixture",
+            "INSERT INTO learning_source.reviews(entry_id,publication_id,lifecycle_revision,approved,actor_id) SELECT id,pub,1,true,$2 FROM fixture",
+            "INSERT INTO learning_source.next_surfaces(publication_id,surface) SELECT pub,word FROM fixture",
+            "INSERT INTO learning_source.next_choice_candidates(publication_id,entry_id,pos_id,sense_id,definition_id,form_id,answer_profile,level,part_of_speech,spelling,definition,accepted_keys,definition_keys)
+             SELECT f.pub,f.id,(f.doc#>>'{forms,pos,0,pos_id}')::uuid,(f.doc#>>'{meanings,pos,0,senses,0,id}')::uuid,(f.doc#>>'{meanings,pos,0,senses,0,definitions,0,id}')::uuid,(f.doc#>>'{forms,pos,0,forms,0,id}')::uuid,profile,'A1','noun',f.word,f.doc#>>'{meanings,pos,0,senses,0,definitions,0,content,text}',ARRAY[f.word],ARRAY[f.doc#>>'{meanings,pos,0,senses,0,definitions,0,content,text}'] FROM fixture f CROSS JOIN unnest(ARRAY['BrE','AmE']) profile"
+        ]{
+            let query=format!("WITH fixture AS (SELECT x.* FROM jsonb_to_recordset($1) x(id uuid,pub uuid,word text,raw jsonb,doc jsonb) WHERE $2::uuid IS NOT NULL) {statement}");
+            sqlx::query(sqlx::AssertSqlSafe(query)).bind(sqlx::types::Json(&rows)).bind(admin).execute(&mut *tx).await.unwrap();
+        }
+        tx.commit().await.unwrap();
         let dataset: i64 =
             sqlx::query_scalar("SELECT id FROM dictionary.datasets WHERE status='active'")
                 .fetch_one(pool)
@@ -1373,8 +1578,8 @@ async fn seed_corpus(
         let mut insert = sqlx::QueryBuilder::new(
             "INSERT INTO dictionary.entry_contents(dataset_id,source_key,normalized_term,pos,senses,source_locator) ",
         );
-        insert.push_values(&rows,|mut b,(_,_,c)|{
-            let word=c["presentation"]["label"].as_str().unwrap();
+        insert.push_values(&rows,|mut b,row|{
+            let word=row["word"].as_str().unwrap();
             let gloss=if definition=="目标" {"synthetic target meaning"} else {"synthetic alternative meaning"};
             b.push_bind(dataset).push_bind(word).push_bind(word).push("'noun'").push_bind(json!([{"glosses":[gloss],"hypernyms":[{"word":if prefix=="lookalike" {"fruit"}else{"fixture domain"}}],"synonyms":if prefix=="lookalike"{json!([{"word":"apple"}])}else{json!([])},"translations":[{"code":"zh","word":definition}]}])).push("'owned-scale-fixture'");
         });
@@ -1471,15 +1676,7 @@ async fn semantic_relation_beats_spelling_only_neighbour_and_missing_evidence_do
     pool: PgPool,
 ) {
     let f = fixture(&pool).await;
-    let airport = wordlists_support::full_entry(&pool, "airport").await;
-    let mut snapshot:Value=sqlx::query_scalar("SELECT p.snapshot FROM lexicon.entries e JOIN lexicon.entry_publications p ON p.id=e.current_publication_id WHERE e.id=$1").bind(airport).fetch_one(&pool).await.unwrap();
-    for side in ["uk", "us"] {
-        snapshot["forms"]["pos"][0]["forms"][1]["regional_variants"][side]["spelling"] =
-            json!("airport");
-    }
-    snapshot["meanings"]["pos"][0]["senses"][0]["definitions"][0]["content"]["text"] =
-        json!("机场");
-    sqlx::query("UPDATE lexicon.entry_publications SET snapshot=$2 WHERE id=(SELECT current_publication_id FROM lexicon.entries WHERE id=$1)").bind(airport).bind(snapshot).execute(&pool).await.unwrap();
+    wordlists_support::next::reviewed_entry(&pool, "airport", &["机场"]).await;
     sqlx::query("INSERT INTO dictionary.entry_contents(dataset_id,source_key,normalized_term,pos,senses,source_locator) SELECT id,'airport','airport','noun',$1,'owned-fixture' FROM dictionary.datasets WHERE status='active'").bind(json!([{"glosses":["aircraft landing facility"],"hypernyms":[{"word":"transport facility"}],"translations":[{"code":"zh","word":"机场"}]}])).execute(&pool).await.unwrap();
     assert_eq!(
         sqlx::query_scalar::<_, i64>(
@@ -1663,15 +1860,14 @@ async fn adjective_pos_and_explicit_antonym_evidence_are_used_without_spelling_s
         ("calm", "平静的", "without strong agitation"),
         ("angry", "愤怒的", "feeling strong displeasure"),
     ] {
-        let id = wordlists_support::full_entry(&pool, word).await;
-        let mut value:Value=sqlx::query_scalar("SELECT p.snapshot FROM lexicon.entries e JOIN lexicon.entry_publications p ON p.id=e.current_publication_id WHERE e.id=$1").bind(id).fetch_one(&pool).await.unwrap();
-        value["forms"]["pos"][0]["pos"] = json!("adjective");
-        for side in ["uk", "us"] {
-            value["forms"]["pos"][0]["forms"][1]["regional_variants"][side]["spelling"] =
-                json!(word);
-        }
-        value["meanings"]["pos"][0]["senses"][0]["definitions"][0]["content"]["text"] = json!(zh);
-        sqlx::query("UPDATE lexicon.entry_publications SET snapshot=$2 WHERE id=(SELECT current_publication_id FROM lexicon.entries WHERE id=$1)").bind(id).bind(value).execute(&pool).await.unwrap();
+        let id = wordlists_support::next::reviewed_entry(&pool, word, &[zh]).await;
+        let sub:String=sqlx::query_scalar("SELECT s.code FROM catalog.sub_parts_of_speech s JOIN catalog.parts_of_speech p ON p.id=s.part_of_speech_id WHERE p.code='adjective' ORDER BY s.code LIMIT 1").fetch_one(&pool).await.unwrap();
+        wordlists_support::next::republish(&pool, id, |d| {
+            d["senses"][0]["part_of_speech"] = json!("adjective");
+            d["senses"][0]["sub_pos"] = json!(sub);
+            d["form_editor"]["pos"][0]["pos"] = json!("adjective")
+        })
+        .await;
         let senses = json!([{"glosses":[gloss],"hypernyms":[{"word":"emotion"}],"translations":[{"code":"zh","word":zh}],"antonyms":if word=="happy"{json!([{"word":"sad"}])}else{json!([])}}]);
         sqlx::query("INSERT INTO dictionary.entry_contents(dataset_id,source_key,normalized_term,pos,senses,source_locator) VALUES($1,$2,$2,'adj',$3,'owned-fixture')").bind(dataset).bind(word).bind(senses).execute(&pool).await.unwrap();
         ids.push(id);
@@ -1907,6 +2103,68 @@ async fn mastery_choice_confirmation_is_cross_day_and_snapshots_restore(pool: Pg
     assert!(err.is_err());
 }
 
+async fn assert_no_historical_retry(pool: PgPool, choice: bool) {
+    let mut f = fixture(&pool).await;
+    let entries = f.entries.clone();
+    fixture_list(&mut f, &entries).await;
+    let plan = mastery_plan(&f, "longterm", choice, 20).await;
+    let run = open(&f, &plan).await;
+    assert_eq!(
+        run["target_count"], 4,
+        "three other questions remain and the retry budget is open"
+    );
+    let page = questions(&f, &run).await;
+    let question = &page["items"][0];
+    let id: Uuid = serde_json::from_value(question["id"].clone()).unwrap();
+    let wrong = if choice {
+        historical_distractor(&pool, id).await;
+        let correct: String = sqlx::query_scalar("SELECT answer_snapshot#>>'{choice,correct_option_id}' FROM learning_questions WHERE id=$1").bind(id).fetch_one(&pool).await.unwrap();
+        question["options"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|o| o["option_id"].as_str().unwrap())
+            .find(|option| *option != correct)
+            .unwrap()
+    } else {
+        let original = sqlx::query_scalar("SELECT entry_id FROM learning_questions WHERE id=$1")
+            .bind(id)
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+        wordlists_support::historical_run_entry(&pool, f.list, original, "historical").await;
+        "wrong"
+    };
+    let (status, answer) = call(
+        &f,
+        "POST",
+        &learning_tasks_support::answer_path(&run),
+        learning_tasks_support::answer_body(question, wrong),
+    )
+    .await;
+    assert_eq!(status, 200, "{answer}");
+    assert_eq!(answer["is_correct"], false);
+    assert_eq!(answer["question"]["answered"], true);
+    let retries: i64 =
+        sqlx::query_scalar("SELECT count(*) FROM learning_questions WHERE retry_of=$1")
+            .bind(id)
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+    assert_eq!(retries, 0);
+    assert_eq!(answer["run"]["target_count"], 4);
+}
+
+#[sqlx::test]
+async fn mastery_retry_rejects_historical_target(pool: PgPool) {
+    assert_no_historical_retry(pool, false).await;
+}
+
+#[sqlx::test]
+async fn mastery_retry_rejects_historical_distractor(pool: PgPool) {
+    assert_no_historical_retry(pool, true).await;
+}
+
 #[sqlx::test]
 async fn mastery_retry_order_idempotency_and_hidden_answer_contract(pool: PgPool) {
     let mut f = fixture(&pool).await;
@@ -1940,7 +2198,7 @@ async fn mastery_retry_order_idempotency_and_hidden_answer_contract(pool: PgPool
     assert_ne!(retry["options"], first["options"]);
     assert_eq!(after, questions(&f, &r).await);
     // Archiving a pending source must not permit shortening the required gap.
-    sqlx::query("UPDATE lexicon.entries SET archived_at=clock_timestamp() WHERE id=$1")
+    sqlx::query("UPDATE lexicon_next.entries SET status='archived',lifecycle_revision=lifecycle_revision+1 WHERE id=$1")
         .bind(f.entries[1])
         .execute(&pool)
         .await
@@ -2076,7 +2334,7 @@ async fn mastery_invalidated_source_does_not_recover_an_unusable_active_run(pool
     fixture_list(&mut f, &ids).await;
     let p = mastery_plan(&f, "longterm", false, 20).await;
     let first = open(&f, &p).await;
-    sqlx::query("UPDATE lexicon.entries SET archived_at=clock_timestamp() WHERE id=$1")
+    sqlx::query("UPDATE lexicon_next.entries SET status='archived',lifecycle_revision=lifecycle_revision+1 WHERE id=$1")
         .bind(ids[0])
         .execute(&pool)
         .await
@@ -2102,14 +2360,7 @@ async fn mastery_invalidated_source_does_not_recover_an_unusable_active_run(pool
 }
 
 async fn republish_same_fixture(pool: &PgPool, entry: Uuid) {
-    let publication = Uuid::now_v7();
-    sqlx::query("INSERT INTO lexicon.entry_publications(id,entry_id,publication_number,source_revision,content_schema_version,snapshot,snapshot_hash,published_by_admin_id) SELECT $2,entry_id,publication_number+1,source_revision+1,content_schema_version,snapshot,$3,published_by_admin_id FROM lexicon.entry_publications WHERE id=(SELECT current_publication_id FROM lexicon.entries WHERE id=$1)").bind(entry).bind(publication).bind(publication.as_bytes().to_vec()).execute(pool).await.unwrap();
-    sqlx::query("UPDATE lexicon.entries SET current_publication_id=$2 WHERE id=$1")
-        .bind(entry)
-        .bind(publication)
-        .execute(pool)
-        .await
-        .unwrap();
+    wordlists_support::next::republish(pool, entry, |_| {}).await;
 }
 #[sqlx::test]
 async fn mastery_refresh_sources_rebinds_republished_choices_without_losing_progress(pool: PgPool) {
@@ -2243,14 +2494,7 @@ async fn preview_source_refresh(f: &Fixture, p: &Value) -> Value {
     r.1
 }
 async fn extra_fruit_fixture(pool: &PgPool) {
-    let id = wordlists_support::full_entry(pool, "peach").await;
-    let mut value:Value=sqlx::query_scalar("SELECT snapshot FROM lexicon.entry_publications WHERE id=(SELECT current_publication_id FROM lexicon.entries WHERE id=$1)").bind(id).fetch_one(pool).await.unwrap();
-    for side in ["uk", "us"] {
-        value["forms"]["pos"][0]["forms"][1]["regional_variants"][side]["spelling"] =
-            json!("peach");
-    }
-    value["meanings"]["pos"][0]["senses"][0]["definitions"][0]["content"]["text"] = json!("桃子");
-    sqlx::query("UPDATE lexicon.entry_publications SET snapshot=$2 WHERE id=(SELECT current_publication_id FROM lexicon.entries WHERE id=$1)").bind(id).bind(value).execute(pool).await.unwrap();
+    wordlists_support::next::reviewed_entry(pool, "peach", &["桃子"]).await;
     sqlx::query("INSERT INTO dictionary.entry_contents(dataset_id,source_key,normalized_term,pos,senses,source_locator) SELECT id,'peach','peach','noun',$1,'owned-fixture' FROM dictionary.datasets WHERE status='active'").bind(json!([{"glosses":["pink stone summer fruit"],"hypernyms":[{"word":"fruit"}],"translations":[{"code":"zh","word":"桃子"}]}])).execute(pool).await.unwrap();
 }
 #[sqlx::test]
@@ -2308,7 +2552,7 @@ async fn mastery_refresh_sources_restores_current_public_membership_but_never_re
         .await
         .unwrap();
     extra_fruit_fixture(&pool).await;
-    sqlx::query("UPDATE lexicon.entries SET archived_at=clock_timestamp() WHERE id=$1")
+    sqlx::query("UPDATE lexicon_next.entries SET status='archived',lifecycle_revision=lifecycle_revision+1 WHERE id=$1")
         .bind(f.entries[3])
         .execute(&pool)
         .await
@@ -2368,19 +2612,34 @@ async fn mastery_refresh_sources_resets_only_changed_content_and_rejects_stale_c
     .await;
     assert_eq!(first.0, 200, "{}", first.1);
     sqlx::query("UPDATE learning_cycle_units SET practice_success_days=2,practice_interval_step=3,practice_next_day=practice_next_day+13 WHERE covered_answer_id=$1").bind(Uuid::parse_str(first.1["answer_id"].as_str().unwrap()).unwrap()).execute(&pool).await.unwrap();
-    sqlx::query("UPDATE lexicon.entry_publications SET snapshot=jsonb_set(snapshot,'{meanings,pos,0,senses,0,definitions,0,content,text}',to_jsonb('苹果的新释义'::text)) WHERE id=(SELECT current_publication_id FROM lexicon.entries WHERE id=$1)").bind(f.entries[0]).execute(&pool).await.unwrap();
-    let before = preview_source_refresh(&f, &p).await;
-    assert_eq!(before["source_refresh"]["changed_content_count"], 1);
     let another = &qs["items"][1];
-    let another_answer: String = sqlx::query_scalar(
+    let answer: String = sqlx::query_scalar(
         "SELECT answer_snapshot->'answers'->>0 FROM learning_questions WHERE id=$1",
     )
     .bind(Uuid::parse_str(another["id"].as_str().unwrap()).unwrap())
     .fetch_one(&pool)
     .await
     .unwrap();
-    let answered=call(&f,"POST",&path,json!({"idempotency_key":Uuid::now_v7(),"question_id":another["id"],"answer":another_answer})).await;
+    let answered = call(
+        &f,
+        "POST",
+        &path,
+        json!({"idempotency_key":Uuid::now_v7(),"question_id":another["id"],"answer":answer}),
+    )
+    .await;
     assert_eq!(answered.0, 200, "{}", answered.1);
+    wordlists_support::next::republish(&pool, f.entries[0], |d| {
+        d["senses"][0]["definitions"][0]["text"] = json!("苹果的新释义")
+    })
+    .await;
+    let before = preview_source_refresh(&f, &p).await;
+    assert_eq!(before["source_refresh"]["changed_content_count"], 1);
+    // A real republish invalidates the old live run. A later publication also
+    // invalidates the preview without changing the already-recorded answer.
+    wordlists_support::next::republish(&pool, f.entries[0], |draft| {
+        draft["senses"][0]["definitions"][0]["text"] = json!("苹果的最终释义")
+    })
+    .await;
     let stale = call(
         &f,
         "POST",
@@ -2417,7 +2676,7 @@ async fn mastery_refresh_sources_resets_only_changed_content_and_rejects_stale_c
     assert_eq!(unchanged, 1);
     let next = open(&f, &p).await;
     let page = questions(&f, &next).await;
-    assert_eq!(page["items"][0]["prompt"]["definition"], "苹果的新释义");
+    assert_eq!(page["items"][0]["prompt"]["definition"], "苹果的最终释义");
     let old_prompt: String = sqlx::query_scalar(
         "SELECT prompt_snapshot->>'definition' FROM learning_questions WHERE id=$1",
     )
@@ -2550,11 +2809,9 @@ async fn refreshing_legacy_mastery_choices_to_spelling_updates_capability_guard(
     let p = mastery_plan(&f, "longterm", true, 20).await;
     sqlx::query("UPDATE learning_cycles SET generation_version='choice_algorithm_v1',grading_version='choice_id_v1' WHERE task_id=$1")
         .bind(Uuid::parse_str(p["task"]["id"].as_str().unwrap()).unwrap()).execute(&pool).await.unwrap();
-    sqlx::query("UPDATE lexicon.entries SET teaching_eligible=false WHERE id=ANY($1)")
-        .bind(&f.entries[1..])
-        .execute(&pool)
-        .await
-        .unwrap();
+    for entry in &f.entries[1..] {
+        wordlists_support::next::review(&pool, *entry, false).await;
+    }
     let preview = preview_source_refresh(&f, &p).await;
     assert_eq!(preview["source_refresh"]["refreshed_count"], 1);
     let result = call(
@@ -2594,16 +2851,7 @@ async fn direct_practice_scope_is_stable_when_choice_availability_reorders_targe
     const CAPS: &str =
         "choice-v1,mastery-v1,wordlist-spelling-v1,strict-choice-v1,practice-config-v1";
     let f = fixture(&pool).await;
-    let cloud = wordlists_support::full_entry(&pool, "cloud").await;
-    let mut snapshot: Value = sqlx::query_scalar("SELECT p.snapshot FROM lexicon.entries e JOIN lexicon.entry_publications p ON p.id=e.current_publication_id WHERE e.id=$1")
-        .bind(cloud).fetch_one(&pool).await.unwrap();
-    snapshot["meanings"]["pos"][0]["senses"]
-        .as_array_mut()
-        .unwrap()
-        .truncate(1);
-    snapshot["meanings"]["pos"][0]["senses"][0]["definitions"][0]["content"]["text"] = json!("云");
-    sqlx::query("UPDATE lexicon.entry_publications SET snapshot=$2 WHERE id=(SELECT current_publication_id FROM lexicon.entries WHERE id=$1)")
-        .bind(cloud).bind(snapshot).execute(&pool).await.unwrap();
+    let cloud = wordlists_support::next::reviewed_entry(&pool, "cloud", &["云"]).await;
     let list = call_with_capabilities(&f, "POST", "/api/v1/me/wordlists", json!({
         "idempotency_key":Uuid::now_v7(),"name":"先拼写后单选的词表",
         "items":[{"entry_id":cloud,"private_note":""},{"entry_id":f.entries[0],"private_note":""}]
@@ -2632,7 +2880,7 @@ async fn direct_practice_scope_is_stable_when_choice_availability_reorders_targe
     let choice_units: i64 = sqlx::query_scalar("SELECT count(*) FROM learning_cycle_units u JOIN learning_cycles c ON c.id=u.cycle_id WHERE c.task_id=$1 AND u.answer_snapshot ? 'choice'")
         .bind(task).fetch_one(&pool).await.unwrap();
     assert_eq!(choice_units, 1);
-    sqlx::query("UPDATE lexicon.entries SET archived_at=clock_timestamp() WHERE id=$1")
+    sqlx::query("UPDATE lexicon_next.entries SET status='archived',lifecycle_revision=lifecycle_revision+1 WHERE id=$1")
         .bind(f.entries[1])
         .execute(&pool)
         .await
@@ -2693,11 +2941,7 @@ async fn mixed_open_fallback_records_eligible_spelling_memory_only(pool: PgPool)
     let choice_units: i64 = sqlx::query_scalar("SELECT count(*) FROM learning_cycle_units u JOIN learning_cycles c ON c.id=u.cycle_id WHERE c.task_id=$1 AND u.answer_snapshot ? 'choice'")
         .bind(task).fetch_one(&pool).await.unwrap();
     assert_eq!(choice_units, 1);
-    sqlx::query("UPDATE lexicon.entries SET teaching_eligible=false WHERE id=$1")
-        .bind(f.entries[1])
-        .execute(&pool)
-        .await
-        .unwrap();
+    wordlists_support::next::review(&pool, f.entries[1], false).await;
     let opened = call_with_capabilities(
         &f,
         "POST",

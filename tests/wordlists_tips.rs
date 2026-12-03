@@ -6,7 +6,9 @@ use serde_json::{Value, json};
 use sqlx::PgPool;
 use tsz_rust::{auth::extract::AuthUser, state::AppState};
 use uuid::Uuid;
+use wordlists_support::next::entry;
 use wordlists_support::*;
+
 fn intent(amount: &str) -> Value {
     json!({"event_id":Uuid::now_v7(),"idempotency_key":Uuid::now_v7(),"amount":amount})
 }
@@ -24,7 +26,11 @@ async fn publish_list(pool: &PgPool, state: &AppState, auth: &AuthUser, entry: U
     )
     .await;
     assert_eq!(created.0, StatusCode::OK, "{}", created.1);
-    let id = created.1["id"].as_str().unwrap();
+    let id = serde_json::from_value(created.1["id"].clone()).unwrap();
+    approve_list(pool, state, auth, id).await;
+    id
+}
+async fn approve_list(pool: &PgPool, state: &AppState, auth: &AuthUser, id: Uuid) {
     let pending = call(
         state,
         auth,
@@ -44,7 +50,6 @@ async fn publish_list(pool: &PgPool, state: &AppState, auth: &AuthUser, entry: U
     )
     .await;
     assert_eq!(result.0, StatusCode::OK, "{}", result.1);
-    id.parse().unwrap()
 }
 async fn balance(pool: &PgPool, user: Uuid) -> i64 {
     sqlx::query_scalar("SELECT COALESCE((SELECT balance FROM coin_wallets WHERE owner_type='user' AND owner_id=$1),0)").bind(user).fetch_one(pool).await.unwrap()
@@ -758,8 +763,9 @@ async fn insufficient_balance_and_like_failure_leave_no_partial_tip(pool: PgPool
 async fn publication_updates_allow_tips_but_archive_restore_requires_new_review(pool: PgPool) {
     let (state, author) = setup_bound(&pool).await;
     let (_, payer) = setup_bound(&pool).await;
-    let e = entry(&pool, "version one").await;
-    let id = publish_list(&pool, &state, &author, e).await;
+    let e = wordlists_support::entry(&pool, "version one").await;
+    let id = historical_list(&pool, author.subject, &[e]).await;
+    approve_list(&pool, &state, &author, id).await;
     fund(&pool, &payer, 100).await;
     let path = format!("/api/v1/wordlists/{id}/tips");
     publish(&pool, e, admin(&pool).await, "version two", 2).await;
