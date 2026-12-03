@@ -470,11 +470,16 @@ impl SourceAccess {
             .iter()
             .filter(|(list, _)| !self.grace.contains_key(list))
             .filter_map(|(list, entry)| {
-                self.lists.get(list).zip(self.entries.get(entry)).map(
-                    |((revision, generation), publication)| {
+                self.lists
+                    .get(list)
+                    .zip(
+                        self.entries
+                            .get(entry)
+                            .filter(|p| p.is_next && p.teaching_eligible),
+                    )
+                    .map(|((revision, generation), publication)| {
                         (list, entry, revision, generation, publication)
-                    },
-                )
+                    })
             })
             .map(|(l, e, r, generation, publication)| {
                 Ok(LearningSource {

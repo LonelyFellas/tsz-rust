@@ -46,6 +46,7 @@ async fn mixed_custom_questions_are_included_in_platform_archive_impact(pool: Pg
             .iter()
             .all(|q| q["content_available"] == true)
     );
+    let entry = crate::wordlists_support::historical_run_entry(&pool, list, entry, "apple").await;
     let actor = admin(&pool).await;
     let path = "/api/v1/admin/lexicon/entries/archive-impact";
     let body = json!({"entries":[{"id":entry,"base_revision":1,"base_lifecycle_revision":1}]});
@@ -259,30 +260,14 @@ async fn custom_content_edits_hide_old_questions_and_block_stale_answers(pool: P
 #[sqlx::test]
 async fn zh_to_en_plans_never_use_english_definitions_as_prompts(pool: PgPool) {
     let (state, auth, list) = fixture(&pool, 1).await;
-    let (publication, mut snapshot): (Uuid, Value) = sqlx::query_as(
-        "SELECT p.id,p.snapshot FROM wordlist_items i JOIN lexicon.entries e ON e.id=i.entry_id JOIN lexicon.entry_publications p ON p.id=e.current_publication_id WHERE i.wordlist_id=$1",
-    )
-    .bind(list)
-    .fetch_one(&pool)
-    .await
-    .unwrap();
-    let mut chinese = snapshot["meanings"]["pos"][0]["senses"][0]["definitions"][0].clone();
-    chinese["level"] = json!("C2");
-    chinese["content"]["text"] = json!("苹果");
-    let mut english = chinese.clone();
-    english["id"] = json!(Uuid::now_v7());
-    english.as_object_mut().unwrap().remove("content_id");
-    english["definition_mode"] = json!("en_definition");
-    english["level"] = json!("A1");
-    english["content"] = json!({"mode":"unified","common":{"id":Uuid::now_v7(),"origin":"manual","value":{"version":1,"text":"a round fruit","spans":[],"liaisons":[]}}});
-    snapshot["meanings"]["pos"][0]["senses"][0]["definitions"] = json!([english.clone()]);
-    let _: tsz_rust::lexicon::dto::AdminWordV3 = serde_json::from_value(snapshot.clone()).unwrap();
-    sqlx::query("UPDATE lexicon.entry_publications SET snapshot=$2 WHERE id=$1")
-        .bind(publication)
-        .bind(&snapshot)
-        .execute(&pool)
-        .await
-        .unwrap();
+    let entry = list_entry(&pool, list).await;
+    crate::wordlists_support::next::republish(&pool, entry, |draft| {
+        draft["senses"][0]["definitions"]
+            .as_array_mut()
+            .unwrap()
+            .retain(|row| row["locale"] == "en");
+    })
+    .await;
     for count in [Some(2), None] {
         let preview = call(
             &state,
@@ -321,13 +306,11 @@ async fn zh_to_en_plans_never_use_english_definitions_as_prompts(pool: PgPool) {
             mixed.reasons
         );
     }
-    snapshot["meanings"]["pos"][0]["senses"][0]["definitions"] = json!([english, chinese]);
-    sqlx::query("UPDATE lexicon.entry_publications SET snapshot=$2 WHERE id=$1")
-        .bind(publication)
-        .bind(snapshot)
-        .execute(&pool)
-        .await
-        .unwrap();
+    crate::wordlists_support::next::republish(&pool, entry, |draft| {
+        draft["senses"][0]["definitions"].as_array_mut().unwrap().push(json!({
+            "id":Uuid::now_v7(),"locale":"zh-Hans","style":"definition","text":"苹果","level":"C2","grammar_unbound":true
+        }));
+    }).await;
     for count in [Some(2), None] {
         let (plan, _) = create_plan(&state, &auth, list, count).await;
         let run = open(&state, &auth, &plan).await;
@@ -348,8 +331,12 @@ async fn zh_to_en_plans_never_use_english_definitions_as_prompts(pool: PgPool) {
 #[sqlx::test]
 async fn level_and_context_do_not_exclude_private_wordlist_content(pool: PgPool) {
     let (state, auth, list) = fixture(&pool, 1).await;
-    sqlx::query("UPDATE lexicon.entry_publications SET snapshot=jsonb_set(jsonb_set(snapshot,'{meanings,pos,0,senses,0,depends_on_context}','true'),'{meanings,pos,0,senses,0,definitions,0,level}','\"C2\"') WHERE id=(SELECT e.current_publication_id FROM lexicon.entries e JOIN wordlist_items i ON i.entry_id=e.id WHERE i.wordlist_id=$1)")
-        .bind(list).execute(&pool).await.unwrap();
+    let entry = list_entry(&pool, list).await;
+    crate::wordlists_support::next::republish(&pool, entry, |draft| {
+        draft["senses"][0]["depends_on_context"] = json!(true);
+        draft["senses"][0]["definitions"][0]["level"] = json!("C2");
+    })
+    .await;
     let (plan, _) = create_plan(&state, &auth, list, None).await;
     assert_eq!(plan["current_cycle"]["total_count"], 1);
     let run = open(&state, &auth, &plan).await;
@@ -366,44 +353,45 @@ async fn level_and_context_do_not_exclude_private_wordlist_content(pool: PgPool)
     assert_eq!(answer.0, 200, "{}", answer.1);
     assert_eq!(answer.1["is_correct"], true);
 }
-async fn fixture(pool: &PgPool, count: usize) -> (AppState, AuthUser, Uuid) {
-    let (state, auth, list) = setup(pool).await;
-    let entry: Uuid =
-        sqlx::query_scalar("SELECT entry_id FROM wordlist_items WHERE wordlist_id=$1")
-            .bind(list)
-            .fetch_one(pool)
-            .await
-            .unwrap();
-    let publication: Uuid =
-        sqlx::query_scalar("SELECT current_publication_id FROM lexicon.entries WHERE id=$1")
-            .bind(entry)
-            .fetch_one(pool)
-            .await
-            .unwrap();
-    let mut snapshot: Value =
-        sqlx::query_scalar("SELECT snapshot FROM lexicon.entry_publications WHERE id=$1")
-            .bind(publication)
-            .fetch_one(pool)
-            .await
-            .unwrap();
-    let base = snapshot["meanings"]["pos"][0]["senses"][0].clone();
-    snapshot["meanings"]["pos"][0]["senses"] = json!(
-        (0..count)
-            .map(|i| {
-                let mut sense = base.clone();
-                sense["id"] = json!(Uuid::now_v7());
-                sense["definitions"][0]["id"] = json!(Uuid::now_v7());
-                sense["definitions"][0]["content"]["text"] = json!(format!("第{i}个中文释义"));
-                sense
-            })
-            .collect::<Vec<_>>()
-    );
-    sqlx::query("UPDATE lexicon.entry_publications SET snapshot=$2 WHERE id=$1")
-        .bind(publication)
-        .bind(snapshot)
-        .execute(pool)
+async fn list_entry(pool: &PgPool, list: Uuid) -> Uuid {
+    sqlx::query_scalar("SELECT entry_id FROM wordlist_items WHERE wordlist_id=$1")
+        .bind(list)
+        .fetch_one(pool)
         .await
-        .unwrap();
+        .unwrap()
+}
+
+async fn fixture(pool: &PgPool, count: usize) -> (AppState, AuthUser, Uuid) {
+    let (state, auth) = crate::account_deletion_support::setup_bound(pool).await;
+    sqlx::query(
+        "INSERT INTO student_profiles(user_id,cefr_level,english_variant) VALUES($1,'A1','BrE')",
+    )
+    .bind(auth.subject)
+    .execute(pool)
+    .await
+    .unwrap();
+    let glosses: Vec<_> = (0..count).map(|i| format!("第{i}个中文释义")).collect();
+    let texts: Vec<_> = glosses.iter().map(String::as_str).collect();
+    // Keep each authored word within the editor's node limit while creating the full plan.
+    let mut entries = Vec::new();
+    for (index, batch) in texts.chunks(100).enumerate() {
+        let headword = if index == 0 {
+            "apple".to_owned()
+        } else {
+            format!("orchard{index}")
+        };
+        entries.push(crate::wordlists_support::next::reviewed_entry(pool, &headword, batch).await);
+    }
+    let (status, created) = call(
+        &state,
+        &auth,
+        "POST",
+        "/api/v1/me/wordlists",
+        crate::wordlists_support::create_body(&entries),
+    )
+    .await;
+    assert_eq!(status, 200, "{created}");
+    let list = serde_json::from_value(created["id"].clone()).unwrap();
     (state, auth, list)
 }
 fn preview_body(list: Uuid, n: Option<i32>) -> Value {
@@ -694,7 +682,7 @@ async fn covered_source_loss_does_not_block_other_answers_and_pending_loss_keeps
     pool: PgPool,
 ) {
     let (state, auth, list) = fixture(&pool, 2).await;
-    let extra = crate::wordlists_support::full_entry(&pool, "banana").await;
+    let extra = crate::wordlists_support::next::full_entry(&pool, "banana").await;
     sqlx::query(
         "INSERT INTO wordlist_items(wordlist_id,item_id,entry_id,position) VALUES($1,$2,$2,1)",
     )
@@ -721,11 +709,7 @@ async fn covered_source_loss_does_not_block_other_answers_and_pending_loss_keeps
         .fetch_one(&pool)
         .await
         .unwrap();
-    sqlx::query("UPDATE lexicon.entries SET archived_at=clock_timestamp() WHERE id=$1")
-        .bind(entry)
-        .execute(&pool)
-        .await
-        .unwrap();
+    crate::wordlists_support::next::review(&pool, entry, false).await;
     let d = get(&state, &auth, &p).await;
     assert_eq!(d["current_cycle"]["total_count"], 4);
     assert_eq!(d["current_cycle"]["covered_count"], 1);
@@ -739,11 +723,7 @@ async fn covered_source_loss_does_not_block_other_answers_and_pending_loss_keeps
     let invisible = questions(&state, &auth, &r).await;
     assert_eq!(invisible["items"][0]["answered"], true);
     assert!(invisible["items"][0]["prompt"].is_null());
-    sqlx::query("UPDATE lexicon.entries SET archived_at=NULL WHERE id=$1")
-        .bind(entry)
-        .execute(&pool)
-        .await
-        .unwrap();
+    crate::wordlists_support::next::review(&pool, entry, true).await;
     assert_eq!(
         get(&state, &auth, &p).await["current_cycle"]["blocked_count"],
         1
@@ -791,7 +771,7 @@ async fn final_current_question_permission_check_rolls_back_answer_and_cycle(poo
     let (state, auth, list) = fixture(&pool, 1).await;
     let (p, _) = create_plan(&state, &auth, list, None).await;
     let r = open(&state, &auth, &p).await;
-    sqlx::raw_sql("CREATE FUNCTION test_revoke_answer() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN UPDATE lexicon.entries SET archived_at=clock_timestamp() WHERE id=(SELECT entry_id FROM learning_questions WHERE id=NEW.question_id); RETURN NEW; END $$; CREATE TRIGGER test_revoke_answer AFTER INSERT ON learning_answers FOR EACH ROW EXECUTE FUNCTION test_revoke_answer();").execute(&pool).await.unwrap();
+    sqlx::raw_sql("CREATE FUNCTION test_revoke_answer() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN UPDATE lexicon_next.entries SET status='archived', lifecycle_revision=lifecycle_revision+1 WHERE id=(SELECT entry_id FROM learning_questions WHERE id=NEW.question_id); RETURN NEW; END $$; CREATE TRIGGER test_revoke_answer AFTER INSERT ON learning_answers FOR EACH ROW EXECUTE FUNCTION test_revoke_answer();").execute(&pool).await.unwrap();
     let qs = questions(&state, &auth, &r).await;
     let a = call(
         &state,
@@ -1117,7 +1097,7 @@ async fn blocked_source_can_shorten_a_future_daily_batch_without_completing_the_
             .fetch_one(&timed)
             .await
             .unwrap();
-    let extra = crate::wordlists_support::full_entry(&timed, "banana").await;
+    let extra = crate::wordlists_support::next::full_entry(&timed, "banana").await;
     sqlx::query(
         "INSERT INTO wordlist_items(wordlist_id,item_id,entry_id,position) VALUES($1,$2,$2,1)",
     )
@@ -1129,11 +1109,7 @@ async fn blocked_source_can_shorten_a_future_daily_batch_without_completing_the_
     let (p, _) = create_plan(&state, &auth, list, Some(3)).await;
     let first = open(&state, &auth, &p).await;
     assert_eq!(first["target_count"], 3);
-    sqlx::query("UPDATE lexicon.entries SET archived_at=clock_timestamp() WHERE id=$1")
-        .bind(blocked_entry)
-        .execute(&timed)
-        .await
-        .unwrap();
+    crate::wordlists_support::next::review(&timed, blocked_entry, false).await;
     answer_n(&state, &auth, &first, 1).await;
     let d = get(&state, &auth, &p).await;
     assert_eq!(d["current_run"]["target_count"], 3);
@@ -1160,37 +1136,9 @@ async fn existing_plan_metadata_survives_a_large_source_append(pool: PgPool) {
     let (state, auth, list) = fixture(&pool, 2).await;
     let (p, _) = create_plan(&state, &auth, list, Some(1)).await;
     let legacy = create(&state, &auth, list, "longterm").await;
-    let entry: Uuid =
-        sqlx::query_scalar("SELECT entry_id FROM wordlist_items WHERE wordlist_id=$1")
-            .bind(list)
-            .fetch_one(&pool)
-            .await
-            .unwrap();
-    let metadata: Value =
-        sqlx::query_scalar("SELECT to_jsonb(e) FROM lexicon.entries e WHERE id=$1")
-            .bind(entry)
-            .fetch_one(&pool)
-            .await
-            .unwrap();
-    let mut tx = pool.begin().await.unwrap();
-    for i in 1..=1000 {
-        let id = Uuid::now_v7();
-        let mut row = metadata.clone();
-        row["id"] = json!(id);
-        row["current_publication_id"] = Value::Null;
-        row["draft_based_on_publication_id"] = Value::Null;
-        sqlx::query("INSERT INTO lexicon.entries SELECT * FROM jsonb_populate_record(NULL::lexicon.entries,$1)").bind(row).execute(&mut *tx).await.unwrap();
-        sqlx::query(
-            "INSERT INTO wordlist_items(wordlist_id,item_id,entry_id,position) VALUES($1,$2,$2,$3)",
-        )
-        .bind(list)
-        .bind(id)
-        .bind(i)
-        .execute(&mut *tx)
-        .await
-        .unwrap();
-    }
-    tx.commit().await.unwrap();
+    // A later append can make a saved source exceed the new-plan size limit.
+    sqlx::query("INSERT INTO wordlist_items(wordlist_id,item_id,custom_word,position) SELECT $1,gen_random_uuid(),jsonb_build_object('word','extra'||n::text,'definition','补充'),n FROM generate_series(1,1000) n")
+        .bind(list).execute(&pool).await.unwrap();
     let detail = get(&state, &auth, &p).await;
     assert_eq!(detail["current_cycle"]["total_count"], 2);
     assert_eq!(detail["sources"][0]["item_count"], 1001);
@@ -1261,7 +1209,7 @@ async fn cycle_candidate_lock_wait_cannot_cross_the_last_scheduled_day(pool: PgP
     let p = created.1;
     let run = open(&state, &auth, &p).await;
     answer_n(&state, &auth, &run, 2).await;
-    let extra = crate::wordlists_support::full_entry(&timed, "banana").await;
+    let extra = crate::wordlists_support::next::full_entry(&timed, "banana").await;
     sqlx::query(
         "INSERT INTO wordlist_items(wordlist_id,item_id,entry_id,position) VALUES($1,$2,$2,1)",
     )
@@ -1303,7 +1251,7 @@ async fn cycle_candidate_lock_wait_cannot_cross_the_last_scheduled_day(pool: PgP
             .fetch_one(&mut *blocker)
             .await
             .unwrap();
-        sqlx::query("SELECT id FROM lexicon.entries WHERE id=$1 FOR UPDATE")
+        sqlx::query("SELECT id FROM lexicon_next.entries WHERE id=$1 FOR UPDATE")
             .bind(extra)
             .execute(&mut *blocker)
             .await

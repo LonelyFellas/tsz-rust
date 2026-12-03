@@ -82,33 +82,6 @@ pub(crate) async fn lock_entries_in(
     Ok(rows.len())
 }
 
-pub(crate) async fn read_current_in(
-    tx: &mut Transaction<'_, Postgres>,
-    entry_ids: &[Uuid],
-) -> Result<HashMap<Uuid, CurrentPublication>, AppError> {
-    lock_entries_in(tx, entry_ids).await?;
-    let rows: Vec<(Uuid, Uuid, i64, serde_json::Value,bool)> = sqlx::query_as("SELECT e.id,p.id,e.wordlist_archive_generation,p.snapshot,e.teaching_eligible FROM lexicon.entries e JOIN lexicon.entry_publications p ON p.id=e.current_publication_id AND p.entry_id=e.id WHERE e.id=ANY($1) AND e.archived_at IS NULL AND p.content_schema_version=3")
-        .bind(entry_ids).fetch_all(&mut **tx).await.map_err(AppError::internal)?;
-    Ok(rows
-        .into_iter()
-        .map(
-            |(entry_id, publication_id, archive_generation, snapshot, teaching_eligible)| {
-                (
-                    entry_id,
-                    CurrentPublication {
-                        entry_id,
-                        publication_id,
-                        archive_generation,
-                        snapshot,
-                        is_next: false,
-                        teaching_eligible,
-                    },
-                )
-            },
-        )
-        .collect())
-}
-
 /// Lock native rows in the same order as both source writers. A UNION view cannot take row locks.
 pub(crate) async fn lock_learning_entries(
     tx: &mut Transaction<'_, Postgres>,

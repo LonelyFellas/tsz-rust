@@ -31,7 +31,7 @@ pub async fn candidates(
     let publications = published::read_learning_in(tx, ids).await?;
     let mut allowed: Vec<_> = publications
         .values()
-        .filter(|p| p.teaching_eligible)
+        .filter(|p| p.is_next && p.teaching_eligible)
         .collect();
     allowed.sort_unstable_by_key(|p| p.entry_id);
     let mut result = vec![];

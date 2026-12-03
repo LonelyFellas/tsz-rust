@@ -215,132 +215,54 @@ async fn validate_target(
     sentence_id: Uuid,
     target: &NextSentenceTarget,
 ) -> Result<(), AppError> {
-    let (source, entry, publication, pos, sense, base_form, form, variant) = match target {
+    let (source, entry, nodes) = match target {
         NextSentenceTarget::Linked {
             target_source,
             target_entry_id,
-            target_publication_id,
             target_pos_id,
+            target_sense_id,
             target_base_form_id,
             target_form_id,
             target_variant_id,
-            target_sense_id,
             ..
         } => (
             target_source.as_ref(),
-            Some(*target_entry_id),
-            *target_publication_id,
-            Some(*target_pos_id),
-            Some(*target_sense_id),
-            Some(*target_base_form_id),
-            Some(*target_form_id),
-            Some(*target_variant_id),
+            *target_entry_id,
+            Some((
+                *target_pos_id,
+                *target_sense_id,
+                *target_base_form_id,
+                *target_form_id,
+                *target_variant_id,
+            )),
         ),
         NextSentenceTarget::EntryOnly {
             target_source,
             target_entry_id,
-        } => (
-            target_source.as_ref(),
-            Some(*target_entry_id),
-            None,
-            None,
-            None,
-            None,
-            None,
-            None,
-        ),
+        } => (target_source.as_ref(), *target_entry_id, None),
         NextSentenceTarget::Pending { .. } => return Ok(()),
     };
     let next = matches!(
         source,
         Some(crate::lexicon::dto::AssociationTargetSource::LexiconNext)
     );
-    if next
-        && let Some(id) = entry
-        && let Some(target_run) = test_resources::entry_run(conn, id).await?
-    {
+    if !next {
+        return Err(AppError::unprocessable(
+            ErrorCode::InvalidRequestBody,
+            "例句关联须选择新版词条",
+        ));
+    }
+    if let Some(target_run) = test_resources::entry_run(conn, entry).await? {
         let source_run = test_resources::sentence_run(conn, sentence_id).await?;
         test_resources::require_same_run(source_run.as_deref(), Some(&target_run))?;
     }
-    let valid = if let (Some(entry), Some(publication)) = (entry, publication.filter(|_| !next)) {
-        sqlx::query_scalar(
-            "SELECT EXISTS(
-                SELECT 1
-                FROM lexicon.entries e
-                JOIN lexicon.entry_publications p
-                  ON p.id=$2 AND p.entry_id=e.id
-                JOIN lexicon.entry_publication_nodes pos_pub
-                  ON pos_pub.publication_id=p.id AND pos_pub.entry_id=e.id AND pos_pub.node_id=$3 AND pos_pub.node_type='pos'
-                JOIN lexicon.nodes pos
-                  ON pos.id=pos_pub.node_id AND pos.entry_id=e.id AND pos.node_type='pos'
-                JOIN lexicon.entry_publication_nodes sense_pub
-                  ON sense_pub.publication_id=p.id AND sense_pub.entry_id=e.id AND sense_pub.node_id=$4 AND sense_pub.node_type='sense'
-                JOIN lexicon.nodes sense
-                  ON sense.id=sense_pub.node_id AND sense.entry_id=e.id AND sense.node_type='sense' AND sense.parent_node_id=pos.id
-                JOIN lexicon.entry_publication_nodes base_pub
-                  ON base_pub.publication_id=p.id AND base_pub.entry_id=e.id AND base_pub.node_id=$5 AND base_pub.node_type='concrete_form'
-                JOIN lexicon.nodes base_form
-                  ON base_form.id=base_pub.node_id AND base_form.entry_id=e.id AND base_form.node_type='concrete_form'
-                JOIN lexicon.entry_publication_nodes form_pub
-                  ON form_pub.publication_id=p.id AND form_pub.entry_id=e.id AND form_pub.node_id=$6 AND form_pub.node_type='concrete_form'
-                JOIN lexicon.nodes form
-                  ON form.id=form_pub.node_id AND form.entry_id=e.id AND form.node_type='concrete_form'
-                LEFT JOIN lexicon.nodes form_parent
-                  ON form_parent.id=form.parent_node_id AND form_parent.entry_id=e.id
-                JOIN lexicon.entry_publication_nodes variant_pub
-                  ON variant_pub.publication_id=p.id AND variant_pub.entry_id=e.id AND variant_pub.node_id=$7 AND variant_pub.node_type='form_variant'
-                JOIN lexicon.nodes variant
-                  ON variant.id=variant_pub.node_id AND variant.entry_id=e.id AND variant.node_type='form_variant' AND variant.parent_node_id=form.id
-                LEFT JOIN lexicon.nodes base_parent
-                  ON base_parent.id=base_form.parent_node_id AND base_parent.entry_id=e.id
-                WHERE e.id=$1 AND e.kind='word'
-                  AND base_form.parent_node_id=form.parent_node_id
-                  AND (form.parent_node_id=pos.id OR (form_parent.node_type='form_group' AND form_parent.parent_node_id=pos.id))
-                  AND (base_form.parent_node_id=pos.id OR (base_parent.node_type='form_group' AND base_parent.parent_node_id=pos.id))
-            )",
-        )
-            .bind(entry)
-            .bind(publication)
-            .bind(pos)
-            .bind(sense)
-            .bind(base_form)
-            .bind(form)
-            .bind(variant)
-            .fetch_one(&mut *conn)
-            .await
-            .map_err(AppError::internal)?
-    } else if next {
-        if let (Some(pos), Some(sense), Some(base_form), Some(form), Some(variant)) =
-            (pos, sense, base_form, form, variant)
-        {
-            sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM lexicon_next.entries WHERE id=$1 AND kind='word') AND EXISTS(SELECT 1 FROM lexicon_next.nodes WHERE id=$2 AND entry_id=$1 AND kind='sense') AND EXISTS(SELECT 1 FROM lexicon_next.form_editor_nodes WHERE id=$3 AND entry_id=$1 AND role='pos') AND EXISTS(SELECT 1 FROM lexicon_next.form_editor_nodes WHERE id=$4 AND entry_id=$1 AND role='form' AND parent_id=$3) AND EXISTS(SELECT 1 FROM lexicon_next.form_editor_nodes WHERE id=$5 AND entry_id=$1 AND role='form' AND parent_id=$3) AND EXISTS(SELECT 1 FROM lexicon_next.form_editor_nodes WHERE id=$6 AND entry_id=$1 AND role='variant' AND parent_id=$5)")
+    let valid: bool = if let Some((pos, sense, base_form, form, variant)) = nodes {
+        sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM lexicon_next.entries WHERE id=$1 AND kind='word') AND EXISTS(SELECT 1 FROM lexicon_next.nodes WHERE id=$2 AND entry_id=$1 AND kind='sense') AND EXISTS(SELECT 1 FROM lexicon_next.form_editor_nodes WHERE id=$3 AND entry_id=$1 AND role='pos') AND EXISTS(SELECT 1 FROM lexicon_next.form_editor_nodes WHERE id=$4 AND entry_id=$1 AND role='form' AND parent_id=$3) AND EXISTS(SELECT 1 FROM lexicon_next.form_editor_nodes WHERE id=$5 AND entry_id=$1 AND role='form' AND parent_id=$3) AND EXISTS(SELECT 1 FROM lexicon_next.form_editor_nodes WHERE id=$6 AND entry_id=$1 AND role='variant' AND parent_id=$5)")
                 .bind(entry).bind(sense).bind(pos).bind(base_form).bind(form).bind(variant)
                 .fetch_one(&mut *conn).await.map_err(AppError::internal)?
-        } else {
-            sqlx::query_scalar(
-                "SELECT EXISTS(SELECT 1 FROM lexicon_next.entries WHERE id=$1 AND kind='word')",
-            )
-            .bind(entry)
-            .fetch_one(&mut *conn)
-            .await
-            .map_err(AppError::internal)?
-        }
-    } else if let (Some(pos), Some(sense), Some(base_form), Some(form), Some(variant)) =
-        (pos, sense, base_form, form, variant)
-    {
-        sqlx::query_scalar(
-            "SELECT EXISTS(SELECT 1 FROM lexicon.entries e WHERE e.id=$1 AND e.kind='word') AND EXISTS(SELECT 1 FROM lexicon.nodes WHERE id=$2 AND entry_id=$1 AND node_type='pos') AND EXISTS(SELECT 1 FROM lexicon.senses sense WHERE sense.id=$3 AND sense.entry_id=$1 AND sense.entry_pos_id=$2) AND EXISTS(SELECT 1 FROM lexicon.v3_concrete_forms form WHERE form.id=$4 AND form.entry_id=$1 AND form.entry_pos_id=$2) AND EXISTS(SELECT 1 FROM lexicon.v3_concrete_forms base_form WHERE base_form.id=$5 AND base_form.entry_id=$1 AND base_form.entry_pos_id=$2) AND EXISTS(SELECT 1 FROM lexicon.v3_form_variants variant WHERE variant.id=$6 AND variant.entry_id=$1 AND variant.form_id=$4) AND ($4=$5 OR EXISTS(SELECT 1 FROM lexicon.v3_group_memberships form_group JOIN lexicon.v3_group_memberships base_group ON base_group.entry_id=form_group.entry_id AND base_group.form_group_id=form_group.form_group_id WHERE form_group.entry_id=$1 AND form_group.form_id=$4 AND base_group.form_id=$5))",
-        )
-            .bind(entry)
-            .bind(pos)
-            .bind(sense)
-            .bind(form)
-            .bind(base_form)
-            .bind(variant)
-            .fetch_one(&mut *conn).await.map_err(AppError::internal)?
     } else {
         sqlx::query_scalar(
-            "SELECT EXISTS(SELECT 1 FROM lexicon.entries WHERE id=$1 AND kind='word')",
+            "SELECT EXISTS(SELECT 1 FROM lexicon_next.entries WHERE id=$1 AND kind='word')",
         )
         .bind(entry)
         .fetch_one(&mut *conn)

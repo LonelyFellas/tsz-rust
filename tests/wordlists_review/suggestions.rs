@@ -14,7 +14,7 @@ async fn excel_import_does_not_auto_bind_when_an_ambiguous_entry_changes_while_w
         .fetch_one(&mut *writer)
         .await
         .unwrap();
-    sqlx::query("SELECT id FROM lexicon.entries WHERE id=$1 FOR UPDATE")
+    sqlx::query("SELECT id FROM lexicon_next.entries WHERE id=$1 FOR UPDATE")
         .bind(first)
         .fetch_one(&mut *writer)
         .await
@@ -46,7 +46,7 @@ async fn excel_import_does_not_auto_bind_when_an_ambiguous_entry_changes_while_w
     })
     .await
     .expect("matcher must wait for the publication writer");
-    sqlx::query("UPDATE lexicon.entries SET archived_at=now() WHERE id=$1")
+    sqlx::query("UPDATE lexicon_next.entries SET status='archived',lifecycle_revision=lifecycle_revision+1 WHERE id=$1")
         .bind(first)
         .execute(&mut *writer)
         .await
@@ -70,7 +70,7 @@ async fn autocomplete_does_not_rebind_to_a_different_publication_after_waiting(p
         .fetch_one(&mut *writer)
         .await
         .unwrap();
-    sqlx::query("SELECT id FROM lexicon.entries WHERE id=$1 FOR UPDATE")
+    sqlx::query("SELECT id FROM lexicon_next.entries WHERE id=$1 FOR UPDATE")
         .bind(first)
         .fetch_one(&mut *writer)
         .await
@@ -102,16 +102,7 @@ async fn autocomplete_does_not_rebind_to_a_different_publication_after_waiting(p
     })
     .await
     .expect("matcher must wait for the publication writer");
-    let next = Uuid::now_v7();
-    sqlx::query("INSERT INTO lexicon.entry_publications(id,entry_id,publication_number,source_revision,content_schema_version,snapshot,snapshot_hash,published_by_admin_id)
-        SELECT $2,entry_id,publication_number+1,source_revision+1,content_schema_version,jsonb_set(snapshot,'{presentation,label}',to_jsonb('different'::text)),decode(md5($2::text),'hex'),published_by_admin_id FROM lexicon.entry_publications WHERE id=(SELECT current_publication_id FROM lexicon.entries WHERE id=$1)")
-        .bind(first).bind(next).execute(&mut *writer).await.unwrap();
-    sqlx::query("UPDATE lexicon.entries SET current_publication_id=$2 WHERE id=$1")
-        .bind(first)
-        .bind(next)
-        .execute(&mut *writer)
-        .await
-        .unwrap();
+    sqlx::query("WITH changed AS (UPDATE lexicon_next.entries SET lifecycle_revision=lifecycle_revision+1 WHERE id=$1 RETURNING id,revision,lifecycle_revision,owner_id) INSERT INTO lexicon_next.publications(id,entry_id,revision,lifecycle_revision,published_by_admin_id,snapshot) SELECT gen_random_uuid(),c.id,c.revision,c.lifecycle_revision,c.owner_id,p.snapshot FROM changed c JOIN lexicon_next.publications p ON p.entry_id=c.id AND p.lifecycle_revision=c.lifecycle_revision-1").bind(first).execute(&mut *writer).await.unwrap();
     writer.commit().await.unwrap();
     let result = matching.await.unwrap();
     assert_eq!(result.0, StatusCode::OK, "{}", result.1);
@@ -133,7 +124,7 @@ async fn excel_import_matches_are_exact_bounded_authorized_and_save_in_order(poo
     }
     let archived = entry(&pool, "retired").await;
     surface(&pool, archived, "retired", "uk", None).await;
-    sqlx::query("UPDATE lexicon.entries SET archived_at=now() WHERE id=$1")
+    sqlx::query("UPDATE lexicon_next.entries SET status='archived',lifecycle_revision=lifecycle_revision+1 WHERE id=$1")
         .bind(archived)
         .execute(&pool)
         .await
@@ -230,24 +221,14 @@ async fn excel_import_matches_are_exact_bounded_authorized_and_save_in_order(poo
     );
 }
 
-async fn surface(pool: &PgPool, id: Uuid, label: &str, scope: &str, publication: Option<Uuid>) {
-    let (current, revision): (Uuid, i64) =
-        sqlx::query_as("SELECT current_publication_id,revision FROM lexicon.entries WHERE id=$1")
-            .bind(id)
-            .fetch_one(pool)
-            .await
-            .unwrap();
-    let variant = Uuid::now_v7();
-    let normalized = tsz_rust::lexicon::normalization::normalize_headword(label).unwrap();
-    sqlx::query("INSERT INTO lexicon.surface_sources(entry_id,source_id,source_kind,source_node_id,language,entry_kind,dialect,dialect_scope,surface,normalized_surface,normalization_version,source_revision,content_scope,publication_id,pos_id,pos,form_type,content_schema_version,form_id,variant_id,group_ids,projection_version) VALUES($1,$2,'form_variant',$3,'en','word','common',$4,$5,$6,1,$7,'current_publication',$8,$9,'noun','base',3,$10,$3,ARRAY[$11]::uuid[],'v3-test')")
-        .bind(id).bind(variant.to_string()).bind(variant).bind(scope).bind(label).bind(normalized.key).bind(revision).bind(publication.unwrap_or(current)).bind(Uuid::now_v7()).bind(Uuid::now_v7()).bind(Uuid::now_v7()).execute(pool).await.unwrap();
+async fn surface(pool: &PgPool, id: Uuid, label: &str, _scope: &str, publication: Option<Uuid>) {
+    sqlx::query("INSERT INTO learning_source.next_surfaces(publication_id,surface) SELECT COALESCE($2,(SELECT current_publication_id FROM learning_source.next_entries WHERE id=$1)),lexicon.question_candidate_key_v1($3) ON CONFLICT DO NOTHING").bind(id).bind(publication).bind(label).execute(pool).await.unwrap();
 }
 #[sqlx::test]
 async fn suggestions_rank_words_dedupe_surfaces_and_return_only_lightweight_summaries(
     pool: PgPool,
 ) {
     let (state, user) = setup_bound(&pool).await;
-    let manager = admin(&pool).await;
     let apple = full_entry(&pool, "apple").await;
     surface(&pool, apple, "apple", "uk", None).await;
     surface(&pool, apple, "apple", "us", None).await;
@@ -351,13 +332,15 @@ async fn suggestions_rank_words_dedupe_surfaces_and_return_only_lightweight_summ
     .await;
     assert_eq!(public, prefix);
     // Past publications must never remain a candidate after a publication swap.
-    let old: Uuid =
-        sqlx::query_scalar("SELECT current_publication_id FROM lexicon.entries WHERE id=$1")
-            .bind(apple)
-            .fetch_one(&pool)
-            .await
-            .unwrap();
-    publish(&pool, apple, manager, "renamed", 3).await;
+    let old: Uuid = sqlx::query_scalar(
+        "SELECT current_publication_id FROM learning_source.next_entries WHERE id=$1",
+    )
+    .bind(apple)
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    wordlists_support::next::republish(&pool, apple, |draft| draft["headword"] = json!("renamed"))
+        .await;
     surface(&pool, apple, "retired-key", "uk", Some(old)).await;
     assert_eq!(
         call(&state, &user, "GET", &get("retired-key"), Value::Null)
@@ -365,7 +348,7 @@ async fn suggestions_rank_words_dedupe_surfaces_and_return_only_lightweight_summ
             .1["items"],
         json!([])
     );
-    sqlx::query("UPDATE lexicon.entries SET archived_at=now() WHERE id=$1")
+    sqlx::query("UPDATE lexicon_next.entries SET status='archived',lifecycle_revision=lifecycle_revision+1 WHERE id=$1")
         .bind(apple)
         .execute(&pool)
         .await

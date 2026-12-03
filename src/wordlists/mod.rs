@@ -15,7 +15,7 @@ pub mod interactions;
 pub mod library;
 pub mod management;
 mod notifications;
-mod projection;
+pub(crate) mod projection;
 pub mod review;
 pub mod service;
 pub mod suggestions;

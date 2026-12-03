@@ -339,8 +339,11 @@ async fn owner_can_identify_unavailable_entries_without_reading_their_content(po
     let created = create(&state, &owner, entry, "").await;
     let id = created["id"].as_str().unwrap();
     let path = format!("/api/v1/me/wordlists/{id}/items");
-    sqlx::query("UPDATE lexicon.entries SET archived_at=clock_timestamp(),current_publication_id=NULL WHERE id=$1")
-        .bind(entry).execute(&pool).await.unwrap();
+    sqlx::query("UPDATE lexicon_next.entries SET status='archived' WHERE id=$1")
+        .bind(entry)
+        .execute(&pool)
+        .await
+        .unwrap();
     for (subject, version, expected) in [
         (owner.subject, "v1", StatusCode::OK),
         (owner.subject, "v2", StatusCode::OK),
@@ -383,23 +386,17 @@ async fn owner_can_identify_unavailable_entries_without_reading_their_content(po
 async fn owner_gets_current_unavailability_reasons_only_when_requested(pool: PgPool) {
     let (state, owner) = setup_bound(&pool).await;
     let (_, other) = setup_bound(&pool).await;
-    let archived = entry(&pool, "tea").await;
-    let unpublished = entry(&pool, "bad").await;
-    let unsupported = entry(&pool, "legacy").await;
+    let archived = wordlists_support::entry(&pool, "tea").await;
+    let unpublished = wordlists_support::entry(&pool, "bad").await;
+    let unsupported = wordlists_support::entry(&pool, "legacy").await;
     let available = entry(&pool, "apple").await;
-    let created = call(
-        &state,
-        &owner,
-        "POST",
-        "/api/v1/me/wordlists",
-        create_body(&[archived, unpublished, unsupported, available]),
+    let id = historical_list(
+        &pool,
+        owner.subject,
+        &[archived, unpublished, unsupported, available],
     )
     .await;
-    assert_eq!(created.0, StatusCode::OK);
-    let path = format!(
-        "/api/v1/me/wordlists/{}/items",
-        created.1["id"].as_str().unwrap()
-    );
+    let path = format!("/api/v1/me/wordlists/{id}/items");
     sqlx::query("UPDATE lexicon.entries SET archived_at=clock_timestamp() WHERE id=$1")
         .bind(archived)
         .execute(&pool)

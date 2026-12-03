@@ -1,4 +1,5 @@
 #![allow(dead_code)]
+pub mod next;
 use serde_json::{Value, json};
 use sqlx::PgPool;
 use uuid::Uuid;
@@ -28,6 +29,17 @@ pub async fn publish(pool: &PgPool, id: Uuid, admin: Uuid, label: &str, n: i32) 
         .execute(pool)
         .await
         .unwrap();
+}
+/// Persist an already-existing list. Retired sources can still be read through its membership IDs.
+pub async fn historical_list(pool: &PgPool, owner: Uuid, ids: &[Uuid]) -> Uuid {
+    let id = Uuid::now_v7();
+    let mut tx = pool.begin().await.unwrap();
+    sqlx::query("INSERT INTO wordlists(id,owner_user_id,name,create_key,create_hash) VALUES($1,$2,'我的词表',$3,decode(repeat('00',32),'hex'))")
+       .bind(id).bind(owner).bind(Uuid::now_v7()).execute(&mut *tx).await.unwrap();
+    sqlx::query("INSERT INTO wordlist_items(wordlist_id,entry_id,position,private_note) SELECT $1,entry,(n-1)::int,'私密备注' FROM unnest($2::uuid[]) WITH ORDINALITY AS x(entry,n)")
+       .bind(id).bind(ids).execute(&mut *tx).await.unwrap();
+    tx.commit().await.unwrap();
+    id
 }
 pub fn create_body(ids: &[Uuid]) -> Value {
     json!({"idempotency_key":Uuid::now_v7(),"name":"我的词表","items":ids.iter().map(|id|json!({"entry_id":id,"private_note":"私密备注"})).collect::<Vec<_>>()})
@@ -195,4 +207,27 @@ pub async fn full_entry(pool: &PgPool, label: &str) -> Uuid {
         .await
         .unwrap();
     id
+}
+
+// Build the membership and immutable run facts that existed before the source cutover.
+// The old archive-impact endpoint still has to count these historical runs.
+pub async fn historical_run_entry(pool: &PgPool, list: Uuid, original: Uuid, label: &str) -> Uuid {
+    let legacy = full_entry(pool, label).await;
+    let mut tx = pool.begin().await.unwrap();
+    sqlx::query("WITH previous AS (DELETE FROM wordlist_items WHERE wordlist_id=$1 AND entry_id=$2 RETURNING wordlist_id,position,learning_membership_id) INSERT INTO wordlist_items(wordlist_id,position,entry_id,learning_membership_id) SELECT wordlist_id,position,$3,learning_membership_id FROM previous")
+        .bind(list).bind(original).bind(legacy).execute(&mut *tx).await.unwrap();
+    for table in ["learning_questions", "learning_cycle_units"] {
+        let sql = format!(
+            "UPDATE {table} q SET entry_id=e.id,publication_id=e.current_publication_id,entry_archive_generation=e.wordlist_archive_generation FROM lexicon.entries e WHERE e.id=$1 AND q.entry_id=$2 AND q.source_wordlist_id=$3"
+        );
+        sqlx::query(sqlx::AssertSqlSafe(sql))
+            .bind(legacy)
+            .bind(original)
+            .bind(list)
+            .execute(&mut *tx)
+            .await
+            .unwrap();
+    }
+    tx.commit().await.unwrap();
+    legacy
 }

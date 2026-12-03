@@ -22,20 +22,20 @@ pub async fn search(pool: &PgPool, query: DictionaryQuery) -> Result<DictionaryP
         .execute(&mut *tx)
         .await
         .map_err(AppError::internal)?;
-    let from = r#"FROM lexicon.entries e
-        JOIN lexicon.entry_publications p ON p.id=e.current_publication_id AND p.entry_id=e.id
-        WHERE e.archived_at IS NULL AND p.content_schema_version=3 AND e.language='en'
-          AND (strpos(lower(p.snapshot#>>'{presentation,label}'),$1)>0 OR EXISTS (
-            SELECT 1 FROM lexicon.surface_sources s WHERE s.entry_id=e.id
-              AND s.publication_id=p.id AND s.content_scope='current_publication'
-              AND NOT s.is_deleted AND strpos(s.normalized_surface,$1)>0))"#;
+    let from = r#"FROM lexicon_next.dictionary_publications p
+        WHERE strpos(lexicon_next.headword_key(p.snapshot#>>'{draft,headword}'),$1)>0
+           OR EXISTS (SELECT FROM jsonb_array_elements(p.snapshot#>'{draft,forms}') f
+                      WHERE strpos(lexicon_next.headword_key(f->>'text'),$1)>0)
+           OR EXISTS (SELECT FROM jsonb_path_query(p.snapshot,
+                  '$.draft.form_editor.contents[*].regional_variants.*.spelling') f
+                      WHERE strpos(lexicon_next.headword_key(f #>> '{}'),$1)>0)"#;
     let total: i64 = sqlx::query_scalar(sqlx::AssertSqlSafe(format!("SELECT count(*) {from}")))
         .bind(&normalized.key)
         .fetch_one(&mut *tx)
         .await
         .map_err(AppError::internal)?;
     let selected: Vec<Uuid> = sqlx::query_scalar(sqlx::AssertSqlSafe(format!(
-        r#"SELECT e.id {from} ORDER BY lower(p.snapshot#>>'{{presentation,label}}') COLLATE "C", e.id LIMIT $2 OFFSET $3"#)))
+        r#"SELECT p.entry_id {from} ORDER BY lower(p.snapshot#>>'{{draft,headword}}') COLLATE "C", p.entry_id LIMIT $2 OFFSET $3"#)))
         .bind(&normalized.key).bind(i64::from(size)).bind(i64::from(page-1)*i64::from(size))
         .fetch_all(&mut *tx).await.map_err(AppError::internal)?;
     let items = entries(&mut tx, &selected).await?;
@@ -50,96 +50,93 @@ pub async fn entries(
     tx: &mut Transaction<'_, Postgres>,
     ids: &[Uuid],
 ) -> Result<Vec<DictionaryEntry>, AppError> {
-    let mut projected = reading::read_entries_view(tx, ids, WordlistView::Full).await?;
-    let mut publications = published::read_current_in(tx, ids).await?;
-    let mut result = Vec::new();
-    let mut audio_catalog = None;
-    for id in ids {
-        let (Some(content), Some(publication)) = (projected.remove(id), publications.remove(id))
-        else {
-            continue;
-        };
-        let native = publication.content_v3()?;
-        let mut audio = own_audio(&native);
-        let mut examples = Vec::new();
-        for pos in &native.meanings.pos {
-            for sense in &pos.senses {
-                for sentence in &sense.sentences {
-                    examples.push(DictionaryExample {
-                        id: sentence.id,
-                        sense_id: sense.id,
-                        texts: english(&sentence.en_text),
-                        translation: sentence.zh_text.clone(),
-                    });
-                }
-            }
-        }
-        // Shared examples have an independent publication/withdrawal boundary.
-        // Only current published associations to a sense in this publication are readable.
-        let shared: Vec<(Uuid, serde_json::Value)> = sqlx::query_as(
-            r#"SELECT DISTINCT a.target_sense_id, p.snapshot
-            FROM lexicon.shared_sentence_publication_annotations a
-            JOIN lexicon.shared_sentences s ON s.current_publication_id=a.publication_id
-            JOIN lexicon.shared_sentence_publications p ON p.id=s.current_publication_id
-            WHERE a.target_entry_id=$1 AND a.target_sense_id IS NOT NULL
-              AND s.deleted_at IS NULL AND s.withdrawn_at IS NULL
-              AND NOT EXISTS (SELECT 1 FROM lexicon.shared_sentence_publication_hides h
-                WHERE h.publication_id=$2 AND h.sense_id=a.target_sense_id AND h.sentence_id=s.id)
-            ORDER BY a.target_sense_id, p.snapshot"#,
-        )
-        .bind(id)
-        .bind(publication.publication_id)
+    use crate::lexicon_next::{
+        assessment_document, model, publication_model::NextPublicationSnapshot,
+    };
+    // A withdrawal or a replacement publication cannot race the audio signing check.
+    sqlx::query("SELECT id FROM lexicon_next.entries WHERE id=ANY($1) ORDER BY id FOR SHARE")
+        .bind(ids)
         .fetch_all(&mut **tx)
         .await
         .map_err(AppError::internal)?;
-        for (sense_id, snapshot) in shared {
-            if !content
-                .pos
-                .iter()
-                .any(|pos| pos.senses.iter().any(|sense| sense.id == sense_id))
-            {
-                continue;
-            }
-            let shared: crate::lexicon::shared_sentences::SharedSentenceContent =
-                serde_json::from_value(snapshot).map_err(AppError::internal)?;
-            let sentence = shared.sentence;
-            for (source_dialect, variant) in sourced_english_variants(&sentence.en_text) {
-                generated_audio(
-                    &mut audio,
-                    sentence.id,
-                    source_dialect,
-                    variant.voice_profile.as_ref(),
-                );
-                uploaded_audio(
-                    &mut audio,
-                    sentence.id,
-                    source_dialect,
-                    &variant.audio_assets,
-                );
-            }
-            if examples
-                .iter()
-                .any(|e| e.id == sentence.id && e.sense_id == sense_id)
-            {
-                continue;
-            }
-            examples.push(DictionaryExample {
-                id: sentence.id,
-                sense_id,
-                texts: english(&sentence.en_text),
-                translation: sentence.zh_text,
-            });
+    let rows: Vec<(Uuid, Uuid, String, String, serde_json::Value, Vec<Uuid>)> = sqlx::query_as(
+        "SELECT p.entry_id,p.publication_id,p.kind,p.medium_locale,p.snapshot,
+            ARRAY(SELECT r.asset_id FROM lexicon_next.publication_audio_references r WHERE r.publication_id=p.publication_id)
+         FROM lexicon_next.dictionary_publications p WHERE p.entry_id=ANY($1)
+         ORDER BY array_position($1,p.entry_id)")
+        .bind(ids).fetch_all(&mut **tx).await.map_err(AppError::internal)?;
+    if rows.is_empty() {
+        return Ok(Vec::new());
+    }
+    let labels = reading::reading_labels(tx).await?;
+    let mut result = Vec::with_capacity(rows.len());
+    let mut catalog = None;
+    for (id, publication, kind, medium, mut raw, assets) in rows {
+        if let Some(draft) = raw.get_mut("draft") {
+            model::strip_legacy_creation_detection(draft);
         }
-        let mut seen_audio = std::collections::HashSet::new();
+        let snapshot: NextPublicationSnapshot =
+            serde_json::from_value(raw).map_err(AppError::internal)?;
+        let mut audio = Vec::new();
+        let examples = frozen_examples(&snapshot, &medium, &mut audio);
+        for g in snapshot.draft.grammar_structures.iter().flatten() {
+            for variant in &g.variants {
+                let side = dialect(&variant.locale);
+                generated_audio(&mut audio, g.id, side, variant.voice_profile.as_ref());
+                uploaded_audio(&mut audio, g.id, side, &variant.audio_assets);
+            }
+        }
+        for sense in &snapshot.draft.senses {
+            for definition in &sense.definitions {
+                if matches!(definition.locale.as_str(), "en" | "en-GB" | "en-US") {
+                    let side = dialect(&definition.locale);
+                    generated_audio(
+                        &mut audio,
+                        definition.id,
+                        side,
+                        definition.voice_profile.as_ref(),
+                    );
+                    uploaded_audio(&mut audio, definition.id, side, &definition.audio_assets);
+                }
+            }
+        }
+        let kind = match kind.as_str() {
+            "word" => WordEntryKindV3::Word,
+            "phrase" => WordEntryKindV3::Phrase,
+            _ => {
+                return Err(AppError::internal(std::io::Error::other(
+                    "unknown published entry kind",
+                )));
+            }
+        };
+        let doc = assessment_document::project(id, kind, &medium, snapshot, &[])?;
+        let content = crate::wordlists::projection::project_content(
+            id,
+            publication,
+            doc.presentation.label.clone(),
+            doc.kind,
+            &doc.forms,
+            &doc.meanings,
+            Some(&labels),
+        );
+        let native = published::PublishedContentV3 {
+            excluded_form_ids: doc.excluded_forms,
+            forms: doc.forms,
+            meanings: doc.meanings,
+        };
+        audio.extend(own_audio(&native));
+        let assets: std::collections::HashSet<_> = assets.into_iter().collect();
+        let mut seen = std::collections::HashSet::new();
         audio.retain(|item| {
-            seen_audio.insert((
-                item.target_id,
-                item.asset_id,
-                item.locale.clone(),
-                std::mem::discriminant(&item.source_dialect),
-            ))
+            assets.contains(&item.asset_id)
+                && seen.insert((
+                    item.target_id,
+                    item.asset_id,
+                    item.locale.clone(),
+                    std::mem::discriminant(&item.source_dialect),
+                ))
         });
-        let audio = playable_audio_with_catalog(tx, audio, &mut audio_catalog).await?;
+        let audio = playable_audio_with_catalog(tx, audio, &mut catalog).await?;
         result.push(DictionaryEntry {
             content,
             audio,
@@ -147,6 +144,66 @@ pub async fn entries(
         });
     }
     Ok(result)
+}
+
+fn dialect(locale: &str) -> Dialect {
+    match locale {
+        "en-GB" => Dialect::Uk,
+        "en-US" => Dialect::Us,
+        _ => Dialect::Common,
+    }
+}
+
+fn frozen_examples(
+    snapshot: &crate::lexicon_next::publication_model::NextPublicationSnapshot,
+    medium: &str,
+    audio: &mut Vec<DictionaryAudio>,
+) -> Vec<DictionaryExample> {
+    let resources: std::collections::HashMap<_, _> = snapshot
+        .sentence_resources
+        .iter()
+        .map(|s| (s.id, &s.draft))
+        .collect();
+    let mut result = Vec::new();
+    for sense in &snapshot.draft.senses {
+        for id in sense.sentence_ids.iter().flatten() {
+            let Some(sentence) = resources.get(id) else {
+                continue;
+            };
+            let mut texts = Vec::new();
+            for v in &sentence.variants {
+                let side = dialect(&v.locale);
+                texts.push(WordlistText {
+                    dialect: side,
+                    content: v.content.clone(),
+                });
+                generated_audio(audio, *id, side, v.voice_profile.as_ref());
+                uploaded_audio(audio, *id, side, &v.audio_assets);
+            }
+            // The public example has one translation field. Keep the first translation
+            // in the reader's medium, including its formatting and original text spans.
+            let translation = sentence
+                .variants
+                .iter()
+                .flat_map(|variant| &variant.translations)
+                .find(|t| t.locale == medium)
+                .map(|t| t.content.clone())
+                .unwrap_or_else(|| {
+                    RichTextV3::V2(RichTextV2V3 {
+                        version: 2,
+                        text: String::new(),
+                        annotations: vec![],
+                    })
+                });
+            result.push(DictionaryExample {
+                id: *id,
+                sense_id: sense.id,
+                texts,
+                translation,
+            });
+        }
+    }
+    result
 }
 
 // The immutable publication is the authority for selectable owned audio. Sharing
@@ -431,22 +488,9 @@ pub(crate) async fn audio_available(
     asset_id: Uuid,
     models_supported: bool,
 ) -> Result<bool, AppError> {
-    let Some(publication) = published::read_current_in(tx, &[id]).await?.remove(&id) else {
-        return Ok(false);
-    };
-    let native = publication.content_v3()?;
     let allowed = |audio: &DictionaryAudio| {
         audio.asset_id == asset_id && (models_supported || !audio.hd_flash)
     };
-    if playable_audio(tx, own_audio(&native))
-        .await?
-        .iter()
-        .any(allowed)
-    {
-        return Ok(true);
-    }
-    // Shared sentences have independent publication, hide and withdrawal state.
-    // Keep their existing visibility boundary instead of caching it by word revision.
     Ok(entries(tx, &[id])
         .await?
         .into_iter()
@@ -561,25 +605,6 @@ fn generated_audio(
                 default_recording: false,
             });
         }
-    }
-}
-
-fn english(content: &EnglishTextV3) -> Vec<WordlistText> {
-    match content {
-        EnglishTextV3::Unified { common } => vec![WordlistText {
-            dialect: Dialect::Common,
-            content: common.value.clone(),
-        }],
-        EnglishTextV3::Distinguish { uk, us, .. } => [(Dialect::Uk, uk), (Dialect::Us, us)]
-            .into_iter()
-            .filter_map(|(dialect, slot)| match slot {
-                DialectVariantRichTextSlotV3::Ready { variant } => Some(WordlistText {
-                    dialect,
-                    content: variant.value.clone(),
-                }),
-                DialectVariantRichTextSlotV3::Missing => None,
-            })
-            .collect(),
     }
 }
 
