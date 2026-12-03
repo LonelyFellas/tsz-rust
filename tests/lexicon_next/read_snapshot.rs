@@ -188,6 +188,7 @@ async fn entry_views_and_standalone_sentence_read_a_single_snapshot(pool: PgPool
                 .is_none()
         );
     }
+    assert_view_negotiation(&state, &view_path, sentence, words_only, &pool).await;
     let (status, _) = full_call(
         &state,
         actor,
@@ -197,6 +198,71 @@ async fn entry_views_and_standalone_sentence_read_a_single_snapshot(pool: PgPool
     )
     .await;
     assert_eq!(status, StatusCode::CONFLICT);
+}
+
+// Exercise the same saved links with only the headers needed for each projection.
+async fn assert_view_negotiation(
+    state: &AppState,
+    path: &str,
+    sentence: Uuid,
+    words_only: Uuid,
+    pool: &PgPool,
+) {
+    let reader = admin(pool, &["words.access", "sentences.access"]).await;
+    let view = async |actor, headers: &[(&str, &str)]| {
+        let (status, body) = request(state, actor, "GET", path, &Value::Null, headers).await;
+        assert_eq!(status, StatusCode::OK, "{headers:?}: {body}");
+        body
+    };
+    let grammar = ("x-tsz-next-grammar", "v1");
+    let links = ("x-tsz-next-grammar-form-links", "v1");
+    let sentences = ("x-tsz-next-sentences", "v1");
+    let details = ("x-tsz-next-sentence-details", "v1");
+    let drafts = ("x-tsz-next-sentence-drafts", "v1");
+    let associations = ("x-tsz-next-sentence-associations", "v1");
+    for headers in [
+        &[][..],
+        &[links, associations],
+        &[links, details, drafts, associations],
+        &[
+            (grammar.0, "v2"),
+            links,
+            (sentences.0, "V1"),
+            details,
+            drafts,
+            associations,
+        ],
+    ] {
+        let body = view(reader, headers).await;
+        assert!(body.get("grammar_structures").is_none());
+        assert!(body.get("grammar_issues").is_none());
+        assert!(body["senses"][0].get("sentence_ids").is_none());
+        assert!(body.get("sentence_resources").is_none());
+    }
+    for headers in [
+        &[sentences][..],
+        &[sentences, details, associations],
+        &[sentences, drafts, associations],
+    ] {
+        let body = view(reader, headers).await;
+        assert_eq!(body["senses"][0]["sentence_ids"], json!([sentence]));
+        assert!(body.get("sentence_resources").is_none());
+    }
+
+    let headers = [grammar, links, sentences, details, drafts, associations];
+    let body = view(reader, &headers).await;
+    let grammar_link = "/grammar_structures/0/variants/0/form_links/0/source_segments/0/surface";
+    assert_eq!(body.pointer(grammar_link), Some(&json!("centre")));
+    assert_sentence_version(&body["sentence_resources"][0], 2, "centre", true);
+
+    let restricted = view(words_only, &headers).await;
+    assert_eq!(restricted.pointer(grammar_link), Some(&json!("centre")));
+    assert!(restricted["senses"][0].get("sentence_ids").is_none());
+    assert!(restricted.get("sentence_resources").is_none());
+
+    let sentences_only = admin(pool, &["sentences.access"]).await;
+    let (status, _) = request(state, sentences_only, "GET", path, &Value::Null, &headers).await;
+    assert_eq!(status, StatusCode::FORBIDDEN);
 }
 
 async fn wait_for_link_locks(

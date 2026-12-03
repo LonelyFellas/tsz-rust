@@ -545,7 +545,34 @@ pub async fn save(
         &headers,
     )))
 }
-#[utoipa::path(get, path="/api/v1/admin/lexicon-next/entries/{id}/view", tag="admin-lexicon-next", security(("bearer_auth"=[])), params(("x-tsz-next-grammar-form-links"=Option<String>,Header,description="v1 includes grammar form links when grammar is negotiated."),("x-tsz-next-sentence-associations"=Option<String>,Header,description="v1 includes associations within negotiated inline sentence drafts."),("x-tsz-next-component-usages"=Option<String>,Header,description="v1 includes phrase component word links by sense."),("x-tsz-next-dialect-pairs"=Option<String>,Header,description="v1: reciprocal sense pairs in the draft view"),("x-tsz-next-relations"=Option<String>, Header, description="v1 negotiates V1 relation editing; omission hides and preserves relations on existing senses."), ("x-tsz-next-sentence-drafts"=Option<String>, Header, description="v1 negotiates inline sentence drafts: optional sentence_resources and atomic sentence_changes saved with the complete word draft. Requires sentences/details v1."),("x-tsz-next-definitions"=Option<String>, Header, description="v1 negotiates definition_details: per-definition level, explicit unbound grammar, English rich content and audio. Omission returns legacy fields and preserves hidden metadata by stable ID on save."), ("id"=Uuid, Path), NextViewQuery), responses((status=200, body=NextEntryView), (status=401), (status=403), (status=404), (status=422, description="capability_unavailable")))]
+/// Read the saved draft in the requested target and medium locales.
+///
+/// Requires words.access. Only the exact header value v1 opts in. Unnegotiated
+/// fields are omitted. Both sentence references and inline resources also require
+/// sentences.access. A reader with words.access alone can still read the entry view.
+#[utoipa::path(
+    get, path = "/api/v1/admin/lexicon-next/entries/{id}/view", tag = "admin-lexicon-next",
+    security(("bearer_auth" = [])),
+    params(
+        ("id" = Uuid, Path), NextViewQuery,
+        ("x-tsz-next-grammar" = Option<String>, Header, description = "v1 includes stored grammar_structures projected for the target locale, grammar_issues and definition grammar_structure_id bindings."),
+        ("x-tsz-next-grammar-form-links" = Option<String>, Header, description = "v1 includes form_links on visible grammar variants. Requires x-tsz-next-grammar: v1."),
+        ("x-tsz-next-grammar-audio" = Option<String>, Header, description = "v1 includes voice_profile and audio_assets on visible grammar variants. Requires x-tsz-next-grammar: v1."),
+        ("x-tsz-next-sentences" = Option<String>, Header, description = "v1 includes sense sentence_ids for readers with sentences.access."),
+        ("x-tsz-next-sentence-details" = Option<String>, Header, description = "v1 opts into detailed inline sentences. Requires x-tsz-next-sentences: v1, x-tsz-next-sentence-drafts: v1 and sentences.access to return sentence_resources."),
+        ("x-tsz-next-sentence-drafts" = Option<String>, Header, description = "v1 includes sentence_resources for referenced sentences. Requires x-tsz-next-sentences: v1, x-tsz-next-sentence-details: v1 and sentences.access."),
+        ("x-tsz-next-sentence-associations" = Option<String>, Header, description = "v1 includes associations on variants inside sentence_resources. Requires x-tsz-next-sentences: v1, x-tsz-next-sentence-details: v1, x-tsz-next-sentence-drafts: v1 and sentences.access."),
+        ("x-tsz-next-component-usages" = Option<String>, Header, description = "v1 includes component_usages on phrase senses."),
+        ("x-tsz-next-definitions" = Option<String>, Header, description = "v1 includes definition level, grammar_unbound, content, voice_profile and audio_assets. With x-tsz-next-grammar: v1 it also preserves invalid stored grammar_structure_id bindings for diagnosis."),
+        ("x-tsz-next-dialect-pairs" = Option<String>, Header, description = "v1 includes the draft's reciprocal dialect_senses."),
+        ("x-tsz-next-equivalents" = Option<String>, Header, description = "v1 includes equivalent metadata and the sense's no_equivalents flag for the selected medium locale, which is taken into account in missing_equivalents."),
+        ("x-tsz-next-medium-ownership" = Option<String>, Header, description = "v1 requires the entry to belong to the requested medium_locale (404 on mismatch). Without v1 the requested locale selects the projection without checking ownership."),
+        ("x-tsz-next-relations" = Option<String>, Header, description = "v1 includes relations on senses."),
+        ("x-tsz-next-sense-groups" = Option<String>, Header, description = "v1 includes sense_groups and sense_group_id on grouped senses."),
+        ("x-tsz-next-sense-metadata" = Option<String>, Header, description = "v1 includes stored level, frequency and depends_on_context on senses.")
+    ),
+    responses((status = 200, body = NextEntryView), (status = 401), (status = 403), (status = 404), (status = 422, description = "capability_unavailable"))
+)]
 pub async fn view(
     State(state): State<AppState>,
     auth: AdminAuth,
