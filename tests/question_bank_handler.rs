@@ -1091,17 +1091,13 @@ async fn source_withdrawal_hides_unanswered_choice_and_blocks_answers(pool: PgPo
     .await;
     assert_eq!(result.0, 409);
 }
-#[sqlx::test]
-async fn historical_spelling_cycle_cannot_materialize_retired_units(pool: PgPool) {
-    let mut f = fixture(&pool).await;
-    let entries = [f.entries[0], f.entries[1]];
-    fixture_list(&mut f, &entries).await;
-    let mut input = preview(&f);
+async fn longterm_spelling_plan(f: &Fixture) -> Value {
+    let mut input = preview(f);
     input["task_type"] = json!("longterm");
     input["daily_question_count"] = Value::Null;
     input["question_type"] = json!("spelling_zh_to_en");
     let (status, eligibility) = call(
-        &f,
+        f,
         "POST",
         "/api/v1/me/learning-plans/preview",
         input.clone(),
@@ -1111,8 +1107,43 @@ async fn historical_spelling_cycle_cannot_materialize_retired_units(pool: PgPool
     input["name"] = json!("切换前的拼写计划");
     input["idempotency_key"] = json!(Uuid::now_v7());
     input["preview_fingerprint"] = eligibility["preview_fingerprint"].clone();
-    let (status, created) = call(&f, "POST", "/api/v1/me/learning-plans", input).await;
+    let (status, created) = call(f, "POST", "/api/v1/me/learning-plans", input).await;
     assert_eq!(status, 200, "{created}");
+    created
+}
+
+#[sqlx::test]
+async fn longterm_spelling_rejects_revoked_next_source_before_open(pool: PgPool) {
+    let mut f = fixture(&pool).await;
+    let entries = [f.entries[0], f.entries[1]];
+    fixture_list(&mut f, &entries).await;
+    let plan = longterm_spelling_plan(&f).await;
+    assert_eq!(plan["current_cycle"]["total_count"], 2);
+    wordlists_support::next::review(&pool, entries[0], false).await;
+    let task = plan["task"]["id"].as_str().unwrap();
+    let (status, result) = call(
+        &f,
+        "POST",
+        &format!("/api/v1/me/learning-plans/{task}/runs"),
+        learning_tasks_support::start_body(None),
+    )
+    .await;
+    assert_eq!(status, 409, "{result}");
+    let rows: (i64, i64) = sqlx::query_as(
+        "SELECT (SELECT count(*) FROM learning_runs),(SELECT count(*) FROM learning_questions)",
+    )
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    assert_eq!(rows, (0, 0), "failed materialization must be atomic");
+}
+
+#[sqlx::test]
+async fn historical_spelling_cycle_cannot_materialize_retired_units(pool: PgPool) {
+    let mut f = fixture(&pool).await;
+    let entries = [f.entries[0], f.entries[1]];
+    fixture_list(&mut f, &entries).await;
+    let created = longterm_spelling_plan(&f).await;
     let task = created["task"]["id"].as_str().unwrap();
     let legacy =
         wordlists_support::historical_run_entry(&pool, f.list, f.entries[0], "apple").await;
@@ -1147,32 +1178,15 @@ async fn historical_spelling_cycle_cannot_materialize_retired_units(pool: PgPool
     );
 }
 
-#[sqlx::test]
-async fn answered_choice_with_historical_distractor_obeys_current_visibility(pool: PgPool) {
+async fn historical_distractor(pool: &PgPool, question_id: Uuid) -> (Uuid, Uuid) {
     use sha2::{Digest, Sha256};
     use tsz_rust::question_bank::dto::QuestionCandidate;
-    let f = fixture(&pool).await;
-    let run = open(&f, &plan(&f).await).await;
-    let page = questions(&f, &run).await;
-    let question = &page["items"][0];
-    let question_id: Uuid = serde_json::from_value(question["id"].clone()).unwrap();
-    let option = question["options"][0]["option_id"].as_str().unwrap();
-    let (status, answer) = call(
-        &f,
-        "POST",
-        &learning_tasks_support::answer_path(&run),
-        learning_tasks_support::answer_body(question, option),
-    )
-    .await;
-    assert_eq!(status, 200, "{answer}");
-    let before = questions(&f, &run).await;
-
     // Reconstruct the stored form of a pre-cutover option from its frozen content.
     // V3 fingerprints bind the candidate to the publication, without the Next review generation.
     let mut snapshot: Value =
         sqlx::query_scalar("SELECT answer_snapshot FROM learning_questions WHERE id=$1")
             .bind(question_id)
-            .fetch_one(&pool)
+            .fetch_one(pool)
             .await
             .unwrap();
     let content = &mut snapshot["choice"]["content"];
@@ -1186,10 +1200,10 @@ async fn answered_choice_with_historical_distractor_obeys_current_visibility(poo
     let mut candidate: QuestionCandidate =
         serde_json::from_value(stored["candidate"].clone()).unwrap();
     let replaced = candidate.source.entry_id;
-    let legacy = wordlists_support::entry(&pool, &candidate.spelling).await;
+    let legacy = wordlists_support::entry(pool, &candidate.spelling).await;
     let legacy_publication: Uuid = sqlx::query_scalar(
         "UPDATE lexicon.entry_publications legacy SET snapshot=legacy.snapshot || jsonb_build_object('forms',p.snapshot->'forms','meanings',p.snapshot->'meanings') FROM learning_source.current_publications p WHERE legacy.entry_id=$1 AND p.entry_id=$2 RETURNING legacy.id")
-        .bind(legacy).bind(replaced).fetch_one(&pool).await.unwrap();
+        .bind(legacy).bind(replaced).fetch_one(pool).await.unwrap();
     candidate.source.entry_id = legacy;
     candidate.source.publication_id = legacy_publication;
     let fingerprint = |bytes: Vec<u8>| {
@@ -1206,10 +1220,32 @@ async fn answered_choice_with_historical_distractor_obeys_current_visibility(poo
     sqlx::query("UPDATE learning_questions SET answer_snapshot=$1 WHERE id=$2")
         .bind(snapshot)
         .bind(question_id)
-        .execute(&pool)
+        .execute(pool)
         .await
         .unwrap();
 
+    (replaced, legacy)
+}
+
+#[sqlx::test]
+async fn answered_choice_with_historical_distractor_obeys_current_visibility(pool: PgPool) {
+    let f = fixture(&pool).await;
+    let run = open(&f, &plan(&f).await).await;
+    let page = questions(&f, &run).await;
+    let question = &page["items"][0];
+    let question_id: Uuid = serde_json::from_value(question["id"].clone()).unwrap();
+    let option = question["options"][0]["option_id"].as_str().unwrap();
+    let (status, answer) = call(
+        &f,
+        "POST",
+        &learning_tasks_support::answer_path(&run),
+        learning_tasks_support::answer_body(question, option),
+    )
+    .await;
+    assert_eq!(status, 200, "{answer}");
+    let before = questions(&f, &run).await;
+
+    let (replaced, legacy) = historical_distractor(&pool, question_id).await;
     wordlists_support::next::review(&pool, replaced, false).await;
     let historical = questions(&f, &run).await;
     assert_eq!(
@@ -2065,6 +2101,68 @@ async fn mastery_choice_confirmation_is_cross_day_and_snapshots_restore(pool: Pg
     .execute(&pool)
     .await;
     assert!(err.is_err());
+}
+
+async fn assert_no_historical_retry(pool: PgPool, choice: bool) {
+    let mut f = fixture(&pool).await;
+    let entries = f.entries.clone();
+    fixture_list(&mut f, &entries).await;
+    let plan = mastery_plan(&f, "longterm", choice, 20).await;
+    let run = open(&f, &plan).await;
+    assert_eq!(
+        run["target_count"], 4,
+        "three other questions remain and the retry budget is open"
+    );
+    let page = questions(&f, &run).await;
+    let question = &page["items"][0];
+    let id: Uuid = serde_json::from_value(question["id"].clone()).unwrap();
+    let wrong = if choice {
+        historical_distractor(&pool, id).await;
+        let correct: String = sqlx::query_scalar("SELECT answer_snapshot#>>'{choice,correct_option_id}' FROM learning_questions WHERE id=$1").bind(id).fetch_one(&pool).await.unwrap();
+        question["options"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|o| o["option_id"].as_str().unwrap())
+            .find(|option| *option != correct)
+            .unwrap()
+    } else {
+        let original = sqlx::query_scalar("SELECT entry_id FROM learning_questions WHERE id=$1")
+            .bind(id)
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+        wordlists_support::historical_run_entry(&pool, f.list, original, "historical").await;
+        "wrong"
+    };
+    let (status, answer) = call(
+        &f,
+        "POST",
+        &learning_tasks_support::answer_path(&run),
+        learning_tasks_support::answer_body(question, wrong),
+    )
+    .await;
+    assert_eq!(status, 200, "{answer}");
+    assert_eq!(answer["is_correct"], false);
+    assert_eq!(answer["question"]["answered"], true);
+    let retries: i64 =
+        sqlx::query_scalar("SELECT count(*) FROM learning_questions WHERE retry_of=$1")
+            .bind(id)
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+    assert_eq!(retries, 0);
+    assert_eq!(answer["run"]["target_count"], 4);
+}
+
+#[sqlx::test]
+async fn mastery_retry_rejects_historical_target(pool: PgPool) {
+    assert_no_historical_retry(pool, false).await;
+}
+
+#[sqlx::test]
+async fn mastery_retry_rejects_historical_distractor(pool: PgPool) {
+    assert_no_historical_retry(pool, true).await;
 }
 
 #[sqlx::test]

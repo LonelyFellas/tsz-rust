@@ -153,10 +153,17 @@ pub async fn start(
                 )",
             ).bind(c.id).fetch_all(&mut *tx).await.map_err(AppError::internal)?;
             let retired: std::collections::HashSet<_> = retired.into_iter().collect();
-            rows.iter()
+            let mut selected = Vec::new();
+            for unit in rows
+                .iter()
                 .filter(|u| !retired.contains(&u.question.id) && valid_question(&u.question))
-                .map(|u| u.question.id)
-                .collect()
+            {
+                if !access.available(&unit.question) {
+                    return Err(conflict("来源不可用，已保留本轮进度，请检查来源"));
+                }
+                selected.push(unit.question.id);
+            }
+            selected
         };
         if selected.is_empty() {
             return Err(conflict("本次已无新词或到期复习，请按下次复习日期继续"));
