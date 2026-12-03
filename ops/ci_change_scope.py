@@ -35,7 +35,7 @@ def main():
     value = str(only_docs).lower()
     with open(os.environ["GITHUB_OUTPUT"], "a") as output:
         output.write(f"docs_only={value}\n")
-    print("Documentation-only PR: " + value + "; main and unknown changes always run full CI.")
+    print("Documentation-only PR: " + value)
 
 
 if __name__ == "__main__":

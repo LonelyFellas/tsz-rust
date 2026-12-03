@@ -27,6 +27,29 @@ env:
   SQLX_OFFLINE: "true"
 
 jobs:
+  pr-test-reuse:
+    if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 2
+    continue-on-error: true
+    permissions:
+      actions: read
+      contents: read
+      pull-requests: read
+    outputs:
+      reuse: ${{ steps.proof.outputs.reuse }}
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
+        with:
+          fetch-depth: 2
+          persist-credentials: false
+      - name: Look for a successful PR test run for this tree
+        id: proof
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: python3 ops/ci_pr_test_proof.py
+
   change-scope:
     if: github.event_name != 'schedule'
     runs-on: ubuntu-24.04
@@ -182,6 +205,9 @@ jobs:
       - name: Test CI workflow structure
         run: python3 -m unittest ops/test_ci_workflow.py ops/test_ci_change_scope.py
 
+      - name: Test PR result reuse
+        run: python3 -B -m unittest discover -s ops -p test_ci_pr_test_proof.py
+
       - name: Test speech voice metadata updater
         run: python3 -I ops/speech-voice-catalog/test_update_metadata.py
 
@@ -244,8 +270,12 @@ jobs:
           cargo clippy --locked --all-targets --all-features -- -D warnings
 
   unit-doc:
-    needs: [change-scope]
-    if: github.event_name != 'schedule' && needs.change-scope.outputs.docs_only != 'true'
+    needs: [change-scope, pr-test-reuse]
+    if: >-
+      ${{ !cancelled() && github.event_name != 'schedule' &&
+          needs.change-scope.result == 'success' &&
+          needs.change-scope.outputs.docs_only != 'true' &&
+          needs.pr-test-reuse.outputs.reuse != 'true' }}
     name: Unit and doc tests
     runs-on: ubuntu-24.04
     timeout-minutes: 20
@@ -345,8 +375,8 @@ jobs:
           cargo test --locked --all-features --doc
 
   integration:
-    needs: [change-scope]
-    if: github.event_name != 'schedule'
+    needs: [change-scope, pr-test-reuse]
+    if: ${{ !cancelled() && github.event_name != 'schedule' && needs.change-scope.result == 'success' && needs.pr-test-reuse.outputs.reuse != 'true' }}
     name: Integration (${{ matrix.module }})
     runs-on: ubuntu-24.04
     timeout-minutes: ${{ (startsWith(matrix.module, 'lexicon-handler') || matrix.module == 'lexicon-other') && 35 || 20 }}
@@ -534,8 +564,8 @@ jobs:
     # Preserve the existing required branch-protection check; every shard and
     # the executed-case audit must pass before this check can become green.
     name: Integration (lexicon)
-    if: ${{ always() && github.event_name != 'schedule' }}
-    needs: [integration, change-scope]
+    if: ${{ always() && github.event_name != 'schedule' && needs.pr-test-reuse.outputs.reuse != 'true' }}
+    needs: [integration, change-scope, pr-test-reuse]
     runs-on: ubuntu-24.04
     timeout-minutes: 2
     steps:
@@ -572,7 +602,7 @@ jobs:
   ci-summary:
     name: Format, lint and test
     if: ${{ always() && github.event_name != 'schedule' }}
-    needs: [quality, unit-doc, integration, lexicon-summary, dependency-audit, change-scope]
+    needs: [quality, unit-doc, integration, lexicon-summary, dependency-audit, change-scope, pr-test-reuse]
     runs-on: ubuntu-24.04
     timeout-minutes: 2
 
@@ -586,11 +616,17 @@ jobs:
           AUDIT_RESULT: ${{ needs['dependency-audit'].result }}
           SCOPE_RESULT: ${{ needs['change-scope'].result }}
           DOCS_ONLY: ${{ needs.change-scope.outputs.docs_only }}
+          REUSE_PR_TESTS: ${{ needs.pr-test-reuse.outputs.reuse }}
         run: |
           test "$AUDIT_RESULT" = "success"
           test "$QUALITY_RESULT" = "success"
           test "$SCOPE_RESULT" = "success"
-          if [ "$DOCS_ONLY" = "true" ]; then
+          if [ "$REUSE_PR_TESTS" = "true" ]; then
+            test "$UNIT_DOC_RESULT" = "skipped"
+            test "$INTEGRATION_RESULT" = "skipped"
+            test "$INVENTORY_RESULT" = "skipped"
+            exit 0
+          elif [ "$DOCS_ONLY" = "true" ]; then
             test "$UNIT_DOC_RESULT" = "skipped"
             test "$INTEGRATION_RESULT" = "success"
             echo "Documentation-only PR: Rust runtime tests are not applicable."
@@ -599,6 +635,14 @@ jobs:
             test "$INTEGRATION_RESULT" = "success"
           fi
           test "$INVENTORY_RESULT" = "success"
+
+      # The Actions jobs API records this step's name and successful completion.
+      - name: "PR #${{ github.event.pull_request.number }} tested ${{ github.sha }}"
+        if: >-
+          github.event_name == 'pull_request' && github.base_ref == 'main' &&
+          github.event.pull_request.head.repo.id == github.event.repository.id &&
+          needs.change-scope.outputs.docs_only == 'false'
+        run: echo "Runtime test gates passed for $GITHUB_SHA."
 
   release-artifact:
     name: Build release artifact
