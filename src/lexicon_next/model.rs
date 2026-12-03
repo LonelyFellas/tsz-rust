@@ -397,6 +397,9 @@ pub struct NextCapabilities {
     pub form_question_eligibility: Option<bool>,
     #[serde(skip_serializing_if = "Option::is_none")]
     #[schema(nullable = false)]
+    pub reading_spelling_speech: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    #[schema(nullable = false)]
     pub creation_snapshot: Option<bool>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub dialect_pairs: Option<bool>,

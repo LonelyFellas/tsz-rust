@@ -27,7 +27,9 @@ use crate::{
     error::{AppError, ErrorCode},
     lexicon::{
         audio_assets::dto::{AudioAsset, AudioAssetGender, AudioAssetLocale},
-        dto::{DraftFormsStepContentV3, VoiceSettingV3},
+        dto::{
+            DraftFormsStepContentV3, PronunciationSpeechSourceV3, SpellingSpeechV3, VoiceSettingV3,
+        },
         shared_forms::serialized_variants,
     },
     platform::storage::{ObjectContentType, ObjectKey, ObjectStore, PutOptions, StorageSpace},
@@ -914,6 +916,70 @@ fn spelling_variants(
     })
 }
 
+#[derive(PartialEq, Eq, Hash)]
+enum SpellingOwner {
+    Variant(Uuid),
+    Reading(Uuid, &'static str),
+}
+
+impl SpellingOwner {
+    fn at(value: &Value, path: &str) -> Option<Self> {
+        let parent = path.strip_suffix("/spelling_speech")?;
+        let id_at = |path| {
+            value
+                .pointer(path)?
+                .get("id")?
+                .as_str()?
+                .parse::<Uuid>()
+                .ok()
+        };
+        if let Some((reading, side)) = parent.rsplit_once("/synthesis/") {
+            let side = match side {
+                "uk" => "uk",
+                "us" => "us",
+                _ => return None,
+            };
+            return Some(Self::Reading(id_at(reading)?, side));
+        }
+        Some(Self::Variant(id_at(parent)?))
+    }
+}
+
+type ReadingSpellingKey = (Uuid, Uuid, Uuid, Uuid, &'static str);
+type ReadingSpelling<'a> = (
+    &'a str,
+    Option<PronunciationSpeechSourceV3>,
+    &'a SpellingSpeechV3,
+);
+
+fn reading_spellings(
+    forms: &DraftFormsStepContentV3,
+) -> HashMap<ReadingSpellingKey, ReadingSpelling<'_>> {
+    let mut spellings = HashMap::new();
+    for pos in &forms.pos {
+        for form in &pos.forms {
+            for variant in form.regional_variants.variants() {
+                for reading in variant.pronunciations {
+                    let Some(synthesis) = &reading.synthesis else {
+                        continue;
+                    };
+                    for (side, candidate) in [("uk", &synthesis.uk), ("us", &synthesis.us)] {
+                        if let Some(candidate) = candidate
+                            && let Some(speech) = &candidate.spelling_speech
+                        {
+                            spellings.insert(
+                                (pos.pos_id, form.id, variant.id, reading.id, side),
+                                (variant.spelling.as_str(), candidate.source, speech.as_ref()),
+                            );
+                        }
+                    }
+                }
+            }
+        }
+    }
+    spellings
+}
+
 pub(crate) async fn validate_draft_form_bindings(
     conn: &mut sqlx::PgConnection,
     entry: Uuid,
@@ -926,7 +992,13 @@ pub(crate) async fn validate_draft_form_bindings(
         let before: HashMap<_, _> = spelling_variants(previous).collect();
         for (key @ (_, _, variant_id), variant) in spelling_variants(forms) {
             if before.get(&key) == Some(&variant) {
-                retained.insert(variant_id.to_string());
+                retained.insert(SpellingOwner::Variant(variant_id));
+            }
+        }
+        let before = reading_spellings(previous);
+        for (key @ (_, _, _, reading, side), spelling) in reading_spellings(forms) {
+            if before.get(&key) == Some(&spelling) {
+                retained.insert(SpellingOwner::Reading(reading, side));
             }
         }
     }
@@ -938,7 +1010,7 @@ async fn validate_bindings_inner(
     value: &Value,
     current: Option<(Uuid, &crate::lexicon::dto::DraftFormsStepContentV3)>,
     batch: Option<&crate::lexicon::service::v3_publication::PublicationBatchContext>,
-    retained_spelling_ids: Option<&HashSet<String>>,
+    retained_spelling: Option<&HashSet<SpellingOwner>>,
 ) -> Result<(), AppError> {
     fn profiles(
         value: &Value,
@@ -963,7 +1035,7 @@ async fn validate_bindings_inner(
         }
         Ok(())
     }
-    let form_catalog = retained_spelling_ids.map(|_| super::dubbing::PlaybackCatalogCache::new());
+    let form_catalog = retained_spelling.map(|_| super::dubbing::PlaybackCatalogCache::new());
     let mut pools = vec![];
     profiles(value, &mut pools)?;
     for pool in &pools {
@@ -1171,12 +1243,10 @@ async fn validate_bindings_inner(
             && is_active(&reference)
             && let Some(profile) = &reference.profile
         {
-            let retained_spelling = reference
-                .path
-                .strip_suffix("/spelling_speech")
-                .and_then(|path| value.pointer(path))
-                .and_then(|variant| variant.get("id")?.as_str())
-                .is_some_and(|id| retained_spelling_ids.is_some_and(|ids| ids.contains(id)));
+            let retained_spelling = retained_spelling.is_some_and(|owners| {
+                SpellingOwner::at(value, &reference.path)
+                    .is_some_and(|owner| owners.contains(&owner))
+            });
             super::dubbing::validate_setting(
                 conn,
                 profile,

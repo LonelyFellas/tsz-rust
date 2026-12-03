@@ -382,14 +382,10 @@ async fn call_with_spelling_accent_capability(
         .method(method)
         .uri(uri)
         .header(header::AUTHORIZATION, format!("Bearer {bearer}"))
-        .header(
-            "X-TSZ-Voice-Versions",
-            if publication_audio::generated_contract() {
-                "v3"
-            } else {
-                "v1"
-            },
-        );
+        .header("X-TSZ-Voice-Versions", publication_audio::voice_contract());
+    if publication_audio::voice_contract() == "v6" {
+        builder = builder.header("X-TSZ-Voice-Locales", "v1");
+    }
     if markup {
         builder = builder.header("X-TSZ-Spelling-Markup", "v1");
     }
@@ -467,7 +463,7 @@ async fn call_with_spelling_accent_capability(
         assert_eq!(
             vary.as_ref().and_then(|value| value.to_str().ok()),
             Some(
-                "x-tsz-spelling-markup, x-tsz-spelling-speech, x-tsz-spelling-accent-content, x-tsz-phoneme-speech, x-tsz-sentence-formatting, x-tsz-form-contents, x-tsz-form-content-reassignment, x-tsz-multiple-spellings, x-tsz-voice-versions, x-tsz-voice-locales, x-tsz-voice-models"
+                "x-tsz-spelling-markup, x-tsz-spelling-speech, x-tsz-spelling-accent-content, x-tsz-phoneme-speech, x-tsz-reading-spelling-speech, x-tsz-sentence-formatting, x-tsz-form-contents, x-tsz-form-content-reassignment, x-tsz-multiple-spellings, x-tsz-voice-versions, x-tsz-voice-locales, x-tsz-voice-models"
             )
         );
     }

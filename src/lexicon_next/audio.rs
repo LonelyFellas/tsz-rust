@@ -21,6 +21,10 @@ pub(super) async fn persist(
     let mut serialized = serde_json::to_value(&*draft).map_err(AppError::internal)?;
     persist_value(conn, actor, Owner::Entry(entry), &mut serialized).await?;
     *draft = serde_json::from_value(serialized).map_err(AppError::internal)?;
+    if let Some(editor) = &draft.form_editor {
+        // Recording metadata now comes from the asset registry, including its locale.
+        super::forms::validate(editor, &mut HashSet::new())?;
+    }
     super::grammar::validate_audio_scope(draft)?;
     super::definitions::validate(draft)
 }

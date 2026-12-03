@@ -1,5 +1,5 @@
 //! Reuse the V1 authoring contract, never its entry IDs or storage.
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 
 use sqlx::PgConnection;
 use uuid::Uuid;
@@ -9,6 +9,77 @@ use crate::{
     error::{AppError, ErrorCode},
     lexicon::dto::*,
 };
+
+pub(super) fn reading_spelling_supported(headers: &axum::http::HeaderMap) -> bool {
+    headers
+        .get("x-tsz-reading-spelling-speech")
+        .is_some_and(|value| value == "v1")
+}
+
+fn reading_variants(draft: &mut NextDraft) -> impl Iterator<Item = &mut FormContentVariantV3> {
+    draft
+        .form_editor
+        .iter_mut()
+        .flat_map(|editor| &mut editor.contents)
+        .flat_map(|content| content.regional_variants.variants_mut())
+}
+
+pub(super) fn hide_reading_spelling(draft: &mut NextDraft) {
+    for variant in reading_variants(draft) {
+        for synthesis in variant
+            .pronunciations
+            .iter_mut()
+            .filter_map(|row| row.synthesis.as_mut())
+        {
+            for candidate in [&mut synthesis.uk, &mut synthesis.us].into_iter().flatten() {
+                candidate.spelling_speech = None;
+            }
+        }
+    }
+}
+
+pub(super) fn preserve_reading_spelling(draft: &mut NextDraft, previous: &NextDraft) {
+    let mut old = HashMap::new();
+    for content in previous
+        .form_editor
+        .iter()
+        .flat_map(|editor| &editor.contents)
+    {
+        for (_, variant) in content.regional_variants.variants() {
+            for row in &variant.pronunciations {
+                let Some(synthesis) = &row.synthesis else {
+                    continue;
+                };
+                old.insert((variant.id, row.id), (&variant.spelling, synthesis));
+            }
+        }
+    }
+    for variant in reading_variants(draft) {
+        for row in &mut variant.pronunciations {
+            let Some((spelling, before)) = old.get(&(variant.id, row.id)) else {
+                continue;
+            };
+            if *spelling != &variant.spelling {
+                continue;
+            }
+            let Some(after) = &mut row.synthesis else {
+                continue;
+            };
+            for (candidate, previous) in [(&mut after.uk, &before.uk), (&mut after.us, &before.us)]
+            {
+                if let (Some(candidate), Some(previous)) = (candidate, previous)
+                    && candidate.spelling_speech.is_none()
+                    && previous.spelling_speech.is_some()
+                {
+                    candidate
+                        .spelling_speech
+                        .clone_from(&previous.spelling_speech);
+                    candidate.source = candidate.source.or(previous.source);
+                }
+            }
+        }
+    }
+}
 
 pub(super) fn validate(
     editor: &SharedFormsStepContentV3,

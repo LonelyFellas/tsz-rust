@@ -58,6 +58,7 @@ pub fn capabilities() -> NextCapabilities {
         publishing: true,
         form_editor: None,
         form_question_eligibility: None,
+        reading_spelling_speech: None,
         sense_groups: None,
     }
 }
