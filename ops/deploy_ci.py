@@ -18,6 +18,7 @@ import uuid
 import zipfile
 
 from artifact_test_runtime import IsolatedRuntime, NoRedirect, VerificationError, digest
+from cutover_rehearsal_stage import failure_reason as rehearsal_failure_reason
 from deploy_test import Controller, DeploymentError, atomic_json, build_plan, measured_phase
 from deployment_manifest import validate_manifest as validate_deployment
 from deployment_transport import GithubGate, REPOSITORY, SshHost
@@ -241,8 +242,12 @@ def run_overlap_rehearsal(old, new):
     inventory = ["docker", "ps", "-aq", "--no-trunc", "--filter", "label=" + label, "--filter", f"name=^/{name}$"]
     try:
         subprocess.run(args, capture_output=True, check=True, timeout=60)
-        result = subprocess.run(["docker", "start", "-a", name], capture_output=True, text=True, timeout=300)
-        require(result.returncode == 0, "overlap_rehearsal_failed")
+        try:
+            result = subprocess.run(["docker", "start", "-a", name], capture_output=True, text=True, timeout=300)
+        except subprocess.TimeoutExpired as error:
+            raise DeploymentError(rehearsal_failure_reason(error.stderr, timed_out=True)) from None
+        if result.returncode:
+            raise DeploymentError(rehearsal_failure_reason(result.stderr))
         return json.loads(result.stdout)
     finally:
         # Creation may have completed even if its client timed out or received SIGTERM.

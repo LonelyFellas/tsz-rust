@@ -24,6 +24,7 @@ import time
 import uuid
 from unittest.mock import patch
 
+from cutover_rehearsal_stage import RehearsalStage
 import deployment_business_smoke as fixtures
 import deployment_host as host
 import deployment_slots as slots
@@ -121,10 +122,12 @@ def live(args, root, stack):
     def start(slot):
         return launch(slot.unit, [slot.binary], env={**env, "PORT": str(slot.port)})
 
+    RehearsalStage.FIRST_API_READY.announce()
     start(old)
     slots.wait_until(lambda: slots.ready(old), "first_api_ready")
     # A standby may wait for ownership, but losing its supervisor must take
     # it out of service while the old instance still owns traffic and jobs.
+    RehearsalStage.STANDBY.announce()
     invalid_owner = root / "unreadable-owner"
     invalid_owner.mkdir()
     invalid_owner.with_suffix(".lock").touch()
@@ -136,6 +139,7 @@ def live(args, root, stack):
     assert "deployment_worker_supervisor_failed" in (root / "broken-standby.log").read_text()
     assert not slots.ready(target) and slots.ready(old)
     try:
+        RehearsalStage.PROXY.announce()
         run([*nginx, "-t"])
     except subprocess.CalledProcessError as error:
         raise RuntimeError(error.stderr.decode()) from error
@@ -182,6 +186,7 @@ AllowUsers {user}
                "-p", str(ssh_port), "-T", f"{user}@127.0.0.1"]
         run([*ssh, "true"])
 
+    RehearsalStage.AUTH.announce()
     web, admin = slots.HOSTS
     actor = uuid.uuid4()
     phone = "13900012123"
@@ -298,6 +303,7 @@ AllowUsers {user}
 
         with patch.object(host, "run", side_effect=adapter), patch.object(slots, "nginx_workers", worker_ids), \
                 patch.object(slots, "workers_drained", drained), patch.object(slots, "connections_drained", connections_drained):
+            RehearsalStage.ROUTE_SWITCH.announce()
             slots.verify_route(adapter, old)
             with patch.object(host, "formal_identity"):
                 try:
@@ -322,6 +328,7 @@ AllowUsers {user}
 
             # PostgreSQL holds the production list-writer lock while the old API
             # is already processing one real, uniquely identified write.
+            RehearsalStage.IN_FLIGHT_WRITE.announce()
             blocker = subprocess.Popen(pg, text=True, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
             try:
                 blocker.stdin.write("BEGIN; SELECT pg_advisory_xact_lock(hashtextextended('lexicon_next.list-writer',0)); SELECT 'locked';\n")
@@ -367,6 +374,7 @@ AllowUsers {user}
                 "target_language": "en", "kind": "word", "headword": "candidatefixture",
             }, token=token)
             assert status == 201 and served == str(target.port)
+            RehearsalStage.ROLLBACK.announce()
             host.switch_overlap_route(plan, old, key="rollback_route")
             host.drain_overlap(plan, target, old, key="rollback_route")
             assert request(admin, "GET", f"admin/lexicon-next/entries/{entry['id']}", token=token)[1] == str(old.port)
@@ -380,6 +388,7 @@ AllowUsers {user}
             host.switch_overlap_route(plan, target, key="second_forward_route")
             host.drain_overlap(plan, old, target, key="second_forward_route")
 
+        RehearsalStage.WORKER_HANDOFF.announce()
         assert "deployment_workers_started" in (root / "first.log").read_text()
         assert "deployment_workers_started" not in (root / "second.log").read_text()
         stop(processes[old.unit])
@@ -388,6 +397,7 @@ AllowUsers {user}
         slots.atomic_text(owner, f"{target.port}\n")
         slots.wait_until(slots.worker_lock_held, "worker_handoff_timeout")
         slots.wait_until(lambda: "deployment_workers_started" in (root / "second.log").read_text(), "worker_start_missing")
+        RehearsalStage.TRAFFIC.announce()
         slots.wait_until(lambda: all(evidence[(path, str(slot.port))] >= 3 for slot in (old, target) for path in
                          ("i18n/capabilities?surface=web", "admin/profile", "admin/auth/refresh")), "insufficient_traffic")
     halt.set()
@@ -410,6 +420,8 @@ if __name__ == "__main__":
     parser.add_argument("--sshd", help="OpenSSH server executable for a real loopback disconnect test")
     parser.add_argument("--template", type=Path, required=True)
     args = parser.parse_args()
+    RehearsalStage.SETUP.announce()
     assert hashlib.sha256(args.bridge.read_bytes()).digest() != hashlib.sha256(args.candidate.read_bytes()).digest()
     with tempfile.TemporaryDirectory(prefix="tsz-api-cutover-") as directory, contextlib.ExitStack() as cleanup:
         live(args, Path(directory), cleanup)
+        RehearsalStage.CLEANUP.announce()
