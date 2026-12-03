@@ -132,6 +132,40 @@ class DeploymentTests(unittest.TestCase):
             self.assertFalse(ci.publication_input("docs/features/plan.md"))
             self.assertFalse(ci.publication_input("tests/boundary.rs"))
 
+    def test_failed_overlap_reports_only_the_probe_stage_after_cleanup(self):
+        cases = [
+            ("first_api_ready", False, "overlap_rehearsal_failed:first_api_ready"),
+            ("worker_handoff", False, "overlap_rehearsal_failed:worker_handoff"),
+            ("worker_handoff", True, "overlap_rehearsal_timeout:worker_handoff"),
+            ("unknown", False, "overlap_rehearsal_failed"),
+        ]
+        for stage, timed_out, expected in cases:
+            with self.subTest(stage=stage, timed_out=timed_out), tempfile.TemporaryDirectory() as directory:
+                commands = []
+
+                def docker(args, **kwargs):
+                    action = args[1]
+                    commands.append(action)
+                    if action == "start":
+                        stderr = f"cutover-stage=setup\ncutover-stage={stage}\nsensitive diagnostic\n"
+                        if timed_out:
+                            raise subprocess.TimeoutExpired(args, 300, stderr=stderr.encode())
+                        return subprocess.CompletedProcess(args, 1, stdout="", stderr=stderr)
+                    owned = action == "ps" and "rm" not in commands
+                    return subprocess.CompletedProcess(args, 0, stdout="owned" if owned else "")
+
+                def deploy(*args, **kwargs):
+                    return ci.run_overlap_rehearsal(Path("old"), Path("new"))
+
+                with patch.object(ci.subprocess, "run", side_effect=docker), patch.object(ci, "deploy", deploy), \
+                        patch.object(ci.signal, "signal"), patch.dict(os.environ, GITHUB_STEP_SUMMARY=""):
+                    status = ci.main(["deploy", "--sha", "b" * 40, "--run-id", "1", "--attempt", "1",
+                                      "--directory", directory])
+                result = json.loads((Path(directory) / "result.json").read_text())
+                self.assertEqual(status, 1)
+                self.assertEqual(result["reason"], expected)
+                self.assertEqual(commands[-3:], ["ps", "rm", "ps"])
+
     def test_uncertain_container_create_cleans_owned_container_and_volumes(self):
         for created in (False, True):
             with self.subTest(created=created):
