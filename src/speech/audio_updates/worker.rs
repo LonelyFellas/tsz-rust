@@ -234,7 +234,7 @@ async fn effective(
         result.extend(match groups {
             Some(groups) => {
                 super::super::dubbing::resolve_in_groups(
-                    conn, profile, accent, &content, native, groups,
+                    conn, profile, accent, &content, native, groups, None,
                 )
                 .await?
             }

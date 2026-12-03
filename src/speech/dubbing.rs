@@ -82,6 +82,7 @@ pub async fn resolve(
         )
         .then_some(source_locale),
         &groups,
+        None,
     )
     .await?;
     for voice in &voices {
@@ -197,6 +198,9 @@ fn setting(item: &DubbingRecommendation) -> VoiceSettingV3 {
     }
 }
 
+/// Reuse only within one draft form binding check. Empty or inactive profiles never load it.
+pub(crate) type PlaybackCatalogCache = tokio::sync::OnceCell<Vec<sqlx::postgres::PgRow>>;
+
 pub async fn resolve_in(
     conn: &mut PgConnection,
     profile: &VoiceProfileV3,
@@ -204,13 +208,33 @@ pub async fn resolve_in(
     content: &crate::lexicon::dto::RichTextV2,
     native_locale: Option<&str>,
 ) -> Result<Vec<VoiceSettingV3>, AppError> {
+    resolve_with_catalog(conn, profile, accent, content, native_locale, None).await
+}
+
+pub(super) async fn resolve_with_catalog(
+    conn: &mut PgConnection,
+    profile: &VoiceProfileV3,
+    accent: &str,
+    content: &crate::lexicon::dto::RichTextV2,
+    native_locale: Option<&str>,
+    catalog: Option<&PlaybackCatalogCache>,
+) -> Result<Vec<VoiceSettingV3>, AppError> {
     let groups: Value =
         sqlx::query_scalar("SELECT groups FROM speech.dubbing_groups WHERE singleton")
             .fetch_one(&mut *conn)
             .await
             .map_err(AppError::internal)?;
     let groups: Vec<DubbingGroup> = serde_json::from_value(groups).map_err(AppError::internal)?;
-    resolve_in_groups(conn, profile, accent, content, native_locale, &groups).await
+    resolve_in_groups(
+        conn,
+        profile,
+        accent,
+        content,
+        native_locale,
+        &groups,
+        catalog,
+    )
+    .await
 }
 
 pub(crate) async fn validate_pool_identities(
@@ -338,16 +362,20 @@ pub(crate) async fn resolve_in_groups(
     content: &crate::lexicon::dto::RichTextV2,
     native_locale: Option<&str>,
     groups: &[DubbingGroup],
+    catalog: Option<&PlaybackCatalogCache>,
 ) -> Result<Vec<VoiceSettingV3>, AppError> {
     validate_pool_identities(conn, profile).await?;
-    let rows = playback_catalog(conn).await?;
-    let eligible = |setting: &VoiceSettingV3| {
-        setting_available(&rows, setting, accent, content, native_locale)
-    };
+    let fresh = PlaybackCatalogCache::new();
+    let rows = catalog
+        .unwrap_or(&fresh)
+        .get_or_try_init(|| playback_catalog(conn))
+        .await?;
+    let eligible =
+        |setting: &VoiceSettingV3| setting_available(rows, setting, accent, content, native_locale);
     let mut resolved = resolve_profile(profile, groups, accent, eligible);
     // Only inheritance may fall back to a deterministic eligible catalog voice.
     if resolved.is_empty() && profile.mode(accent) == Some(VoiceProfileModeV3::Inherit) {
-        for row in &rows {
+        for row in rows {
             let candidate = VoiceSettingV3 {
                 accent: None,
                 output_format: None,
@@ -405,6 +433,11 @@ pub(crate) async fn resolve_in_groups(
     Ok(resolved)
 }
 
+pub(crate) struct DraftFormCheck<'a> {
+    pub catalog: &'a PlaybackCatalogCache,
+    pub retained_spelling: bool,
+}
+
 pub(crate) async fn validate_setting(
     conn: &mut PgConnection,
     profile: &VoiceProfileV3,
@@ -412,7 +445,7 @@ pub(crate) async fn validate_setting(
     setting: &VoiceSettingV3,
     current: Option<(Uuid, &crate::lexicon::dto::DraftFormsStepContentV3)>,
     batch: Option<&crate::lexicon::service::v3_publication::PublicationBatchContext>,
-    retained_spelling: bool,
+    draft_spelling: Option<DraftFormCheck<'_>>,
 ) -> Result<(), AppError> {
     if profile.dubbing.is_none() {
         return Ok(());
@@ -431,7 +464,7 @@ pub(crate) async fn validate_setting(
     let content = source
         .resolve_with_forms(conn, locale.as_str(), current, batch)
         .await?;
-    let resolved = resolve_in(
+    let resolved = resolve_with_catalog(
         conn,
         profile,
         &accent,
@@ -441,6 +474,7 @@ pub(crate) async fn validate_setting(
             super::generated_source::GeneratedSpeechSource::Phoneme { .. }
         )
         .then_some(locale.as_str()),
+        draft_spelling.as_ref().map(|check| check.catalog),
     )
     .await?;
     let voice = Voice::new(
@@ -471,7 +505,8 @@ pub(crate) async fn validate_setting(
             .remove("output_format");
         value
     };
-    if !(retained_spelling && profile.mode(&accent) == Some(VoiceProfileModeV3::Inherit))
+    if !(draft_spelling.is_some_and(|check| check.retained_spelling)
+        && profile.mode(&accent) == Some(VoiceProfileModeV3::Inherit))
         && !resolved
             .iter()
             .any(|candidate| effect(candidate) == effect(setting))

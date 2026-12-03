@@ -465,7 +465,7 @@ impl GeneratedAudioService {
                 &input.setting,
                 None,
                 None,
-                false,
+                None,
             )
             .await?;
         }
@@ -884,7 +884,7 @@ pub(crate) async fn validate_bindings_with_forms(
     current: Option<(Uuid, &crate::lexicon::dto::DraftFormsStepContentV3)>,
     batch: Option<&crate::lexicon::service::v3_publication::PublicationBatchContext>,
 ) -> Result<(), AppError> {
-    validate_bindings_inner(conn, value, current, batch, &HashSet::new()).await
+    validate_bindings_inner(conn, value, current, batch, None).await
 }
 
 fn spelling_variants(
@@ -930,7 +930,7 @@ pub(crate) async fn validate_draft_form_bindings(
             }
         }
     }
-    validate_bindings_inner(conn, &value, Some((entry, forms)), None, &retained).await
+    validate_bindings_inner(conn, &value, Some((entry, forms)), None, Some(&retained)).await
 }
 
 async fn validate_bindings_inner(
@@ -938,7 +938,7 @@ async fn validate_bindings_inner(
     value: &Value,
     current: Option<(Uuid, &crate::lexicon::dto::DraftFormsStepContentV3)>,
     batch: Option<&crate::lexicon::service::v3_publication::PublicationBatchContext>,
-    retained_spelling_ids: &HashSet<String>,
+    retained_spelling_ids: Option<&HashSet<String>>,
 ) -> Result<(), AppError> {
     fn profiles(
         value: &Value,
@@ -963,6 +963,7 @@ async fn validate_bindings_inner(
         }
         Ok(())
     }
+    let form_catalog = retained_spelling_ids.map(|_| super::dubbing::PlaybackCatalogCache::new());
     let mut pools = vec![];
     profiles(value, &mut pools)?;
     for pool in &pools {
@@ -1046,7 +1047,7 @@ async fn validate_bindings_inner(
             let content = source
                 .resolve_with_forms(conn, locale, current, batch)
                 .await?;
-            super::dubbing::resolve_in(
+            super::dubbing::resolve_with_catalog(
                 conn,
                 profile,
                 accent,
@@ -1056,6 +1057,7 @@ async fn validate_bindings_inner(
                     super::generated_source::GeneratedSpeechSource::Phoneme { .. }
                 )
                 .then_some(locale),
+                form_catalog.as_ref(),
             )
             .await?;
         }
@@ -1174,7 +1176,7 @@ async fn validate_bindings_inner(
                 .strip_suffix("/spelling_speech")
                 .and_then(|path| value.pointer(path))
                 .and_then(|variant| variant.get("id")?.as_str())
-                .is_some_and(|id| retained_spelling_ids.contains(id));
+                .is_some_and(|id| retained_spelling_ids.is_some_and(|ids| ids.contains(id)));
             super::dubbing::validate_setting(
                 conn,
                 profile,
@@ -1182,7 +1184,12 @@ async fn validate_bindings_inner(
                 &reference.setting,
                 current,
                 batch,
-                retained_spelling,
+                form_catalog
+                    .as_ref()
+                    .map(|catalog| super::dubbing::DraftFormCheck {
+                        catalog,
+                        retained_spelling,
+                    }),
             )
             .await?;
         }
