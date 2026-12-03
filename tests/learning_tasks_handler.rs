@@ -9,6 +9,33 @@ use uuid::Uuid;
 use wordlists_support::historical_run_entry;
 
 #[sqlx::test]
+async fn mixed_historical_wordlist_preview_counts_the_retired_source(pool: PgPool) {
+    let (state, auth, list) = setup(&pool).await;
+    let legacy = wordlists_support::full_entry(&pool, "historical").await;
+    sqlx::query("INSERT INTO wordlist_items(wordlist_id,entry_id,position) VALUES($1,$2,1)")
+        .bind(list)
+        .bind(legacy)
+        .execute(&pool)
+        .await
+        .unwrap();
+    let (status, preview) = call(
+        &state,
+        &auth,
+        "POST",
+        "/api/v1/me/learning-tasks/preview",
+        json!({"task_type":"longterm","wordlist_ids":[list]}),
+    )
+    .await;
+    assert_eq!(status, 200, "{preview}");
+    assert_eq!(preview["entry_count"], 2);
+    assert_eq!(
+        preview["eligible_count"], 2,
+        "only the reviewed entry's two senses qualify"
+    );
+    assert_eq!(preview["exclusions"]["unavailable_entries"], 1);
+}
+
+#[sqlx::test]
 async fn archive_impact_is_private_aggregate_deduplicated_and_revision_checked(pool: PgPool) {
     use wordlists_support::{admin, admin_call};
     let (state, auth, list) = setup(&pool).await;

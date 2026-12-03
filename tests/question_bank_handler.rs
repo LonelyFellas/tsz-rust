@@ -1092,6 +1092,154 @@ async fn source_withdrawal_hides_unanswered_choice_and_blocks_answers(pool: PgPo
     assert_eq!(result.0, 409);
 }
 #[sqlx::test]
+async fn historical_spelling_cycle_cannot_materialize_retired_units(pool: PgPool) {
+    let mut f = fixture(&pool).await;
+    let entries = [f.entries[0], f.entries[1]];
+    fixture_list(&mut f, &entries).await;
+    let mut input = preview(&f);
+    input["task_type"] = json!("longterm");
+    input["daily_question_count"] = Value::Null;
+    input["question_type"] = json!("spelling_zh_to_en");
+    let (status, eligibility) = call(
+        &f,
+        "POST",
+        "/api/v1/me/learning-plans/preview",
+        input.clone(),
+    )
+    .await;
+    assert_eq!(status, 200, "{eligibility}");
+    input["name"] = json!("切换前的拼写计划");
+    input["idempotency_key"] = json!(Uuid::now_v7());
+    input["preview_fingerprint"] = eligibility["preview_fingerprint"].clone();
+    let (status, created) = call(&f, "POST", "/api/v1/me/learning-plans", input).await;
+    assert_eq!(status, 200, "{created}");
+    let task = created["task"]["id"].as_str().unwrap();
+    let legacy =
+        wordlists_support::historical_run_entry(&pool, f.list, f.entries[0], "apple").await;
+    let carried: i64 =
+        sqlx::query_scalar("SELECT count(*) FROM learning_cycle_units WHERE entry_id=$1")
+            .bind(legacy)
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+    assert_eq!(carried, 1);
+    let (status, result) = call(
+        &f,
+        "POST",
+        &format!("/api/v1/me/learning-plans/{task}/runs"),
+        learning_tasks_support::start_body(None),
+    )
+    .await;
+    assert_eq!(
+        status, 200,
+        "the remaining reviewed entry can still be practiced: {result}"
+    );
+    let new_questions: Vec<Uuid> =
+        sqlx::query_scalar("SELECT entry_id FROM learning_questions WHERE run_id=$1")
+            .bind(serde_json::from_value::<Uuid>(result["id"].clone()).unwrap())
+            .fetch_all(&pool)
+            .await
+            .unwrap();
+    assert_eq!(
+        new_questions,
+        vec![entries[1]],
+        "retired units must never be copied into a new run"
+    );
+}
+
+#[sqlx::test]
+async fn answered_choice_with_historical_distractor_obeys_current_visibility(pool: PgPool) {
+    use sha2::{Digest, Sha256};
+    use tsz_rust::question_bank::dto::QuestionCandidate;
+    let f = fixture(&pool).await;
+    let run = open(&f, &plan(&f).await).await;
+    let page = questions(&f, &run).await;
+    let question = &page["items"][0];
+    let question_id: Uuid = serde_json::from_value(question["id"].clone()).unwrap();
+    let option = question["options"][0]["option_id"].as_str().unwrap();
+    let (status, answer) = call(
+        &f,
+        "POST",
+        &learning_tasks_support::answer_path(&run),
+        learning_tasks_support::answer_body(question, option),
+    )
+    .await;
+    assert_eq!(status, 200, "{answer}");
+    let before = questions(&f, &run).await;
+
+    // Reconstruct the stored form of a pre-cutover option from its frozen content.
+    // V3 fingerprints bind the candidate to the publication, without the Next review generation.
+    let mut snapshot: Value =
+        sqlx::query_scalar("SELECT answer_snapshot FROM learning_questions WHERE id=$1")
+            .bind(question_id)
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+    let content = &mut snapshot["choice"]["content"];
+    let target = content["target"]["source"]["entry_id"].clone();
+    let stored = content["options"]
+        .as_array_mut()
+        .unwrap()
+        .iter_mut()
+        .find(|opt| opt["candidate"]["source"]["entry_id"] != target)
+        .unwrap();
+    let mut candidate: QuestionCandidate =
+        serde_json::from_value(stored["candidate"].clone()).unwrap();
+    let replaced = candidate.source.entry_id;
+    let legacy = wordlists_support::entry(&pool, &candidate.spelling).await;
+    let legacy_publication: Uuid = sqlx::query_scalar(
+        "UPDATE lexicon.entry_publications legacy SET snapshot=legacy.snapshot || jsonb_build_object('forms',p.snapshot->'forms','meanings',p.snapshot->'meanings') FROM learning_source.current_publications p WHERE legacy.entry_id=$1 AND p.entry_id=$2 RETURNING legacy.id")
+        .bind(legacy).bind(replaced).fetch_one(&pool).await.unwrap();
+    candidate.source.entry_id = legacy;
+    candidate.source.publication_id = legacy_publication;
+    let fingerprint = |bytes: Vec<u8>| {
+        Sha256::digest(bytes)
+            .iter()
+            .map(|byte| format!("{byte:02x}"))
+            .collect::<String>()
+    };
+    candidate.candidate_ref = fingerprint(serde_json::to_vec(&candidate.source).unwrap());
+    candidate.other_definitions.clear(); // This V3 word has one Chinese definition and no equivalents.
+    candidate.content_fingerprint.clear();
+    candidate.content_fingerprint = fingerprint(serde_json::to_vec(&candidate).unwrap());
+    stored["candidate"] = serde_json::to_value(candidate).unwrap();
+    sqlx::query("UPDATE learning_questions SET answer_snapshot=$1 WHERE id=$2")
+        .bind(snapshot)
+        .bind(question_id)
+        .execute(&pool)
+        .await
+        .unwrap();
+
+    wordlists_support::next::review(&pool, replaced, false).await;
+    let historical = questions(&f, &run).await;
+    assert_eq!(
+        historical["items"][0]["content_available"], true,
+        "{historical}"
+    );
+    assert_eq!(
+        historical["items"][0]["prompt"],
+        before["items"][0]["prompt"]
+    );
+    assert_eq!(
+        historical["items"][0]["feedback"],
+        before["items"][0]["feedback"]
+    );
+    assert!(historical["items"][0]["feedback"].is_object());
+    // Only three eligible Next words remain. A new run cannot fill the fourth slot from V3.
+    assert_spelling_fallback(&f).await;
+    sqlx::query("UPDATE lexicon.entries SET teaching_eligible=false WHERE id=$1")
+        .bind(legacy)
+        .execute(&pool)
+        .await
+        .unwrap();
+    let hidden = questions(&f, &run).await;
+    let row = &hidden["items"][0];
+    assert_eq!(row["answered"], true);
+    assert_eq!(row["content_available"], false);
+    assert!(row["prompt"].is_null() && row["feedback"].is_null());
+}
+
+#[sqlx::test]
 async fn legacy_full_choice_snapshots_do_not_require_bank_records(pool: PgPool) {
     let f = fixture(&pool).await;
     let p = plan(&f).await;

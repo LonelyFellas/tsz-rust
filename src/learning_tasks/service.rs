@@ -122,6 +122,10 @@ pub(super) async fn candidates_for_sources(
     policy: Option<&str>,
 ) -> Result<CandidatePool, AppError> {
     let entries: HashSet<_> = access.ordered.iter().map(|(_, e)| e).collect();
+    let unavailable_entries = entries
+        .iter()
+        .filter(|e| access.new_learning_publication(e).is_none())
+        .count() as i64;
     let mut candidates = if choice {
         crate::question_bank::learning::build_pool(
             tx,
@@ -135,10 +139,7 @@ pub(super) async fn candidates_for_sources(
     } else {
         build_candidates(&access.learning_sources(&context.english_variant)?, context)?
     };
-    candidates.exclusions.unavailable_entries = entries
-        .iter()
-        .filter(|e| !access.entries.contains_key(e))
-        .count() as i64;
+    candidates.exclusions.unavailable_entries = unavailable_entries;
     if crate::question_bank::learning::is_strict(policy) {
         strict_choice_preview(&mut candidates, access, context)?;
         return Ok(candidates);
@@ -156,10 +157,7 @@ pub(super) async fn candidates_for_sources(
         });
         candidates.candidates.extend(spelling.candidates);
         candidates.exclusions = spelling.exclusions;
-        candidates.exclusions.unavailable_entries = entries
-            .iter()
-            .filter(|e| !access.entries.contains_key(e))
-            .count() as i64;
+        candidates.exclusions.unavailable_entries = unavailable_entries;
     }
     if wordlist {
         for source in &access.custom {

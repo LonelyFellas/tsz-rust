@@ -16,6 +16,38 @@ async fn enroll(pool: &PgPool, user: Uuid) {
 }
 
 #[sqlx::test]
+async fn historical_spelling_answer_is_graded_without_creating_memory(pool: PgPool) {
+    let (mut state, auth, list) = setup(&pool).await;
+    state.learning_memory_enabled = true;
+    enroll(&pool, auth.subject).await;
+    let task = create(&state, &auth, list, "longterm").await;
+    let run = start(&state, &auth, &task).await;
+    let original = sqlx::query_scalar("SELECT entry_id FROM wordlist_items WHERE wordlist_id=$1")
+        .bind(list)
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+    let legacy = wordlists_support::historical_run_entry(&pool, list, original, "apple").await;
+    // Keep all node IDs and answers consistent, as in a genuinely issued legacy question.
+    sqlx::query("UPDATE lexicon.entry_publications legacy SET snapshot=legacy.snapshot || jsonb_build_object('forms',p.snapshot->'forms','meanings',p.snapshot->'meanings') FROM learning_source.current_publications p JOIN lexicon.entries e ON e.id=$1 WHERE p.entry_id=$2 AND legacy.id=e.current_publication_id")
+        .bind(legacy).bind(original).execute(&pool).await.unwrap();
+    let page = questions(&state, &auth, &run).await;
+    let (status, answer) = call(
+        &state,
+        &auth,
+        "POST",
+        &answer_path(&run),
+        answer_body(&page["items"][0], "apple"),
+    )
+    .await;
+    assert_eq!(status, 200, "{answer}");
+    assert_eq!(answer["is_correct"], true);
+    let counts: (i64,i64,i64) = sqlx::query_as("SELECT (SELECT count(*) FROM learning_memories WHERE user_id=$1),(SELECT count(*) FROM learning_memory_sources WHERE user_id=$1),(SELECT count(*) FROM learning_memory_events WHERE user_id=$1)")
+        .bind(auth.subject).fetch_one(&pool).await.unwrap();
+    assert_eq!(counts, (0, 0, 0));
+}
+
+#[sqlx::test]
 async fn default_disabled_then_cross_wordlist_and_concurrent_replay(pool: PgPool) {
     let (mut state, auth, list) = setup(&pool).await;
     state.learning_memory_enabled = true;

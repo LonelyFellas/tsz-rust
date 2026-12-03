@@ -26,6 +26,19 @@ pub(crate) struct CurrentPublication {
     pub(crate) teaching_eligible: bool,
 }
 
+#[derive(Clone, Copy)]
+pub(crate) enum LearningSourceUse {
+    NewQuestion,
+    ExistingQuestion,
+}
+
+impl LearningSourceUse {
+    pub(crate) fn accepts(self, publication: &CurrentPublication) -> bool {
+        publication.teaching_eligible
+            && (publication.is_next || matches!(self, Self::ExistingQuestion))
+    }
+}
+
 impl CurrentPublication {
     /// Availability checks intentionally do not call this: an existing run uses
     /// its own prompt/answer snapshots, not the latest publication's content.

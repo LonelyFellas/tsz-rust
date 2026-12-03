@@ -140,9 +140,21 @@ pub async fn start(
                 .map(|u| u.question.id)
                 .collect()
         } else {
-            // Retain source-loss checks during materialization; exclude only invalid question content.
+            // Long-term runs recheck current source availability during materialization.
+            // A pre-cutover unit must never copy a retired target or option into a new run.
+            let retired: Vec<Uuid> = sqlx::query_scalar(
+                "SELECT u.id FROM learning_cycle_units u WHERE u.cycle_id=$1 AND EXISTS (
+                    SELECT 1 FROM (
+                        SELECT u.entry_id AS id
+                        UNION ALL
+                        SELECT (o #>> '{candidate,source,entry_id}')::uuid
+                          FROM jsonb_array_elements(u.answer_snapshot #> '{choice,content,options}') o
+                    ) refs JOIN learning_source.identities i ON i.legacy_id=refs.id
+                )",
+            ).bind(c.id).fetch_all(&mut *tx).await.map_err(AppError::internal)?;
+            let retired: std::collections::HashSet<_> = retired.into_iter().collect();
             rows.iter()
-                .filter(|u| valid_question(&u.question))
+                .filter(|u| !retired.contains(&u.question.id) && valid_question(&u.question))
                 .map(|u| u.question.id)
                 .collect()
         };
