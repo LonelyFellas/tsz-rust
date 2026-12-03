@@ -981,6 +981,12 @@ async fn published_audio_survives_draft_removal_and_reclamation(pool: PgPool) {
 
 #[sqlx::test]
 async fn publication_migration_round_trip_preserves_existing_drafts(pool: PgPool) {
+    sqlx::raw_sql(include_str!(
+        "../../migrations/20261203090000_lexicon_next_consumers.down.sql"
+    ))
+    .execute(&pool)
+    .await
+    .unwrap();
     let actor = admin(&pool, EDIT).await;
     let state = AppState::for_test(pool.clone());
     let initial = create(&state, actor).await;
@@ -2031,14 +2037,107 @@ async fn assessment_limits_distinct_choice_definitions(pool: PgPool) {
 }
 
 #[sqlx::test]
-async fn reviewed_publication_enters_mixed_wordlist_and_revocation_blocks_new_answers(
-    pool: PgPool,
-) {
+async fn dictionary_uses_frozen_next_publications_before_teaching_approval(pool: PgPool) {
+    use crate::account_deletion_support::{call as student_call, setup_bound};
+    let (state, student) = setup_bound(&pool).await;
+    let actor = admin(&pool, PUBLISH).await;
+    let (path, saved) = fixture(&state, &pool, actor).await;
+    let id = saved["id"].as_str().unwrap();
+    let detail = format!("/api/v1/dictionary/entries/{id}");
+    let old = crate::wordlists_support::full_entry(&pool, "centre").await;
+    for missing in [&detail, &format!("/api/v1/dictionary/entries/{old}")] {
+        assert_eq!(
+            student_call(&state, &student, "GET", missing, Value::Null)
+                .await
+                .0,
+            StatusCode::NOT_FOUND
+        );
+    }
+    let preview = checked(&state, actor, &path, 2, 1).await;
+    let (status, publication) = full_call(
+        &state,
+        actor,
+        "POST",
+        &format!("{path}/publications"),
+        command(&preview),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{publication}");
+    let (status, found) = student_call(
+        &state,
+        &student,
+        "GET",
+        "/api/v1/dictionary?q=centre",
+        Value::Null,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{found}");
+    assert_eq!(found["pagination"]["total"], 1, "{found}");
+    assert_eq!(found["items"][0]["content"]["entry_id"], saved["id"]);
+    let (status, entry) = student_call(&state, &student, "GET", &detail, Value::Null).await;
+    assert_eq!(status, StatusCode::OK, "{entry}");
+    assert_eq!(entry["content"]["publication_id"], publication["id"]);
+    let mut draft = saved["draft"].clone();
+    draft["headword"] = json!("unsaved-to-dictionary");
+    let (status, update) = full_call(
+        &state,
+        actor,
+        "PUT",
+        &path,
+        json!({"expected_revision":2,"draft":draft}),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{update}");
+    let (status, reread) = student_call(&state, &student, "GET", &detail, Value::Null).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(reread, entry);
+    let (_, hidden) = student_call(
+        &state,
+        &student,
+        "GET",
+        "/api/v1/dictionary?q=unsaved-to-dictionary",
+        Value::Null,
+    )
+    .await;
+    assert_eq!(hidden["pagination"]["total"], 0);
+    let (_, suggest) = student_call(
+        &state,
+        &student,
+        "GET",
+        "/api/v1/wordlists/suggestions?q=centre",
+        Value::Null,
+    )
+    .await;
+    assert_eq!(suggest["items"], json!([]));
+    let (status, rejection) = student_call(
+        &state,
+        &student,
+        "POST",
+        "/api/v1/me/wordlists",
+        crate::wordlists_support::create_body(&[old]),
+    )
+    .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "{rejection}");
+    assert!(
+        rejection["detail"].as_str().unwrap().contains("新版词库"),
+        "{rejection}"
+    );
+}
+
+#[sqlx::test]
+async fn reviewed_publication_enters_next_wordlist_and_revocation_blocks_new_answers(pool: PgPool) {
     use crate::{
         account_deletion_support::call as student_call, learning_tasks_support as learning,
         wordlists_support as lists,
     };
-    let (state, auth, _) = learning::setup(&pool).await;
+    let (state, auth) = crate::account_deletion_support::setup_bound(&pool).await;
+    sqlx::query(
+        "INSERT INTO student_profiles(user_id,cefr_level,english_variant) VALUES($1,'A1','BrE')",
+    )
+    .bind(auth.subject)
+    .execute(&pool)
+    .await
+    .unwrap();
     let author = admin(&pool, PUBLISH).await;
     let reviewer = admin(&pool, &["words.access", "words.review_assessment"]).await;
     let (path, saved) = fixture(&state, &pool, author).await;
@@ -2089,13 +2188,13 @@ async fn reviewed_publication_enters_mixed_wordlist_and_revocation_blocks_new_an
     )
     .await;
     assert_eq!(typo.1["items"][0]["entry_id"], saved["id"], "{}", typo.1);
-    let old = lists::full_entry(&pool, "legacy").await;
+
     let (s, list) = student_call(
         &state,
         &auth,
         "POST",
         "/api/v1/me/wordlists",
-        lists::create_body(&[old, entry]),
+        lists::create_body(&[entry]),
     )
     .await;
     assert_eq!(s, 200, "{list}");
@@ -2108,8 +2207,8 @@ async fn reviewed_publication_enters_mixed_wordlist_and_revocation_blocks_new_an
         Value::Null,
     )
     .await;
-    assert_eq!(rows["items"].as_array().unwrap().len(), 2, "{rows}");
-    assert_eq!(rows["items"][1]["entry"]["publication_id"], p["id"]);
+    assert_eq!(rows["items"].as_array().unwrap().len(), 1, "{rows}");
+    assert_eq!(rows["items"][0]["entry"]["publication_id"], p["id"]);
     let task = learning::create(&state, &auth, id, "longterm").await;
     let run = learning::start(&state, &auth, &task).await;
     let questions = learning::questions(&state, &auth, &run).await;
@@ -2154,17 +2253,20 @@ async fn reviewed_publication_enters_mixed_wordlist_and_revocation_blocks_new_an
         Value::Null,
     )
     .await;
-    assert!(rows["items"][1]["entry"].is_null());
+    assert!(rows["items"][0]["entry"].is_null());
     let fresh = learning::create(&state, &auth, id, "longterm").await;
-    let fresh_run = learning::start(&state, &auth, &fresh).await;
-    let fresh_questions = learning::questions(&state, &auth, &fresh_run).await;
-    assert!(
-        fresh_questions["items"]
-            .as_array()
-            .unwrap()
-            .iter()
-            .all(|q| q["prompt"]["definition"] != "某物的中心位置")
-    );
+    let (status, failure) = student_call(
+        &state,
+        &auth,
+        "POST",
+        &format!(
+            "/api/v1/me/learning-tasks/{}/runs",
+            fresh["id"].as_str().unwrap()
+        ),
+        learning::start_body(None),
+    )
+    .await;
+    assert!(status.is_client_error(), "{status} {failure}");
     let history: i64 = sqlx::query_scalar(
         "SELECT count(*) FROM learning_answers WHERE question_id=$1 AND is_correct",
     )

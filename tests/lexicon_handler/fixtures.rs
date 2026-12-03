@@ -1,7 +1,7 @@
 use super::*;
 use sha2::{Digest, Sha256};
 
-/// 只复制真实 API 创建的空草稿；内容保存、节点投影和发布仍由受测接口生成。
+/// 从历史空草稿复制，内容保存、节点投影和发布仍由受测接口生成。
 pub(super) async fn seed_empty_v3_entries(
     pool: &PgPool,
     prototype: Uuid,

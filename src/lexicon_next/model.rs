@@ -304,7 +304,7 @@ pub struct NextDraft {
     pub form_editor: Option<crate::lexicon::dto::SharedFormsStepContentV3>,
 }
 
-pub(super) fn strip_legacy_creation_detection(value: &mut serde_json::Value) {
+pub(crate) fn strip_legacy_creation_detection(value: &mut serde_json::Value) {
     if let Some(object) = value.as_object_mut() {
         object.remove("creation_detection");
     }

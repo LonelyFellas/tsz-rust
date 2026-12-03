@@ -71,6 +71,14 @@ pub(crate) fn service(state: &AppState) -> LexiconService {
     )
 }
 
+/// Construct legacy publications used to verify historical read, edit and audit behavior.
+#[doc(hidden)]
+pub fn historical_fixture_service(state: &AppState, shared_forms: bool) -> LexiconService {
+    service(state)
+        .with_form_contents_support(shared_forms)
+        .with_multiple_spellings_support(false)
+}
+
 pub(crate) fn required_idempotency_key(headers: &HeaderMap) -> Result<uuid::Uuid, &'static str> {
     let value = headers
         .get("Idempotency-Key")
@@ -114,7 +122,8 @@ fn apply_capability_flags(capabilities: &mut AdminWordV3Capabilities, flags: Sma
     capabilities.sense_component_usages = Some(true);
 }
 
-pub(crate) fn map_error(error: LexiconServiceError) -> AppError {
+#[doc(hidden)]
+pub fn map_error(error: LexiconServiceError) -> AppError {
     match error {
         LexiconServiceError::AnnotationConflict(conflict) => AppError::conflict(
             ErrorCode::AnnotationConflict,

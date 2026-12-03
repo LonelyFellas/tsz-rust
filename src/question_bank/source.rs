@@ -27,12 +27,26 @@ pub async fn candidates(
     level: &str,
     profile: &str,
 ) -> Result<Vec<QuestionCandidate>, AppError> {
+    candidates_for(
+        tx,
+        ids,
+        level,
+        profile,
+        published::LearningSourceUse::NewQuestion,
+    )
+    .await
+}
+
+pub(super) async fn candidates_for(
+    tx: &mut Tx<'_>,
+    ids: &[Uuid],
+    level: &str,
+    profile: &str,
+    usage: published::LearningSourceUse,
+) -> Result<Vec<QuestionCandidate>, AppError> {
     validate_context(level, profile)?;
     let publications = published::read_learning_in(tx, ids).await?;
-    let mut allowed: Vec<_> = publications
-        .values()
-        .filter(|p| p.teaching_eligible)
-        .collect();
+    let mut allowed: Vec<_> = publications.values().filter(|p| usage.accepts(p)).collect();
     allowed.sort_unstable_by_key(|p| p.entry_id);
     let mut result = vec![];
     for publication in allowed {

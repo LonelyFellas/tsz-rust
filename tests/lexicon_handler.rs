@@ -1,4 +1,4 @@
-//! 智能词库从检测、建稿、分步保存到不可变发布的主链路契约测试。
+//! 旧版词库的创建退役契约，以及历史草稿的编辑、查询和发布回归。
 
 use std::collections::{BTreeMap, HashSet};
 use std::sync::{Arc, Mutex};
@@ -40,6 +40,9 @@ use publication_audio::{
 mod assistant;
 #[path = "lexicon_handler/fixtures.rs"]
 mod fixtures;
+#[path = "lexicon_handler/historical.rs"]
+mod historical;
+use historical::historical_word;
 #[path = "lexicon_handler/shared_forms.rs"]
 mod shared_forms;
 #[path = "lexicon_handler/spelling_markup.rs"]
@@ -812,15 +815,7 @@ async fn create_v3_forms_fixture(
     let (status, created) = if annotate {
         create_annotated_fixture(state, bearer, Uuid::now_v7(), create_input).await
     } else {
-        call(
-            state,
-            Method::POST,
-            &format!("{ROOT}/entries"),
-            bearer,
-            Some(Uuid::now_v7()),
-            Some(create_input),
-        )
-        .await
+        historical_word(state, bearer, Uuid::now_v7(), create_input).await
     };
     assert_eq!(status, StatusCode::CREATED, "{created}");
     let entry_id = created["word"]["id"].as_str().unwrap();
@@ -1643,17 +1638,15 @@ async fn v3_persists_all_three_group_dialect_rule_combinations(pool: PgPool) {
     )
     .await;
     assert_eq!(status, StatusCode::OK, "{detection}");
-    let (status, created) = call(
+    let (status, created) = historical_word(
         &state,
-        Method::POST,
-        &format!("{ROOT}/entries"),
         &bearer,
-        Some(Uuid::now_v7()),
-        Some(json!({
+        Uuid::now_v7(),
+        json!({
             "schema_version": 3,
             "detection_id": detection["detection_id"],
             "kind": "word"
-        })),
+        }),
     )
     .await;
     assert_eq!(status, StatusCode::CREATED, "{created}");
@@ -1886,17 +1879,15 @@ async fn v3_pronoun_saves_a_fixed_non_base_form_and_round_trips_it(pool: PgPool)
     )
     .await;
     assert_eq!(status, StatusCode::OK, "{detection}");
-    let (status, created) = call(
+    let (status, created) = historical_word(
         &state,
-        Method::POST,
-        &format!("{ROOT}/entries"),
         &bearer,
-        Some(Uuid::now_v7()),
-        Some(json!({
+        Uuid::now_v7(),
+        json!({
             "schema_version": 3,
             "detection_id": detection["detection_id"],
             "kind": "word"
-        })),
+        }),
     )
     .await;
     assert_eq!(status, StatusCode::CREATED, "{created}");
@@ -2022,17 +2013,15 @@ async fn v3_meanings_draft_saves_before_forms_complete_but_complete_is_blocked(p
     )
     .await;
     assert_eq!(status, StatusCode::OK, "{detection}");
-    let (status, created) = call(
+    let (status, created) = historical_word(
         &state,
-        Method::POST,
-        &format!("{ROOT}/entries"),
         &bearer,
-        Some(Uuid::now_v7()),
-        Some(json!({
+        Uuid::now_v7(),
+        json!({
             "schema_version": 3,
             "detection_id": detection["detection_id"],
             "kind": "word"
-        })),
+        }),
     )
     .await;
     assert_eq!(status, StatusCode::CREATED, "{created}");
@@ -3132,18 +3121,16 @@ async fn v3_draft_without_any_form_stays_listed(pool: PgPool) {
     .await;
     assert_eq!(status, StatusCode::OK, "{detection}");
 
-    let (status, created) = call(
+    let (status, created) = historical_word(
         &state,
-        Method::POST,
-        &format!("{ROOT}/entries"),
         &bearer,
-        Some(Uuid::now_v7()),
-        Some(json!({
+        Uuid::now_v7(),
+        json!({
             "schema_version": 3,
             "detection_id": detection["detection_id"],
             "kind": "phrase",
             "headwords": { "mode": "unified", "common": "a piece of cake" }
-        })),
+        }),
     )
     .await;
     assert_eq!(status, StatusCode::CREATED, "{created}");
@@ -3456,17 +3443,15 @@ async fn v3_form_storage_uses_the_authoritative_surface_normalization(pool: PgPo
     )
     .await;
     assert_eq!(status, StatusCode::OK, "{detection}");
-    let (status, created) = call(
+    let (status, created) = historical_word(
         &state,
-        Method::POST,
-        &format!("{ROOT}/entries"),
         &bearer,
-        Some(Uuid::now_v7()),
-        Some(json!({
+        Uuid::now_v7(),
+        json!({
             "schema_version": 3,
             "detection_id": detection["detection_id"],
             "kind": "word"
-        })),
+        }),
     )
     .await;
     assert_eq!(status, StatusCode::CREATED, "{created}");
@@ -4299,15 +4284,8 @@ async fn surface_machinery_shows_other_admins_drafts(pool: PgPool) {
     {
         create_input["confirmed_surface_match_token"] = json!(confirm);
     }
-    let (status, outsider_created) = call(
-        &state,
-        Method::POST,
-        &format!("{ROOT}/entries"),
-        &outsider,
-        Some(Uuid::now_v7()),
-        Some(create_input),
-    )
-    .await;
+    let (status, outsider_created) =
+        historical_word(&state, &outsider, Uuid::now_v7(), create_input).await;
     assert_eq!(
         status,
         StatusCode::CREATED,
@@ -4436,15 +4414,8 @@ async fn other_admins_drafts_require_acknowledgement_and_then_coexist(pool: PgPo
     {
         create_input["confirmed_surface_match_token"] = json!(token);
     }
-    let (status, outsider_created) = call(
-        &state,
-        Method::POST,
-        &format!("{ROOT}/entries"),
-        &outsider,
-        Some(Uuid::now_v7()),
-        Some(create_input),
-    )
-    .await;
+    let (status, outsider_created) =
+        historical_word(&state, &outsider, Uuid::now_v7(), create_input).await;
     assert_eq!(status, StatusCode::CREATED, "{outsider_created}");
     let outsider_entry_id = outsider_created["word"]["id"].as_str().unwrap();
     let forms_content = audio_forms(&state, outsider_entry_id, complete_v3_forms_fixture()).await;
@@ -4726,17 +4697,15 @@ async fn inbound_relation_previews_show_other_admins_draft_sources(pool: PgPool)
     )
     .await;
     assert_eq!(status, StatusCode::OK, "{referrer_detection}");
-    let (status, referrer_created) = call(
+    let (status, referrer_created) = historical_word(
         &state,
-        Method::POST,
-        &format!("{ROOT}/entries"),
         &referrer,
-        Some(Uuid::now_v7()),
-        Some(json!({
+        Uuid::now_v7(),
+        json!({
             "schema_version": 3,
             "detection_id": referrer_detection["detection_id"],
             "kind": "word"
-        })),
+        }),
     )
     .await;
     assert_eq!(status, StatusCode::CREATED, "{referrer_created}");
@@ -4874,7 +4843,7 @@ async fn inbound_relation_previews_show_other_admins_draft_sources(pool: PgPool)
 }
 
 #[sqlx::test]
-async fn v3_real_http_create_edit_read_validate_and_native_publish(pool: PgPool) {
+async fn v3_historical_entry_http_edit_read_validate_and_native_publish(pool: PgPool) {
     let redis = platform::connect_redis(&test_redis_url())
         .await
         .expect("测试 Redis 连接池应能创建");
@@ -4909,15 +4878,7 @@ async fn v3_real_http_create_edit_read_validate_and_native_publish(pool: PgPool)
         "kind": "word"
     });
     let create_key = Uuid::now_v7();
-    let (status, created) = call(
-        &state,
-        Method::POST,
-        &format!("{ROOT}/entries"),
-        &bearer,
-        Some(create_key),
-        Some(create_body.clone()),
-    )
-    .await;
+    let (status, created) = historical_word(&state, &bearer, create_key, create_body.clone()).await;
     assert_eq!(status, StatusCode::CREATED, "{created}");
     assert_eq!(created["word"]["schema_version"], 3);
     assert_eq!(created["word"]["revision"], 1);
@@ -4930,29 +4891,14 @@ async fn v3_real_http_create_edit_read_validate_and_native_publish(pool: PgPool)
     let entry_id = created["word"]["id"].as_str().unwrap();
     let entry_uuid = Uuid::parse_str(entry_id).unwrap();
 
-    let (status, replayed) = call(
-        &state,
-        Method::POST,
-        &format!("{ROOT}/entries"),
-        &bearer,
-        Some(create_key),
-        Some(create_body.clone()),
-    )
-    .await;
+    let (status, replayed) =
+        historical_word(&state, &bearer, create_key, create_body.clone()).await;
     assert_eq!(status, StatusCode::CREATED, "{replayed}");
     assert_eq!(replayed["word"]["id"], entry_id);
 
     let mut conflicting_create = create_body;
     conflicting_create["detection_id"] = json!(Uuid::now_v7());
-    let (status, _, conflict) = call_problem(
-        &state,
-        Method::POST,
-        &format!("{ROOT}/entries"),
-        &bearer,
-        Some(create_key),
-        conflicting_create,
-    )
-    .await;
+    let (status, conflict) = historical_word(&state, &bearer, create_key, conflicting_create).await;
     assert_eq!(status, StatusCode::CONFLICT, "{conflict}");
     assert_eq!(conflict["code"], "idempotency_conflict");
 
@@ -5502,7 +5448,8 @@ async fn v3_projection_flag_blocks_every_projection_dependent_write_without_muta
         create_body,
     )
     .await;
-    assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE, "{problem}");
+    assert_eq!(status, StatusCode::GONE, "{problem}");
+    assert_eq!(problem["code"], "capability_unavailable");
     let entries_after: i64 = sqlx::query_scalar("SELECT count(*) FROM lexicon.entries")
         .fetch_one(&pool)
         .await
@@ -6273,17 +6220,15 @@ async fn v3_detection_and_create_use_kaikki_forms_and_ipa_evidence(pool: PgPool)
         "children"
     );
 
-    let (status, created) = call(
+    let (status, created) = historical_word(
         &state,
-        Method::POST,
-        &format!("{ROOT}/entries"),
         &bearer,
-        Some(Uuid::now_v7()),
-        Some(json!({
+        Uuid::now_v7(),
+        json!({
             "schema_version": 3,
             "detection_id": detection["detection_id"],
             "kind": "word"
-        })),
+        }),
     )
     .await;
     assert_eq!(status, StatusCode::CREATED, "{created}");
@@ -6338,17 +6283,15 @@ async fn v3_create_materializes_builtin_and_existing_pos_suggestions(pool: PgPoo
         json!(["noun"])
     );
 
-    let (status, first_created) = call(
+    let (status, first_created) = historical_word(
         &state,
-        Method::POST,
-        &format!("{ROOT}/entries"),
         &bearer,
-        Some(Uuid::now_v7()),
-        Some(json!({
+        Uuid::now_v7(),
+        json!({
             "schema_version": 3,
             "detection_id": first_detection["detection_id"],
             "kind": "word"
-        })),
+        }),
     )
     .await;
     assert_eq!(status, StatusCode::CREATED, "{first_created}");
@@ -6447,15 +6390,8 @@ async fn v3_create_materializes_builtin_and_existing_pos_suggestions(pool: PgPoo
         "detection_id": duplicate_detection["detection_id"],
         "kind": "word"
     });
-    let (status, _, required) = call_problem(
-        &state,
-        Method::POST,
-        &format!("{ROOT}/entries"),
-        &bearer,
-        Some(Uuid::now_v7()),
-        duplicate_create.clone(),
-    )
-    .await;
+    let (status, required) =
+        historical_word(&state, &bearer, Uuid::now_v7(), duplicate_create.clone()).await;
     assert_eq!(status, StatusCode::CONFLICT, "{required}");
     let mut confirmed = duplicate_create;
     confirmed["confirmed_surface_match_token"] =
@@ -6710,16 +6646,12 @@ async fn v3_empty_draft_list_keeps_initial_name_and_matches_detection(pool: PgPo
         Some(json!({"schema_version":3,"language":"en","kind":"word","surface":"centre"})),
     )
     .await;
-    let (status, created) = call(
+    let (status, created) = historical_word(
         &state,
-        Method::POST,
-        &format!("{ROOT}/entries"),
         &owner,
-        Some(Uuid::now_v7()),
-        Some(
-            json!({"schema_version":3,"kind":"word","detection_id":detection["detection_id"],
+        Uuid::now_v7(),
+        json!({"schema_version":3,"kind":"word","detection_id":detection["detection_id"],
             "headwords":{"mode":"distinguish","uk":"centre","us":"center","source_dialect":"us"}}),
-        ),
     )
     .await;
     assert_eq!(status, StatusCode::CREATED, "{created}");
@@ -6811,17 +6743,15 @@ async fn v3_create_not_found_without_existing_pos_stays_blank(pool: PgPool) {
     assert_eq!(detection["builtin_dictionary"]["status"], "not_found");
     assert_eq!(detection["suggested_pos"], json!([]));
 
-    let (status, created) = call(
+    let (status, created) = historical_word(
         &state,
-        Method::POST,
-        &format!("{ROOT}/entries"),
         &bearer,
-        Some(Uuid::now_v7()),
-        Some(json!({
+        Uuid::now_v7(),
+        json!({
             "schema_version": 3,
             "detection_id": detection["detection_id"],
             "kind": "word"
-        })),
+        }),
     )
     .await;
     assert_eq!(status, StatusCode::CREATED, "{created}");
@@ -6938,17 +6868,11 @@ async fn v3_phrase_detection_and_creation_use_native_aggregate(pool: PgPool) {
     assert_eq!(detection["normalized_surface"], "native phrase");
     assert_eq!(detection["builtin_dictionary"]["status"], "not_found");
 
-    let (status, created) = call(
-        &state,
-        Method::POST,
-        &format!("{ROOT}/entries"),
-        &bearer,
-        Some(Uuid::now_v7()),
-        Some(json!({
+    let (status, created) = historical_word(&state, &bearer, Uuid::now_v7(), json!({
             "schema_version": 3,
             "detection_id": detection["detection_id"],
             "kind": "phrase",
-        })),
+        }),
     )
     .await;
     assert_eq!(status, StatusCode::CREATED, "{created}");
@@ -7484,15 +7408,7 @@ async fn create_v3_phrase_draft(state: &AppState, bearer: &str, surface: &str) -
     if let Some(token) = detection["surface_match_page"]["surface_confirmation_token"].as_str() {
         create_input["confirmed_surface_match_token"] = json!(token);
     }
-    let (status, created) = call(
-        state,
-        Method::POST,
-        &format!("{ROOT}/entries"),
-        bearer,
-        Some(Uuid::now_v7()),
-        Some(create_input),
-    )
-    .await;
+    let (status, created) = historical_word(state, bearer, Uuid::now_v7(), create_input).await;
     assert_eq!(status, StatusCode::CREATED, "{created}");
     let entry_id = created["word"]["id"].as_str().unwrap().to_owned();
     seed_phrase_noun(&state.pool).await;
@@ -7802,17 +7718,11 @@ async fn v3_phrase_components_may_target_phrases_with_cycle_and_depth_guards(poo
     )
     .await;
     assert_eq!(status, StatusCode::OK, "{detection}");
-    let (status, outer_created) = call(
-        &state,
-        Method::POST,
-        &format!("{ROOT}/entries"),
-        &bearer,
-        Some(Uuid::now_v7()),
-        Some(json!({
+    let (status, outer_created) = historical_word(&state, &bearer, Uuid::now_v7(), json!({
             "schema_version": 3,
             "detection_id": detection["detection_id"],
             "kind": "phrase"
-        })),
+        }),
     )
     .await;
     assert_eq!(status, StatusCode::CREATED, "{outer_created}");
@@ -7921,17 +7831,11 @@ async fn v3_phrase_components_may_target_phrases_with_cycle_and_depth_guards(poo
     )
     .await;
     assert_eq!(status, StatusCode::OK, "{third_detection}");
-    let (status, third_created) = call(
-        &state,
-        Method::POST,
-        &format!("{ROOT}/entries"),
-        &bearer,
-        Some(Uuid::now_v7()),
-        Some(json!({
+    let (status, third_created) = historical_word(&state, &bearer, Uuid::now_v7(), json!({
             "schema_version": 3,
             "detection_id": third_detection["detection_id"],
             "kind": "phrase"
-        })),
+        }),
     )
     .await;
     assert_eq!(status, StatusCode::CREATED, "{third_created}");
@@ -9293,17 +9197,15 @@ async fn v3_surface_warning_tokens_bind_actor_command_revision_digest_and_policy
     .await;
     assert_eq!(status, StatusCode::OK, "{first_detection}");
     assert_eq!(first_detection["requires_acknowledgement"], false);
-    let (status, first_created) = call(
+    let (status, first_created) = historical_word(
         &state,
-        Method::POST,
-        &format!("{ROOT}/entries"),
         &bearer,
-        Some(Uuid::now_v7()),
-        Some(json!({
+        Uuid::now_v7(),
+        json!({
             "schema_version": 3,
             "detection_id": first_detection["detection_id"],
             "kind": "word"
-        })),
+        }),
     )
     .await;
     assert_eq!(status, StatusCode::CREATED, "{first_created}");
@@ -9377,15 +9279,8 @@ async fn v3_surface_warning_tokens_bind_actor_command_revision_digest_and_policy
         "kind": "word"
     });
     let duplicate_key = Uuid::now_v7();
-    let (status, _, required) = call_problem(
-        &state,
-        Method::POST,
-        &format!("{ROOT}/entries"),
-        &bearer,
-        Some(duplicate_key),
-        duplicate_create.clone(),
-    )
-    .await;
+    let (status, required) =
+        historical_word(&state, &bearer, duplicate_key, duplicate_create.clone()).await;
     assert_eq!(status, StatusCode::CONFLICT, "{required}");
     assert_eq!(required["code"], "surface_match_acknowledgement_required");
     assert_eq!(required["meta"]["surface_match_page"]["schema_version"], 3);
@@ -9395,15 +9290,7 @@ async fn v3_surface_warning_tokens_bind_actor_command_revision_digest_and_policy
 
     let mut forged_create = duplicate_create.clone();
     forged_create["confirmed_surface_match_token"] = json!("forged-token");
-    let (status, _, expired) = call_problem(
-        &state,
-        Method::POST,
-        &format!("{ROOT}/entries"),
-        &bearer,
-        Some(duplicate_key),
-        forged_create,
-    )
-    .await;
+    let (status, expired) = historical_word(&state, &bearer, duplicate_key, forged_create).await;
     assert_eq!(status, StatusCode::GONE, "{expired}");
     assert_eq!(expired["code"], "surface_match_snapshot_expired");
 
@@ -9440,12 +9327,10 @@ async fn v3_surface_warning_tokens_bind_actor_command_revision_digest_and_policy
         )
         .await
         .unwrap();
-    let (status, _, policy_changed) = call_problem(
+    let (status, policy_changed) = historical_word(
         &state,
-        Method::POST,
-        &format!("{ROOT}/entries"),
         &bearer,
-        Some(Uuid::now_v7()),
+        Uuid::now_v7(),
         json!({
             "schema_version": 3,
             "detection_id": policy_detection["detection_id"],
@@ -9480,17 +9365,15 @@ async fn v3_surface_warning_tokens_bind_actor_command_revision_digest_and_policy
     )
     .await;
     assert_eq!(status, StatusCode::OK, "{editing_detection}");
-    let (status, editing_entry) = call(
+    let (status, editing_entry) = historical_word(
         &state,
-        Method::POST,
-        &format!("{ROOT}/entries"),
         &bearer,
-        Some(Uuid::now_v7()),
-        Some(json!({
+        Uuid::now_v7(),
+        json!({
             "schema_version": 3,
             "detection_id": editing_detection["detection_id"],
             "kind": "word"
-        })),
+        }),
     )
     .await;
     assert_eq!(status, StatusCode::CREATED, "{editing_entry}");
@@ -9689,15 +9572,15 @@ async fn v3_create_unknown_version_and_publication_paths_fail_closed(pool: PgPoo
         }),
     )
     .await;
-    assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE, "{body}");
+    assert_eq!(status, StatusCode::GONE, "{body}");
     assert_eq!(content_type, "application/problem+json");
-    assert_eq!(body["code"], "smart_lexicon_v3_storage_unavailable");
-    assert_eq!(body["status"], 503);
+    assert_eq!(body["code"], "capability_unavailable");
+    assert_eq!(body["status"], 410);
     let stored_entries: i64 = sqlx::query_scalar("SELECT count(*) FROM lexicon.entries")
         .fetch_one(&pool)
         .await
         .unwrap();
-    assert_eq!(stored_entries, 0, "C1 capability gate 后不得产生 V3 词条");
+    assert_eq!(stored_entries, 0, "退役的创建路由不能产生旧版词条");
 
     let (status, _, body) = call_problem(
         &state,
@@ -9712,8 +9595,8 @@ async fn v3_create_unknown_version_and_publication_paths_fail_closed(pool: PgPoo
         }),
     )
     .await;
-    assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE, "{body}");
-    assert_eq!(body["code"], "smart_lexicon_v3_storage_unavailable");
+    assert_eq!(status, StatusCode::GONE, "{body}");
+    assert_eq!(body["code"], "capability_unavailable");
 
     let entry_id = Uuid::now_v7();
     let (status, _, body) = call_problem(
@@ -10983,13 +10866,11 @@ async fn v3_create_and_read_expose_the_original_detection_basis_dialect(pool: Pg
     .await;
     assert_eq!(status, StatusCode::OK, "{detection}");
 
-    let (status, created) = call(
+    let (status, created) = historical_word(
         &state,
-        Method::POST,
-        &format!("{ROOT}/entries"),
         &bearer,
-        Some(Uuid::now_v7()),
-        Some(json!({
+        Uuid::now_v7(),
+        json!({
             "schema_version": 3,
             "detection_id": detection["detection_id"],
             "kind": "word",
@@ -10999,7 +10880,7 @@ async fn v3_create_and_read_expose_the_original_detection_basis_dialect(pool: Pg
                 "us": us,
                 "source_dialect": "uk"
             }
-        })),
+        }),
     )
     .await;
     assert_eq!(status, StatusCode::CREATED, "{created}");
@@ -11048,7 +10929,6 @@ async fn concurrent_empty_drafts_require_annotation_before_independent_creation(
         assert_eq!(status, StatusCode::OK, "{detection}");
         detections.push(detection);
     }
-    let create_path = format!("{ROOT}/entries");
     let bodies = detections
         .iter()
         .map(|detection| {
@@ -11059,22 +10939,8 @@ async fn concurrent_empty_drafts_require_annotation_before_independent_creation(
         .collect::<Vec<_>>();
     let keys = [Uuid::now_v7(), Uuid::now_v7()];
     let (first, second) = tokio::join!(
-        call(
-            &state,
-            Method::POST,
-            &create_path,
-            &bearer,
-            Some(keys[0]),
-            Some(bodies[0].clone())
-        ),
-        call(
-            &state,
-            Method::POST,
-            &create_path,
-            &bearer,
-            Some(keys[1]),
-            Some(bodies[1].clone())
-        )
+        historical_word(&state, &bearer, keys[0], bodies[0].clone()),
+        historical_word(&state, &bearer, keys[1], bodies[1].clone())
     );
     let (created, required, loser) = match (first, second) {
         ((StatusCode::CREATED, created), (StatusCode::CONFLICT, required)) => {
@@ -11182,7 +11048,6 @@ async fn clearing_v3_forms_allows_same_initial_headwords(pool: PgPool) {
     .await;
     assert_eq!(status, StatusCode::OK, "{impact}");
     let clear_path = format!("{ROOT}/entries/{editing}/steps/forms");
-    let create_path = format!("{ROOT}/entries");
     let clear = call(
         &state,
         Method::PUT,
@@ -11200,14 +11065,7 @@ async fn clearing_v3_forms_allows_same_initial_headwords(pool: PgPool) {
     let create_key = Uuid::now_v7();
     let create_body =
         json!({"schema_version":3,"detection_id":detection["detection_id"],"kind":"word"});
-    let create = call(
-        &state,
-        Method::POST,
-        &create_path,
-        &bearer,
-        Some(create_key),
-        Some(create_body.clone()),
-    );
+    let create = historical_word(&state, &bearer, create_key, create_body.clone());
     let (clear, mut create) = tokio::join!(clear, create);
     assert_eq!(clear.0, StatusCode::OK, "{:?}", clear.1);
     if create.1["code"] == "annotation_conflict" {
@@ -11258,16 +11116,12 @@ async fn v3_create_confirms_case_change_with_archived_match_once(pool: PgPool) {
     )
     .await;
     assert_eq!(status, StatusCode::OK, "{detection}");
-    let (status, original) = call(
+    let (status, original) = historical_word(
         &state,
-        Method::POST,
-        &format!("{ROOT}/entries"),
         &bearer,
-        Some(Uuid::now_v7()),
-        Some(
-            json!({"schema_version":3,"detection_id":detection["detection_id"],"kind":"word",
+        Uuid::now_v7(),
+        json!({"schema_version":3,"detection_id":detection["detection_id"],"kind":"word",
             "headwords":{"mode":"unified","common":"guinea"}}),
-        ),
     )
     .await;
     assert_eq!(status, StatusCode::CREATED, "{original}");
@@ -11291,15 +11145,7 @@ async fn v3_create_confirms_case_change_with_archived_match_once(pool: PgPool) {
     let body = json!({"schema_version":3,"detection_id":detection["detection_id"],"kind":"word",
         "headwords":{"mode":"unified","common":"Guinea"},
         "confirmed_surface_match_token":detection["surface_match_page"]["surface_confirmation_token"]});
-    let (status, created) = call(
-        &state,
-        Method::POST,
-        &format!("{ROOT}/entries"),
-        &bearer,
-        Some(Uuid::now_v7()),
-        Some(body),
-    )
-    .await;
+    let (status, created) = historical_word(&state, &bearer, Uuid::now_v7(), body).await;
     assert_eq!(
         status,
         StatusCode::CREATED,
@@ -11368,13 +11214,11 @@ async fn v3_create_rebinds_dictionary_base_forms_to_explicit_regional_headwords(
 
     let uk = format!("uk{}", admin_id.simple());
     let us = format!("us{}", admin_id.simple());
-    let (status, created) = call(
+    let (status, created) = historical_word(
         &state,
-        Method::POST,
-        &format!("{ROOT}/entries"),
         &bearer,
-        Some(Uuid::now_v7()),
-        Some(json!({
+        Uuid::now_v7(),
+        json!({
             "schema_version": 3,
             "detection_id": detection["detection_id"],
             "kind": "word",
@@ -11384,7 +11228,7 @@ async fn v3_create_rebinds_dictionary_base_forms_to_explicit_regional_headwords(
                 "us": us.clone(),
                 "source_dialect": "uk"
             }
-        })),
+        }),
     )
     .await;
     assert_eq!(status, StatusCode::CREATED, "{created}");
@@ -11437,35 +11281,31 @@ async fn v3_create_rejects_invalid_explicit_headwords_without_consuming_detectio
     .await;
     assert_eq!(status, StatusCode::OK, "{detection}");
     let key = Uuid::now_v7();
-    let (status, invalid) = call(
+    let (status, invalid) = historical_word(
         &state,
-        Method::POST,
-        &format!("{ROOT}/entries"),
         &bearer,
-        Some(key),
-        Some(json!({
+        key,
+        json!({
             "schema_version": 3,
             "detection_id": detection["detection_id"],
             "kind": "word",
             "headwords": {"mode": "unified", "common": "苹果"}
-        })),
+        }),
     )
     .await;
     assert_eq!(status, StatusCode::BAD_REQUEST, "{invalid}");
     assert_eq!(invalid["code"], "invalid_headword");
 
-    let (status, created) = call(
+    let (status, created) = historical_word(
         &state,
-        Method::POST,
-        &format!("{ROOT}/entries"),
         &bearer,
-        Some(key),
-        Some(json!({
+        key,
+        json!({
             "schema_version": 3,
             "detection_id": detection["detection_id"],
             "kind": "word",
             "headwords": {"mode": "unified", "common": surface}
-        })),
+        }),
     )
     .await;
     assert_eq!(status, StatusCode::CREATED, "{created}");
@@ -13981,10 +13821,13 @@ async fn v3_phrase_detection_drops_dictionary_word_pos_and_creates(pool: PgPool)
     )
     .await;
     assert_eq!(status, StatusCode::OK, "{detection}");
-    let (status, created) = call(
-        &state, Method::POST, &format!("{ROOT}/entries"), &bearer, Some(Uuid::now_v7()),
-        Some(json!({"schema_version": 3, "kind": "phrase", "detection_id": detection["detection_id"]})),
-    ).await;
+    let (status, created) = historical_word(
+        &state,
+        &bearer,
+        Uuid::now_v7(),
+        json!({"schema_version": 3, "kind": "phrase", "detection_id": detection["detection_id"]}),
+    )
+    .await;
     assert_eq!(status, StatusCode::CREATED, "{created}");
     assert_eq!(detection["suggested_pos"], json!([]));
     assert_eq!(detection["builtin_dictionary"]["suggested_pos"], json!([]));
@@ -14617,15 +14460,7 @@ async fn entry_annotations_submit(
     body: &mut Value,
 ) -> (StatusCode, Value) {
     for _ in 0..3 {
-        let (status, response) = call(
-            state,
-            Method::POST,
-            &format!("{ROOT}/entries"),
-            bearer,
-            Some(key),
-            Some(body.clone()),
-        )
-        .await;
+        let (status, response) = historical_word(state, bearer, key, body.clone()).await;
         if matches!(
             response["code"].as_str(),
             Some("surface_match_acknowledgement_required" | "surface_matches_changed")
@@ -14686,24 +14521,9 @@ async fn entry_annotations_atomic_third_entry_edit_and_idempotency(pool: PgPool)
     }
     body["annotation"] = json!(" Two ");
     body["annotation_updates"] = entry_annotations_updates(&required, &[" One "]);
-    let path = format!("{ROOT}/entries");
     let (a, b) = tokio::join!(
-        call(
-            &state,
-            Method::POST,
-            &path,
-            &bearer,
-            Some(key),
-            Some(body.clone())
-        ),
-        call(
-            &state,
-            Method::POST,
-            &path,
-            &bearer,
-            Some(key),
-            Some(body.clone())
-        )
+        historical_word(&state, &bearer, key, body.clone()),
+        historical_word(&state, &bearer, key, body.clone())
     );
     assert_eq!(a.0, StatusCode::CREATED, "{a:?}");
     assert_eq!(a, b, "concurrent identical commands must return one entry");
@@ -14867,15 +14687,7 @@ async fn create_annotated_fixture(
     key: Uuid,
     mut body: Value,
 ) -> (StatusCode, Value) {
-    let (status, response) = call(
-        state,
-        Method::POST,
-        &format!("{ROOT}/entries"),
-        bearer,
-        Some(key),
-        Some(body.clone()),
-    )
-    .await;
+    let (status, response) = historical_word(state, bearer, key, body.clone()).await;
     if response["code"] != "annotation_conflict" {
         return (status, response);
     }
@@ -14889,15 +14701,7 @@ async fn create_annotated_fixture(
         let label = entry["annotation"].as_str().map(str::to_owned).unwrap_or_else(|| format!("old-{}", &entry["entry_id"].as_str().unwrap()[24..]));
         json!({"entry_id":entry["entry_id"],"annotation":label,"base_annotation_revision":entry["annotation_revision"]})
     }).collect::<Vec<_>>());
-    call(
-        state,
-        Method::POST,
-        &format!("{ROOT}/entries"),
-        bearer,
-        Some(key),
-        Some(body),
-    )
-    .await
+    historical_word(state, bearer, key, body).await
 }
 
 #[sqlx::test]
@@ -14958,11 +14762,10 @@ async fn entry_annotations_variant_only_and_distinct_create_edit_race(pool: PgPo
     a["annotation_updates"] = entry_annotations_updates(&ra, &["old"]);
     b["annotation"] = json!("new-b");
     b["annotation_updates"] = entry_annotations_updates(&rb, &["old"]);
-    let path = format!("{ROOT}/entries");
     let edit_path = format!("{ROOT}/entries/{first_id}/annotation");
     let (a, b, edit) = tokio::join!(
-        call(&state, Method::POST, &path, &bearer, Some(ka), Some(a)),
-        call(&state, Method::POST, &path, &bearer, Some(kb), Some(b)),
+        historical_word(&state, &bearer, ka, a),
+        historical_word(&state, &bearer, kb, b),
         call(
             &state,
             Method::PATCH,
@@ -14994,7 +14797,7 @@ async fn entry_annotations_variant_only_and_distinct_create_edit_race(pool: PgPo
 }
 
 #[sqlx::test]
-async fn surface_confirm_bugfix_first_explicit_confirmation_http(pool: PgPool) {
+async fn retired_v3_create_rejects_a_confirmed_detection_without_mutating_history(pool: PgPool) {
     let redis = platform::connect_redis(&test_redis_url()).await.unwrap();
     let state = fixture_state(pool.clone(), redis)
         .with_smart_lexicon_v3_flags_for_test(SmartLexiconV3Flags::all_enabled());
@@ -15021,7 +14824,7 @@ async fn surface_confirm_bugfix_first_explicit_confirmation_http(pool: PgPool) {
         .unwrap();
     assert_eq!(response.status().as_u16(), 200);
     let detection: Value = serde_json::from_str(&response.text().await.unwrap()).unwrap();
-    let mut body = json!({"schema_version":3,"detection_id":detection["detection_id"],"kind":"word",
+    let body = json!({"schema_version":3,"detection_id":detection["detection_id"],"kind":"word",
         "headwords":{"mode":"unified","common":"Harbour"},
         "confirmed_surface_match_token":detection["surface_match_page"]["surface_confirmation_token"]});
     assert!(
@@ -15038,27 +14841,14 @@ async fn surface_confirm_bugfix_first_explicit_confirmation_http(pool: PgPool) {
         .send()
         .await
         .unwrap();
-    assert_eq!(response.status().as_u16(), 409);
-    let conflict: Value = serde_json::from_str(&response.text().await.unwrap()).unwrap();
-    assert_eq!(
-        conflict["code"], "annotation_conflict",
-        "first explicit confirmation: {conflict}"
-    );
-
-    body["annotation"] = json!("new harbour");
-    body["annotation_updates"] = entry_annotations_updates(&conflict, &["old harbour"]);
-    let response = client
-        .post(format!("http://{address}{ROOT}/entries"))
-        .bearer_auth(&bearer)
-        .header("content-type", "application/json")
-        .header("Idempotency-Key", key.to_string())
-        .body(body.to_string())
-        .send()
+    assert_eq!(response.status(), StatusCode::GONE);
+    let problem: Value = serde_json::from_str(&response.text().await.unwrap()).unwrap();
+    assert_eq!(problem["code"], "capability_unavailable");
+    let count: i64 = sqlx::query_scalar("SELECT count(*) FROM lexicon.entries")
+        .fetch_one(&pool)
         .await
         .unwrap();
-    let status = response.status().as_u16();
-    let created = response.text().await.unwrap();
-    assert_eq!(status, 201, "single annotation save: {created}");
+    assert_eq!(count, 1);
     server.abort();
 }
 
@@ -15135,15 +14925,7 @@ async fn surface_confirm_bugfix_rejects_changed_evidence(pool: PgPool) {
             }
             _ => unreachable!(),
         }
-        let (_, response) = call(
-            &state,
-            Method::POST,
-            &format!("{ROOT}/entries"),
-            &bearer,
-            Some(Uuid::now_v7()),
-            Some(body),
-        )
-        .await;
+        let (_, response) = historical_word(&state, &bearer, Uuid::now_v7(), body).await;
         assert_eq!(
             response["code"],
             if scenario == "policy" {
@@ -15217,15 +14999,7 @@ async fn surface_confirm_bugfix_confirms_all_suggested_dictionary_forms(pool: Pg
         body["confirmed_surface_match_token"].is_string(),
         "{detection}"
     );
-    let (_, response) = call(
-        &state,
-        Method::POST,
-        &format!("{ROOT}/entries"),
-        &bearer,
-        Some(Uuid::now_v7()),
-        Some(body),
-    )
-    .await;
+    let (_, response) = historical_word(&state, &bearer, Uuid::now_v7(), body).await;
     assert_eq!(
         response["code"], "annotation_conflict",
         "default dictionary forms must be confirmed during detection: {response}"
@@ -15233,68 +15007,41 @@ async fn surface_confirm_bugfix_confirms_all_suggested_dictionary_forms(pool: Pg
 }
 
 #[sqlx::test]
-async fn same_headword_empty_drafts_create_independent_entries(pool: PgPool) {
+async fn detection_returns_existing_historical_draft_but_creation_stays_retired(pool: PgPool) {
     let redis = platform::connect_redis(&test_redis_url()).await.unwrap();
     let state = fixture_state(pool.clone(), redis)
         .with_smart_lexicon_v3_flags_for_test(SmartLexiconV3Flags::all_enabled());
     let bearer = token(&state, seed_admin(&pool).await);
-    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let address = listener.local_addr().unwrap();
-    let server = tokio::spawn(async move {
-        axum::serve(listener, tsz_rust::router(state))
-            .await
-            .unwrap()
-    });
-    let client = reqwest::Client::new();
-    let mut existing_id = Value::Null;
-    for attempt in 0..2 {
-        let response = client.post(format!("http://{address}{ROOT}/detections"))
-            .bearer_auth(&bearer).header("content-type", "application/json")
-            .body(json!({"schema_version":3,"language":"en","kind":"word","surface":"emptydraftprobe"}).to_string())
-            .send().await.unwrap();
-        assert_eq!(response.status().as_u16(), 200);
-        let detection: Value = serde_json::from_str(&response.text().await.unwrap()).unwrap();
-        assert_eq!(detection["matches"], json!([]));
-        assert_eq!(detection["requires_acknowledgement"], false);
-        let key = Uuid::now_v7();
-        let mut input = json!({"schema_version":3,"detection_id":detection["detection_id"],"kind":"word",
-            "headwords":{"mode":"unified","common":"emptydraftprobe"}});
-        let mut response = client
-            .post(format!("http://{address}{ROOT}/entries"))
-            .bearer_auth(&bearer)
-            .header("Idempotency-Key", key.to_string())
-            .header("content-type", "application/json")
-            .body(input.to_string())
-            .send()
-            .await
-            .unwrap();
-        if attempt == 1 {
-            assert_eq!(response.status().as_u16(), 409);
-            let required: Value = serde_json::from_str(&response.text().await.unwrap()).unwrap();
-            assert_eq!(required["code"], "annotation_conflict");
-            input["annotation"] = json!("002");
-            input["annotation_updates"] = entry_annotations_updates(&required, &["001"]);
-
-            response = client
-                .post(format!("http://{address}{ROOT}/entries"))
-                .bearer_auth(&bearer)
-                .header("Idempotency-Key", key.to_string())
-                .header("content-type", "application/json")
-                .body(input.to_string())
-                .send()
-                .await
-                .unwrap();
-        }
-        assert_eq!(response.status().as_u16(), 201);
-        let result: Value = serde_json::from_str(&response.text().await.unwrap()).unwrap();
-        if attempt == 0 {
-            existing_id = result["word"]["id"].clone();
-        } else {
-            assert_eq!(detection["existing_draft_id"], existing_id);
-            assert_ne!(result["word"]["id"], existing_id);
-        }
-    }
-    server.abort();
+    let existing = create_legacy_v3_empty_skeleton(&state, &bearer, "emptydraftprobe").await;
+    let (status, detection) = call(
+        &state,
+        Method::POST,
+        &format!("{ROOT}/detections"),
+        &bearer,
+        None,
+        Some(json!({"schema_version":3,"language":"en","kind":"word","surface":"emptydraftprobe"})),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{detection}");
+    assert_eq!(detection["existing_draft_id"], json!(existing));
+    let input = json!({"schema_version":3,"detection_id":detection["detection_id"],"kind":"word",
+        "headwords":{"mode":"unified","common":"emptydraftprobe"}});
+    let (status, problem) = call(
+        &state,
+        Method::POST,
+        &format!("{ROOT}/entries"),
+        &bearer,
+        Some(Uuid::now_v7()),
+        Some(input),
+    )
+    .await;
+    assert_eq!(status, StatusCode::GONE, "{problem}");
+    assert_eq!(problem["code"], "capability_unavailable");
+    let ids: Vec<Uuid> = sqlx::query_scalar("SELECT id FROM lexicon.entries")
+        .fetch_all(&pool)
+        .await
+        .unwrap();
+    assert_eq!(ids, [existing]);
 }
 
 #[sqlx::test]
@@ -15385,10 +15132,9 @@ async fn empty_draft_bugfix_visibility_race_archive_and_resume(pool: PgPool) {
     .await;
     assert_eq!(saved["existing_draft_id"], raced["word"]["id"]);
     assert!(!saved["matches"].as_array().unwrap().is_empty());
-    let (_, annotations) = call(&state, Method::POST, &format!("{ROOT}/entries"), &bearer, Some(Uuid::now_v7()),
-        Some(json!({"schema_version":3,"detection_id":saved["detection_id"],"kind":"word",
+    let (_, annotations) = historical_word(&state, &bearer, Uuid::now_v7(), json!({"schema_version":3,"detection_id":saved["detection_id"],"kind":"word",
             "headwords":{"mode":"unified","common":"harbour"},
-            "confirmed_surface_match_token":saved["surface_match_page"]["surface_confirmation_token"]}))).await;
+            "confirmed_surface_match_token":saved["surface_match_page"]["surface_confirmation_token"]})).await;
     assert_eq!(annotations["code"], "annotation_conflict", "{annotations}");
     let archived_id = create_legacy_v3_empty_skeleton(&state, &bearer, "emptyarchiveprobe").await;
     let (_, before_archive) = call(
@@ -15425,15 +15171,11 @@ async fn empty_draft_bugfix_visibility_race_archive_and_resume(pool: PgPool) {
     )
     .await;
     assert!(absent.get("existing_draft_id").is_none(), "{absent}");
-    let (status, replacement) = call(
+    let (status, replacement) = historical_word(
         &state,
-        Method::POST,
-        &format!("{ROOT}/entries"),
         &bearer,
-        Some(Uuid::now_v7()),
-        Some(
-            json!({"schema_version":3,"detection_id":before_archive["detection_id"],"kind":"word"}),
-        ),
+        Uuid::now_v7(),
+        json!({"schema_version":3,"detection_id":before_archive["detection_id"],"kind":"word"}),
     )
     .await;
     assert_eq!(
@@ -15450,15 +15192,7 @@ async fn empty_draft_bugfix_visibility_race_archive_and_resume(pool: PgPool) {
         json!({"mode":"unified","common":"emptyfinalprobe"}),
     )
     .await;
-    let (status, final_draft) = call(
-        &state,
-        Method::POST,
-        &format!("{ROOT}/entries"),
-        &bearer,
-        Some(Uuid::now_v7()),
-        Some(final_body),
-    )
-    .await;
+    let (status, final_draft) = historical_word(&state, &bearer, Uuid::now_v7(), final_body).await;
     assert_eq!(status, StatusCode::CREATED, "{final_draft}");
     for surface in ["emptyoldprobe", "emptyfinalprobe"] {
         let (_, detection) = call(
@@ -15989,18 +15723,16 @@ async fn create_v3_skeleton(state: &AppState, bearer: &str, kind: &str, surface:
     )
     .await;
     assert_eq!(status, StatusCode::OK, "{detection}");
-    let (status, created) = call(
+    let (status, created) = historical_word(
         state,
-        Method::POST,
-        &format!("{ROOT}/entries"),
         bearer,
-        Some(Uuid::now_v7()),
-        Some(json!({
+        Uuid::now_v7(),
+        json!({
             "schema_version": 3,
             "detection_id": detection["detection_id"],
             "kind": kind,
             "headwords": { "mode": "unified", "common": surface }
-        })),
+        }),
     )
     .await;
     assert_eq!(status, StatusCode::CREATED, "{created}");
@@ -18258,9 +17990,7 @@ async fn retired_detection_cache_requires_redetection_instead_of_returning_unava
         .query_async::<()>(&mut connection)
         .await
         .unwrap();
-    let (status, rejected) = call(
-        &state, Method::POST, &format!("{ROOT}/entries"), &bearer, Some(Uuid::now_v7()),
-        Some(json!({"schema_version":3,"detection_id":detection_id,"kind":"word","headwords":{"mode":"unified","common":surface}})),
+    let (status, rejected) = historical_word(&state, &bearer, Uuid::now_v7(), json!({"schema_version":3,"detection_id":detection_id,"kind":"word","headwords":{"mode":"unified","common":surface}}),
     ).await;
     assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{rejected}");
     assert_eq!(rejected["code"], "detection_mismatch");
@@ -18442,8 +18172,7 @@ async fn empty_draft_annotations_respect_dialect_kind_and_ownership(pool: PgPool
         Some(json!({"schema_version":3,"language":"en","kind":"phrase","surface":"annukprobe"})),
     )
     .await;
-    let (status, phrase) = call(&state, Method::POST, &format!("{ROOT}/entries"), &owner, Some(Uuid::now_v7()),
-        Some(json!({"schema_version":3,"kind":"phrase","detection_id":phrase_detection["detection_id"],"headwords":{"mode":"unified","common":"annukprobe"}}))).await;
+    let (status, phrase) = historical_word(&state, &owner, Uuid::now_v7(), json!({"schema_version":3,"kind":"phrase","detection_id":phrase_detection["detection_id"],"headwords":{"mode":"unified","common":"annukprobe"}})).await;
     assert_eq!(
         status,
         StatusCode::CREATED,
@@ -18492,15 +18221,8 @@ async fn empty_draft_annotations_respect_dialect_kind_and_ownership(pool: PgPool
     .await;
     ordinary_body["annotation"] = body["annotation"].clone();
     ordinary_body["annotation_updates"] = body["annotation_updates"].clone();
-    let (status, forbidden) = call(
-        &state,
-        Method::POST,
-        &format!("{ROOT}/entries"),
-        &ordinary,
-        Some(Uuid::now_v7()),
-        Some(ordinary_body),
-    )
-    .await;
+    let (status, forbidden) =
+        historical_word(&state, &ordinary, Uuid::now_v7(), ordinary_body).await;
     assert_eq!(status, StatusCode::FORBIDDEN, "{forbidden}");
     assert_eq!(forbidden["code"], "entry_annotation_forbidden");
     let (status, created) = entry_annotations_submit(&state, &outsider, key, &mut body).await;

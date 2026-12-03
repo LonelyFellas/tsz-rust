@@ -204,11 +204,11 @@ scopes restore their parent and the Router is dropped before SQLx cleanup.
 No Router or authorization result is cached across tests. Every request still
 creates fresh middleware extensions and a unique request ID.
 
-The original 343 HTTP calls are audited by kind: 1 detection, 1 creation,
+The fixture seeds the historical entry through the service. Its 342 HTTP calls cover 1 detection,
 50 forms-impact, 50 forms-save, 100 meanings-save, 50 audio checks, 50 audio confirmations, 1 batch publication,
 20 list reads and 20 reference reads. All original data/assertions and the
 four-concurrent content fixture remain in place. CI requires one construction,
-this exact request inventory, 343 unique request IDs and the existing 190
+this exact request inventory, 342 unique request IDs and the existing 190
 request timing samples. Separate integration cases verify different-state
 fallback/nested scope isolation, Swagger presence and live account revocation.
 All original integration results must remain; the two new isolation cases are

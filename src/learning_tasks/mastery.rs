@@ -90,6 +90,29 @@ pub async fn retry(
     }
     let mut answer: super::question::AnswerSnapshot =
         serde_json::from_value(q.answer_snapshot.clone()).map_err(AppError::internal)?;
+    // Grading an existing question can use historical sources. Appending a copy
+    // is a new use of the target and every selected distractor.
+    let mut referenced: Vec<Uuid> = q.entry_id.into_iter().collect();
+    if let Some(choice) = &answer.choice {
+        referenced.push(choice.content.target.source.entry_id);
+        referenced.extend(
+            choice
+                .content
+                .options
+                .iter()
+                .map(|o| o.candidate.source.entry_id),
+        );
+    }
+    referenced.sort_unstable();
+    referenced.dedup();
+    if !referenced.is_empty() {
+        let eligible: i64 = sqlx::query_scalar(
+            "SELECT count(*) FROM learning_source.current_publications WHERE is_next AND teaching_eligible AND entry_id=ANY($1)"
+        ).bind(&referenced).fetch_one(&mut **tx).await.map_err(AppError::internal)?;
+        if eligible as usize != referenced.len() {
+            return Ok(false);
+        }
+    }
     crate::question_bank::learning::shuffle_answer(&mut answer);
     sqlx::query("INSERT INTO learning_questions(id,run_id,cycle_id,cycle_unit_id,position,source_wordlist_id,source_revision,source_membership_id,source_public_generation,entry_id,entry_archive_generation,publication_id,pos_id,sense_id,definition_id,form_ids,unit_key,prompt_snapshot,answer_snapshot,fingerprint,custom_item_id,practice_kind,retry_of) SELECT $2,run_id,cycle_id,cycle_unit_id,$3,source_wordlist_id,source_revision,source_membership_id,source_public_generation,entry_id,entry_archive_generation,publication_id,pos_id,sense_id,definition_id,form_ids,unit_key,prompt_snapshot,$4,fingerprint,custom_item_id,'retry',id FROM learning_questions WHERE id=$1")
         .bind(q.id).bind(Uuid::now_v7()).bind(row.target_count).bind(serde_json::to_value(answer).map_err(AppError::internal)?).execute(&mut **tx).await.map_err(AppError::internal)?;

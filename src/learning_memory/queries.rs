@@ -16,7 +16,7 @@ SELECT s.wordlist_id,s.membership_id,s.public_generation,s.entry_archive_generat
 FROM learning_memory_sources s
 JOIN wordlists w ON w.id=s.wordlist_id
 JOIN wordlist_items i ON i.wordlist_id=w.id AND i.entry_id=m.entry_id AND i.learning_membership_id=s.membership_id
-JOIN learning_source.current_publications p ON p.entry_id=m.entry_id
+JOIN learning_source.current_publications p ON p.entry_id=m.entry_id AND p.is_next
 LEFT JOIN users owner ON owner.id=w.owner_user_id
 WHERE s.memory_id=m.id AND s.user_id=m.user_id AND w.deleted_at IS NULL
   AND p.wordlist_archive_generation=s.entry_archive_generation

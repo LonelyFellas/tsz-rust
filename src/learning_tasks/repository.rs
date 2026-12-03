@@ -5,7 +5,7 @@ use super::{
 use crate::{
     auth::extract::AuthUser,
     error::{AppError, ErrorCode},
-    lexicon::published::{self, CurrentPublication},
+    lexicon::published::{self, CurrentPublication, LearningSourceUse},
 };
 use chrono::{DateTime, NaiveDate, Utc};
 use sqlx::{PgPool, Postgres, Transaction};
@@ -237,7 +237,7 @@ pub async fn sources_for_questions(
     let refs: Vec<_> = questions.iter().collect();
     let entries: Vec<_> = questions.iter().filter_map(|q| q.entry_id).collect();
     let mut access = source_access(tx, auth, ids, Some(&entries), Some(run)).await?;
-    add_choice_sources(tx, &mut access, &refs).await?;
+    add_choice_sources(tx, &mut access, &refs, LearningSourceUse::ExistingQuestion).await?;
     Ok(access)
 }
 pub async fn sources_for_units(
@@ -248,7 +248,10 @@ pub async fn sources_for_units(
 ) -> Result<SourceAccess, AppError> {
     let entries: Vec<_> = questions.iter().filter_map(|q| q.entry_id).collect();
     let mut access = source_access(tx, auth, ids, Some(&entries), None).await?;
-    add_choice_sources(tx, &mut access, questions).await?;
+    access
+        .entries
+        .retain(|_, publication| LearningSourceUse::NewQuestion.accepts(publication));
+    add_choice_sources(tx, &mut access, questions, LearningSourceUse::NewQuestion).await?;
     Ok(access)
 }
 pub async fn sources_for_entries(
@@ -263,6 +266,7 @@ async fn add_choice_sources(
     tx: &mut Tx<'_>,
     access: &mut SourceAccess,
     questions: &[&QuestionRow],
+    usage: LearningSourceUse,
 ) -> Result<(), AppError> {
     let mut ids = Vec::new();
     for q in questions {
@@ -284,7 +288,8 @@ async fn add_choice_sources(
     ids.sort();
     ids.dedup();
     if !ids.is_empty() {
-        access.choice_fingerprints = crate::question_bank::learning::fingerprints(tx, &ids).await?;
+        access.choice_fingerprints =
+            crate::question_bank::learning::fingerprints(tx, &ids, usage).await?;
     }
     Ok(())
 }
@@ -394,6 +399,12 @@ async fn source_access(
     })
 }
 impl SourceAccess {
+    pub(crate) fn new_learning_publication(&self, entry: &Uuid) -> Option<&CurrentPublication> {
+        self.entries
+            .get(entry)
+            .filter(|p| LearningSourceUse::NewQuestion.accepts(p))
+    }
+
     pub fn can_practice(&self, q: &QuestionRow) -> bool {
         self.available(q) && super::question::valid_question(q)
     }
@@ -470,11 +481,12 @@ impl SourceAccess {
             .iter()
             .filter(|(list, _)| !self.grace.contains_key(list))
             .filter_map(|(list, entry)| {
-                self.lists.get(list).zip(self.entries.get(entry)).map(
-                    |((revision, generation), publication)| {
+                self.lists
+                    .get(list)
+                    .zip(self.new_learning_publication(entry))
+                    .map(|((revision, generation), publication)| {
                         (list, entry, revision, generation, publication)
-                    },
-                )
+                    })
             })
             .map(|(l, e, r, generation, publication)| {
                 Ok(LearningSource {

@@ -321,7 +321,6 @@ pub(super) async fn persist(
                         conn,
                         link.target_source.as_ref(),
                         link.target_word_id,
-                        link.target_publication_id,
                         link.target_pos_id,
                         link.target_form_id,
                         link.target_variant_id,
@@ -432,7 +431,6 @@ async fn validate_form_target(
     conn: &mut PgConnection,
     source: Option<&crate::lexicon::dto::AssociationTargetSource>,
     entry: Uuid,
-    publication: Option<Uuid>,
     pos: Uuid,
     form: Uuid,
     variant: Uuid,
@@ -441,41 +439,13 @@ async fn validate_form_target(
         source,
         Some(crate::lexicon::dto::AssociationTargetSource::LexiconNext)
     );
-    let valid: bool = if let Some(publication) = publication.filter(|_| !next) {
-        sqlx::query_scalar(
-            "SELECT EXISTS(
-                SELECT 1
-                FROM lexicon.entries e
-                JOIN lexicon.entry_publications p
-                  ON p.id=$2 AND p.entry_id=e.id
-                JOIN lexicon.entry_publication_nodes pos_pub
-                  ON pos_pub.publication_id=p.id AND pos_pub.entry_id=e.id AND pos_pub.node_id=$3 AND pos_pub.node_type='pos'
-                JOIN lexicon.nodes pos
-                  ON pos.id=pos_pub.node_id AND pos.entry_id=e.id AND pos.node_type='pos'
-                JOIN lexicon.entry_publication_nodes form_pub
-                  ON form_pub.publication_id=p.id AND form_pub.entry_id=e.id AND form_pub.node_id=$4 AND form_pub.node_type='concrete_form'
-                JOIN lexicon.nodes form
-                  ON form.id=form_pub.node_id AND form.entry_id=e.id AND form.node_type='concrete_form'
-                LEFT JOIN lexicon.nodes form_parent
-                  ON form_parent.id=form.parent_node_id AND form_parent.entry_id=e.id
-                JOIN lexicon.entry_publication_nodes variant_pub
-                  ON variant_pub.publication_id=p.id AND variant_pub.entry_id=e.id AND variant_pub.node_id=$5 AND variant_pub.node_type='form_variant'
-                JOIN lexicon.nodes variant
-                  ON variant.id=variant_pub.node_id AND variant.entry_id=e.id AND variant.node_type='form_variant' AND variant.parent_node_id=form.id
-                WHERE e.id=$1 AND e.kind='word'
-                  AND (form.parent_node_id=pos.id OR (form_parent.node_type='form_group' AND form_parent.parent_node_id=pos.id))
-            )",
-        )
-            .bind(entry)
-            .bind(publication)
-            .bind(pos)
-            .bind(form)
-            .bind(variant)
-            .fetch_one(&mut *conn)
-            .await
-            .map_err(AppError::internal)?
-    } else if next {
-        sqlx::query_scalar(
+    if !next {
+        return Err(AppError::unprocessable(
+            ErrorCode::InvalidRequestBody,
+            "语法关联须选择新版词条",
+        ));
+    }
+    let valid: bool = sqlx::query_scalar(
             "SELECT EXISTS(SELECT 1 FROM lexicon_next.entries e WHERE e.id=$1 AND e.kind='word') AND EXISTS(SELECT 1 FROM lexicon_next.form_editor_nodes WHERE id=$2 AND entry_id=$1 AND role='pos') AND EXISTS(SELECT 1 FROM lexicon_next.form_editor_nodes WHERE id=$3 AND entry_id=$1 AND role='form' AND parent_id=$2) AND EXISTS(SELECT 1 FROM lexicon_next.form_editor_nodes WHERE id=$4 AND entry_id=$1 AND role='variant' AND parent_id=$3)",
         )
         .bind(entry)
@@ -484,19 +454,7 @@ async fn validate_form_target(
         .bind(variant)
         .fetch_one(&mut *conn)
         .await
-        .map_err(AppError::internal)?
-    } else {
-        sqlx::query_scalar(
-            "SELECT EXISTS(SELECT 1 FROM lexicon.entries e WHERE e.id=$1 AND e.kind='word') AND EXISTS(SELECT 1 FROM lexicon.nodes WHERE id=$2 AND entry_id=$1 AND node_type='pos') AND EXISTS(SELECT 1 FROM lexicon.v3_concrete_forms form WHERE form.id=$3 AND form.entry_id=$1 AND form.entry_pos_id=$2) AND EXISTS(SELECT 1 FROM lexicon.v3_form_variants variant WHERE variant.id=$4 AND variant.entry_id=$1 AND variant.form_id=$3)",
-        )
-        .bind(entry)
-        .bind(pos)
-        .bind(form)
-        .bind(variant)
-        .fetch_one(&mut *conn)
-        .await
-        .map_err(AppError::internal)?
-    };
+        .map_err(AppError::internal)?;
     if valid {
         Ok(())
     } else {

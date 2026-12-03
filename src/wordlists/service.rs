@@ -213,6 +213,18 @@ async fn write_items(
     }) {
         return Err(invalid("词条来源不能直接修改，请删除后重新添加"));
     }
+    let added: Vec<_> = items
+        .iter()
+        .filter(|item| !old.contains_key(&item.item_id))
+        .filter_map(|item| item.entry_id)
+        .collect();
+    if !added.is_empty() {
+        let eligible: i64 = sqlx::query_scalar("SELECT count(*) FROM learning_source.current_publications WHERE is_next AND teaching_eligible AND entry_id=ANY($1)")
+            .bind(&added).fetch_one(&mut **tx).await.map_err(AppError::internal)?;
+        if eligible as usize != added.len() {
+            return Err(invalid("新增词单条目须来自已通过教学审核的新版词库"));
+        }
+    }
     sqlx::query("DELETE FROM wordlist_items WHERE wordlist_id=$1 AND NOT(item_id=ANY($2))")
         .bind(id)
         .bind(keys)
@@ -614,6 +626,28 @@ pub async fn read_entries(
 ) -> Result<std::collections::HashMap<Uuid, WordlistEntry>, AppError> {
     read_entries_view(tx, entry_ids, WordlistView::Standard).await
 }
+pub(crate) async fn reading_labels(tx: &mut Tx<'_>) -> Result<projection::ReadingLabels, AppError> {
+    let labels: Vec<(String, String)> =
+        sqlx::query_as("SELECT code, name_zh FROM catalog.form_types")
+            .fetch_all(&mut **tx)
+            .await
+            .map_err(AppError::internal)?;
+    let pos: Vec<(String, String)> =
+        sqlx::query_as("SELECT code, name_zh FROM catalog.parts_of_speech")
+            .fetch_all(&mut **tx)
+            .await
+            .map_err(AppError::internal)?;
+    let sub_pos: Vec<(String, String, String)> = sqlx::query_as("SELECT p.code,s.code,s.name_zh FROM catalog.sub_parts_of_speech s JOIN catalog.parts_of_speech p ON p.id=s.part_of_speech_id").fetch_all(&mut **tx).await.map_err(AppError::internal)?;
+    Ok(projection::ReadingLabels {
+        forms: labels.into_iter().collect(),
+        pos: pos.into_iter().collect(),
+        sub_pos: sub_pos
+            .into_iter()
+            .map(|(pos, code, label)| ((pos, code), label))
+            .collect(),
+    })
+}
+
 pub async fn read_entries_view(
     tx: &mut Tx<'_>,
     entry_ids: &[Uuid],
@@ -621,25 +655,7 @@ pub async fn read_entries_view(
 ) -> Result<std::collections::HashMap<Uuid, WordlistEntry>, AppError> {
     lock_entries(tx, entry_ids, false).await?;
     let form_labels = if view == WordlistView::Full {
-        let labels: Vec<(String, String)> =
-            sqlx::query_as("SELECT code, name_zh FROM catalog.form_types")
-                .fetch_all(&mut **tx)
-                .await
-                .map_err(AppError::internal)?;
-        let pos: Vec<(String, String)> =
-            sqlx::query_as("SELECT code, name_zh FROM catalog.parts_of_speech")
-                .fetch_all(&mut **tx)
-                .await
-                .map_err(AppError::internal)?;
-        let sub_pos: Vec<(String, String, String)> = sqlx::query_as("SELECT p.code,s.code,s.name_zh FROM catalog.sub_parts_of_speech s JOIN catalog.parts_of_speech p ON p.id=s.part_of_speech_id").fetch_all(&mut **tx).await.map_err(AppError::internal)?;
-        Some(projection::ReadingLabels {
-            forms: labels.into_iter().collect(),
-            pos: pos.into_iter().collect(),
-            sub_pos: sub_pos
-                .into_iter()
-                .map(|(pos, code, label)| ((pos, code), label))
-                .collect(),
-        })
+        Some(reading_labels(tx).await?)
     } else {
         None
     };
@@ -741,7 +757,7 @@ pub async fn catalog_in(
     size: u32,
     q: String,
 ) -> Result<WordlistCatalog, AppError> {
-    let filter = "(strpos(lower(p.snapshot#>>'{presentation,label}'),lower($1))>0 OR (char_length($1)>=3 AND similarity(lower(p.snapshot#>>'{presentation,label}'),lower($1))>=0.3))";
+    let filter = "p.is_next AND (strpos(lower(p.snapshot#>>'{presentation,label}'),lower($1))>0 OR (char_length($1)>=3 AND similarity(lower(p.snapshot#>>'{presentation,label}'),lower($1))>=0.3))";
     let total = sqlx::query_scalar(sqlx::AssertSqlSafe(format!(
         "SELECT count(*) FROM learning_source.current_publications p WHERE {filter}"
     )))

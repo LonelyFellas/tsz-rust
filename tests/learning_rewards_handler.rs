@@ -73,7 +73,9 @@ async fn approved_five_for_ten_policy_and_login_reward_are_independent(pool: PgP
     for (batch, size) in [(0, 9), (1, 1)] {
         let mut ids = Vec::new();
         for i in 0..size {
-            ids.push(wordlists_support::full_entry(&timed, &format!("rewardword{batch}{i}")).await);
+            ids.push(
+                wordlists_support::next::full_entry(&timed, &format!("rewardword{batch}{i}")).await,
+            );
         }
         let list = call(
             &state,
@@ -181,7 +183,7 @@ async fn distinct_completed_units_and_concurrent_day_limit(pool: PgPool) {
     complete(&state, &auth, list, "daily").await;
     assert_eq!(reward(&state, &auth).await["qualifying_units"], 2);
     assert_eq!(issuance(&pool).await, (0, 0));
-    let entry = wordlists_support::full_entry(&pool, "banana").await;
+    let entry = wordlists_support::next::full_entry(&pool, "banana").await;
     let other = call(
         &state,
         &auth,
