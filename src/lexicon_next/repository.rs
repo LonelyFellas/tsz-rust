@@ -416,7 +416,7 @@ pub async fn save(
             .await
             .map_err(crate::lexicon::handler::map_error)?;
     }
-    timing.enter(Stage::WriteResources);
+    timing.enter(Stage::SaveSentences);
     super::sentence_drafts::save_changes(
         &mut tx,
         auth,
@@ -427,9 +427,13 @@ pub async fn save(
     )
     .await?;
     let conn = &mut *tx;
+    timing.enter(Stage::PersistForms);
     super::forms::persist(conn, id, draft, &previous.draft).await?;
+    timing.enter(Stage::PersistGrammar);
     super::grammar::persist(conn, id, draft).await?;
+    timing.enter(Stage::PersistAudio);
     super::audio::persist(conn, auth.subject, id, draft).await?;
+    timing.enter(Stage::ValidateDefinitionBindings);
     super::definitions::validate_bindings(conn, draft).await?;
     timing.enter(Stage::WriteProjection);
     // Only current content is replaced. Nodes and previous revision snapshots remain intact.

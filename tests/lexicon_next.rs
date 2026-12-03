@@ -3412,6 +3412,63 @@ async fn empty_spelling_copy_saves_with_unchanged_form_audio_after_recommendatio
 }
 
 #[sqlx::test]
+async fn draft_form_binding_reloads_enabled_voices_on_the_next_save(pool: PgPool) {
+    let actor = admin(&pool, EDIT).await;
+    let state = AppState::for_test(pool.clone());
+    let entry = create(&state, actor).await;
+    let path = format!("/entries/{}", entry["id"].as_str().unwrap());
+    tsz_rust::speech::preview::PreviewRepository::new(pool.clone())
+        .ensure_catalog_voices()
+        .await
+        .unwrap();
+    let alias: String = sqlx::query_scalar(
+        "SELECT alias FROM speech.voices WHERE provider_voice_id='en-GB-SoniaNeural'",
+    )
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    let mut draft = entry["draft"].clone();
+    let mut editor = form_editor();
+    editor["contents"][0]["regional_variants"]["uk"]["spelling_speech"] = json!({
+        "content":{"version":2,"text":"centre","annotations":[]},
+        "voice_profile":{
+            "dubbing":{"area":"word","uk":{"mode":"local"},"us":{"mode":"local"}},
+            "voices":[{"version_id":Uuid::now_v7(),"version_name":"local","voice_id":alias,
+                "locale":"en-GB","rate_percent":0,"enabled":true}]
+        }
+    });
+    draft["form_editor"] = editor;
+    let (status, saved) = call(
+        &state,
+        Some(actor),
+        "PUT",
+        &path,
+        json!({"expected_revision":1, "draft":draft}),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{saved}");
+    sqlx::query("UPDATE speech.voices SET enabled=false WHERE alias=$1")
+        .bind(alias)
+        .execute(&pool)
+        .await
+        .unwrap();
+    let (status, problem) = call(
+        &state,
+        Some(actor),
+        "PUT",
+        &path,
+        json!({"expected_revision":2, "draft":saved["draft"]}),
+    )
+    .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "{problem}");
+    assert_eq!(problem["code"], "invalid_speech_preview");
+    let (status, reopened) = call(&state, Some(actor), "GET", &path, Value::Null).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(reopened["revision"], 2);
+    assert_eq!(reopened["draft"], saved["draft"]);
+}
+
+#[sqlx::test]
 async fn form_editor_recordings_are_canonical_owned_and_protected(pool: PgPool) {
     let actor = admin(&pool, EDIT).await;
     let state = AppState::for_test(pool.clone());

@@ -14,7 +14,11 @@ pub(super) enum Stage {
     EntryLock,
     EntryAccess,
     Validate,
-    WriteResources,
+    SaveSentences,
+    PersistForms,
+    PersistGrammar,
+    PersistAudio,
+    ValidateDefinitionBindings,
     WriteProjection,
     WriteRevision,
     Readback,
@@ -57,6 +61,12 @@ impl Drop for SaveTiming {
         use Stage::*;
         self.record_until(Instant::now());
         let us = &self.micros;
+        // Keep the existing parent metric, including partial saves. Unvisited stages stay absent.
+        let resources = us[SaveSentences as usize..=ValidateDefinitionBindings as usize]
+            .iter()
+            .flatten()
+            .copied()
+            .reduce(|total, part| total + part);
         tracing::info!(
             parent: &self.request_span,
             event = "lexicon_next_save_timing",
@@ -71,7 +81,12 @@ impl Drop for SaveTiming {
             entry_lock_us = us[EntryLock as usize],
             entry_access_us = us[EntryAccess as usize],
             validate_us = us[Validate as usize],
-            write_resources_us = us[WriteResources as usize],
+            write_resources_us = resources,
+            save_sentences_us = us[SaveSentences as usize],
+            persist_forms_us = us[PersistForms as usize],
+            persist_grammar_us = us[PersistGrammar as usize],
+            persist_audio_us = us[PersistAudio as usize],
+            validate_definition_bindings_us = us[ValidateDefinitionBindings as usize],
             write_projection_us = us[WriteProjection as usize],
             write_revision_us = us[WriteRevision as usize],
             readback_us = us[Readback as usize],
@@ -97,7 +112,8 @@ mod tests {
             let timing = tracing::info_span!("http.request", request_id = "sample-request")
                 .in_scope(|| {
                     let mut timer = SaveTiming::new(3);
-                    timer.enter(Stage::Acquire);
+                    timer.enter(Stage::SaveSentences);
+                    timer.enter(Stage::PersistForms);
                     timer
                 });
             drop(timing);
@@ -107,7 +123,16 @@ mod tests {
         output.read_to_string(&mut log).unwrap();
         assert!(log.contains("request_id=\"sample-request\""));
         assert!(log.contains("event=\"lexicon_next_save_timing\""));
-        assert!(log.contains("acquire_us="));
+        let micros = |name: &str| {
+            log.split_whitespace()
+                .find_map(|field| field.strip_prefix(name))
+                .map(|value| value.parse::<u64>().unwrap())
+        };
+        assert_eq!(
+            micros("write_resources_us=").unwrap(),
+            micros("save_sentences_us=").unwrap() + micros("persist_forms_us=").unwrap()
+        );
+        assert!(!log.contains("persist_grammar_us="));
         assert!(!log.contains("commit_us="));
     }
 }
