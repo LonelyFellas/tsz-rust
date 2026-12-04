@@ -94,11 +94,14 @@ fn validate(input: &PreviewLearningPlan) -> Result<(), AppError> {
             "每次新学和到期复习最多 20 题，含重练总计最多 30 题",
         ));
     }
-    if input
-        .question_type
-        .as_deref()
-        .is_some_and(|t| !["spelling_zh_to_en", "choice_zh_to_en"].contains(&t))
-    {
+    if input.question_type.as_deref().is_some_and(|t| {
+        ![
+            "spelling_zh_to_en",
+            crate::question_bank::learning::CHOICE,
+            super::handwriting::KIND,
+        ]
+        .contains(&t)
+    }) {
         return Err(invalid("题型无效"));
     }
     service::validate(

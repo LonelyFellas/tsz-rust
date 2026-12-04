@@ -353,6 +353,7 @@ pub async fn run(config: Config, pool: PgPool, redis: deadpool_redis::Pool) -> a
         invitation_reward_amount,
         login_reward_enabled: config.login_reward_enabled,
         learning_memory_enabled: config.learning_memory_enabled,
+        handwriting: crate::learning_tasks::handwriting::InkRecognizer::from_env()?.map(Arc::new),
         object_storage,
         test_resources: config.test_resources.map(Arc::new),
         test_resource_purge_enabled: config.test_resource_purge_enabled,

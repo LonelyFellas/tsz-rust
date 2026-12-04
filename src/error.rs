@@ -45,6 +45,7 @@ pub enum ErrorCode {
     LearningSettingsRequired,
     LearningInsufficientQuestions,
     LearningAlreadyAnswered,
+    HandwritingRateLimited,
     WordListConflict,
     WordListTipLimit,
     WordListAudioCostChanged,
@@ -978,6 +979,11 @@ impl ErrorCode {
                 "audio_asset_not_found",
                 "Audio asset not found",
                 StatusCode::NOT_FOUND,
+            ),
+            Self::HandwritingRateLimited => (
+                "handwriting_rate_limited",
+                "Too many handwriting requests",
+                StatusCode::TOO_MANY_REQUESTS,
             ),
             Self::ServiceUnavailable => (
                 "service_unavailable",

@@ -164,6 +164,10 @@ pub fn title(code: ErrorCode, locale: Locale) -> &'static str {
         AvatarStorageUnavailable => ("头像存储暂不可用", "頭像儲存暫時無法使用"),
         AudioAssetNotFound => ("音频资源不存在", "找不到音訊資源"),
         ServiceUnavailable => ("服务暂不可用", "服務暫時無法使用"),
+        HandwritingRateLimited => (
+            "笔迹识别过于频繁，请稍后重试",
+            "筆跡辨識過於頻繁，請稍後重試",
+        ),
         InternalError => ("服务发生错误", "服務發生錯誤"),
     };
     match locale {
