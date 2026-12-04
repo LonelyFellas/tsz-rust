@@ -1589,8 +1589,14 @@ fn validate_variant(
                         (Dialect::Uk, Some(PhonemeLocaleV3::EnUs))
                             | (Dialect::Us, Some(PhonemeLocaleV3::EnGb))
                     );
-                    let unconfirmed_common =
-                        dialect == Dialect::Common && candidate_locale.is_none();
+                    let selected_phoneme = match synthesis.alphabet {
+                        RichTextPhonemeAlphabet::Ipa => &synthesis.ipa,
+                        RichTextPhonemeAlphabet::Ups => &synthesis.ups,
+                    };
+                    let unconfirmed_common = dialect == Dialect::Common
+                        && candidate_locale.is_none()
+                        && (synthesis.use_spelling == Some(false)
+                            || !selected_phoneme.trim().is_empty());
                     if dialect == Dialect::Common && !dual {
                         for (field, text, locale) in [
                             ("synthesis.ipa", &synthesis.ipa, synthesis.ipa_locale),
@@ -3235,6 +3241,14 @@ mod tests {
         );
         raw.pointer_mut(path).unwrap()["synthesis"]["ipa_locale"] = json!("en-AU");
         assert!(decode_v3_forms_request::<SaveFormsStepInputV3>(raw).is_err());
+    }
+
+    #[test]
+    fn empty_legacy_synthesis_remains_valid_without_an_accent() {
+        let mut raw = valid_request();
+        let path = "/content/pos/0/forms/0/regional_variants/common/pronunciations/0";
+        raw.pointer_mut(path).unwrap()["synthesis"] = json!({"alphabet":"ipa","ipa":"","ups":""});
+        assert!(validate_forms(&decode_valid(raw).content, StepSaveIntent::Complete).is_empty());
     }
 
     #[test]
