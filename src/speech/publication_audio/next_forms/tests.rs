@@ -118,11 +118,11 @@ fn frozen_voice_order_matches_the_effective_pool_and_replaces_obsolete_cached_au
 }
 
 #[test]
-fn explicit_source_without_a_speech_owner_schedules_both_phoneme_types_but_plain_legacy_does_not() {
+fn explicit_and_legacy_phonemes_without_speech_owners_are_scheduled() {
     let reading = Uuid::now_v7();
     let mut forms = json!({"contents":[{"regional_variants":{"common":{"id":Uuid::now_v7(),"spelling":"read","pronunciations":[
         {"id":reading,"synthesis":{"uk":{"source":"ipa","ipa":"riːd"},"us":{"source":"ups","ups":"R IY D"}}},
-        {"id":Uuid::now_v7(),"dict_phonetic":"legacy","synthesis":{"alphabet":"ipa","ipa":"old","uk":{"ipa":"old"},"us":{"ipa":"old"}}}
+        {"id":Uuid::nil(),"dict_phonetic":"legacy","synthesis":{"alphabet":"ipa","ipa":"old","uk":{"ipa":"old"},"us":{"ipa":"old"}}}
     ]}}}]});
     let mut tasks = selections(&forms);
     assert_eq!(
@@ -130,7 +130,12 @@ fn explicit_source_without_a_speech_owner_schedules_both_phoneme_types_but_plain
             .iter()
             .map(|t| (t.owner, t.side, t.kind))
             .collect::<Vec<_>>(),
-        [(reading, "uk", "ipa_speech"), (reading, "us", "ups_speech")]
+        [
+            (reading, "uk", "ipa_speech"),
+            (reading, "us", "ups_speech"),
+            (Uuid::nil(), "uk", "ipa_speech"),
+            (Uuid::nil(), "us", "ipa_speech")
+        ]
     );
     for (task, (locale, phone)) in tasks
         .iter_mut()

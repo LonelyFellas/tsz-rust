@@ -207,9 +207,13 @@ fn selection(
         }
         _ => return None,
     };
-    // Explicit selections use the same plain spelling and default/fallback voice profile
-    // as the live preview, even before the editor has opened the settings dialog.
-    let initial_speech = if owner_value.is_null() && explicit.is_some() {
+    // Historical side-specific phonemes use the same default profile as live preview.
+    let has_legacy_phoneme = explicit.is_none()
+        && matches!(selected, "ipa" | "ups")
+        && candidate[selected]
+            .as_str()
+            .is_some_and(|phone| !phone.trim().is_empty());
+    let initial_speech = if owner_value.is_null() && (explicit.is_some() || has_legacy_phoneme) {
         let spelling = variant["spelling"]
             .as_str()
             .filter(|text| !text.trim().is_empty())?;
