@@ -68,6 +68,7 @@ pub(super) async fn validate_assets(
             (EXISTS (SELECT 1 FROM lexicon.v3_audio_asset_references r WHERE r.asset_id=asset.id)
              OR EXISTS (SELECT 1 FROM lexicon.shared_sentence_audio_asset_references r
                 WHERE r.asset_id=asset.id AND r.sentence_id<>$2)
+             OR EXISTS (SELECT 1 FROM lexicon_next.form_audio_preparation_assets r WHERE r.asset_id=asset.id)
              OR EXISTS (SELECT 1 FROM lexicon_next.audio_asset_references r WHERE r.asset_id=asset.id)
              OR EXISTS (SELECT 1 FROM lexicon_next.sentence_audio_asset_references r WHERE r.asset_id=asset.id)
              OR EXISTS (SELECT 1 FROM lexicon_next.publication_audio_references r WHERE r.asset_id=asset.id)) AS taken,

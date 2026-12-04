@@ -384,6 +384,7 @@ async fn prepare(
          FROM lexicon_next.publication_audio_references reference
          JOIN lexicon_next.publications publication ON publication.id=reference.publication_id
          WHERE publication.entry_id=ANY($1)
+         UNION SELECT asset_id FROM lexicon_next.form_audio_preparation_assets WHERE entry_id=ANY($1)
          UNION SELECT asset_id FROM lexicon_next.sentence_audio_asset_references WHERE sentence_id=ANY($2)
          UNION SELECT asset_id FROM lexicon.audio_generations WHERE test_run_id=$3",
     )
@@ -432,6 +433,9 @@ async fn prepare(
             UNION ALL
             SELECT 1 FROM lexicon_next.sentence_audio_asset_references r
             WHERE r.asset_id=ANY($1) AND r.sentence_id<>ALL($3)
+            UNION ALL
+            SELECT 1 FROM lexicon_next.form_audio_preparation_assets r
+            WHERE r.asset_id=ANY($1) AND r.entry_id<>ALL($2)
             UNION ALL
             SELECT 1 FROM lexicon_next.publication_audio_references r
             WHERE r.asset_id=ANY($1)
@@ -565,6 +569,11 @@ async fn delete_database(
             .await
             .map_err(AppError::internal)?;
     }
+    sqlx::query("DELETE FROM lexicon_next.form_audio_preparations WHERE entry_id=ANY($1)")
+        .bind(&plan.entry_ids)
+        .execute(&mut *conn)
+        .await
+        .map_err(AppError::internal)?;
     sqlx::query("DELETE FROM lexicon.audio_generations WHERE asset_id=ANY($1)")
         .bind(&asset_ids)
         .execute(&mut *conn)

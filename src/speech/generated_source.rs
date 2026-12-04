@@ -420,6 +420,28 @@ pub(crate) fn voice_input(setting: &VoiceSettingV3) -> Value {
     value
 }
 
+/// Older readings used bold/blue spans and liaison offsets. Live preview upgrades
+/// these marks before resolving a voice; keep the same phonetic emphasis on publish.
+fn speech_content(content: Value) -> Result<Value, crate::error::AppError> {
+    if content["version"] != 1 {
+        return Ok(content);
+    }
+    use crate::lexicon::dto::{RichTextSpanKind, RichTextV1};
+    let legacy: RichTextV1 = serde_json::from_value(content).map_err(|_| invalid())?;
+    let mut annotations = Vec::with_capacity(legacy.spans.len() + legacy.liaisons.len());
+    for span in legacy.spans {
+        annotations.push(match span.kind {
+            RichTextSpanKind::Bold => serde_json::json!({"type":"emphasis","start":span.start,"end":span.end,"level":"strong"}),
+            RichTextSpanKind::Blue => serde_json::json!({"type":"highlight","start":span.start,"end":span.end,"color":"blue"}),
+        });
+    }
+    for start in legacy.liaisons {
+        let end = start.checked_add(2).ok_or_else(invalid)?;
+        annotations.push(serde_json::json!({"type":"liaison","start":start,"end":end}));
+    }
+    Ok(serde_json::json!({"version":2,"text":legacy.text,"annotations":annotations}))
+}
+
 #[cfg(test)]
 pub(crate) fn source_at(
     value: &Value,
@@ -464,7 +486,7 @@ pub(crate) fn source_at_for_accent(
             _ => None,
         };
         let content = override_content.or_else(||current.get("content")).or_else(||current.get("value")).or_else(||current.get("name_en_rich")).or_else(||current.get("dict_phonetic_rich")).cloned().unwrap_or_else(||serde_json::json!({"version":2,"text":current.get("name_en").or_else(||current.get("dict_phonetic")).and_then(Value::as_str).unwrap_or(""),"annotations":[]}));
-        serde_json::json!({"kind":"text","content":content,"form_links":current.get("form_links").or_else(||current.get("reading_links")).filter(|v|!v.is_null()).cloned().unwrap_or_else(||serde_json::json!([]))})
+        serde_json::json!({"kind":"text","content":speech_content(content)?,"form_links":current.get("form_links").or_else(||current.get("reading_links")).filter(|v|!v.is_null()).cloned().unwrap_or_else(||serde_json::json!([]))})
     };
     let source: GeneratedSpeechSource = serde_json::from_value(source).map_err(|_| invalid())?;
     Ok(source.for_owner(path))

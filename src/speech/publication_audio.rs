@@ -1,5 +1,6 @@
 //! Publication requirements, distinct from the retained-asset graph used by GC.
 //! Collection does not establish that a registered asset is ready or authorized.
+pub(crate) mod next_forms;
 pub mod review;
 use serde::Serialize;
 use serde_json::Value;

@@ -439,3 +439,9 @@ TASK#190 与后续 #402 的耦合：录音 `is_default` 保留 absent／true／f
 跨仓主记录见前端仓库 `docs/features/zentao-232-form-eligibility/README.md`。目录字段 `default_question_eligible` 只初始化新增词形。新版词条和发布读写使用 `x-tsz-next-form-questions: v1`，以具体词形 ID 保存设置，旧客户端省略时保留既有值。
 
 `GET /api/v1/admin/lexicon-next/entries/{id}/assessment` 读取当前发布版本和测评资格。`PUT` 需要 `words.review_assessment`，提交 `publication_id`、`lifecycle_revision`、`expected_version` 和 `approved`，版本过期返回 409。学生词表同时读取旧库及当前审核通过的新版发布；候选搜索和批量导入携带 `X-TSZ-Wordlist-Source: v1` 时返回可选的 `source_library`。撤销或重发后按新的资格重新取题。
+
+### 智能词库词形发布配音
+
+词形编辑试读使用 `POST /api/v1/admin/speech/previews`。草稿保存音色、来源和用户上传的录音。正式合成由 `POST /api/v1/admin/lexicon-next/entries/{id}/publication-preview` 发起，客户端同时提交 `base_revision` 和 `base_lifecycle_revision`。主动检查及手动重试发送 `poll_only: false`，刷新恢复和进度查询发送 `poll_only: true`。未传该字段的既有检查请求仍可用。专属测试词条沿用草稿的 `X-TSZ-Test-Run`。
+
+`form_audio_preparing` 表示服务端仍在准备，`form_audio_failed` 提供失败读法和原因，`form_audio_unprepared` 表示该版本尚无有效准备结果。三者均返回 `can_publish: false`。当 `can_publish` 为真，使用本次返回的 `preview_token` 确认发布。词条、发布修订或配音依赖发生变化时需重新检查。发布快照持有本次准备的资产，草稿修订独立于准备进度。

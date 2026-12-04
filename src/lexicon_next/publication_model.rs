@@ -4,9 +4,12 @@ use serde::{Deserialize, Serialize};
 use utoipa::ToSchema;
 use uuid::Uuid;
 
-#[derive(Serialize, Deserialize, ToSchema)]
+#[derive(Clone, Serialize, Deserialize, ToSchema)]
 #[serde(deny_unknown_fields)]
 pub struct NextPublicationBase {
+    /// Read a check already requested for this revision without starting or retrying synthesis.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub poll_only: bool,
     #[schema(minimum = 1)]
     pub base_revision: i64,
     #[schema(minimum = 1)]

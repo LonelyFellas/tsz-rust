@@ -1266,6 +1266,10 @@ impl AppError {
         self
     }
 
+    pub(crate) fn first_field_issue(&self) -> Option<&crate::lexicon::dto::V3DraftValidationIssue> {
+        self.response.problem.field_issues.as_deref()?.first()
+    }
+
     pub fn with_v3_field_issues(
         mut self,
         issues: Vec<crate::lexicon::dto::V3DraftValidationIssue>,

@@ -316,3 +316,15 @@ fn effective_parameters_preserve_storage_and_hash_only_supported_sound_controls(
         .is_err()
     );
 }
+
+#[test]
+fn legacy_reading_markup_uses_the_same_spoken_emphasis_as_the_editor() {
+    let owner = json!({"dict_phonetic":"read aloud","dict_phonetic_rich":{
+        "version":1,"text":"read aloud","spans":[{"type":"bold","start":0,"end":4}],"liaisons":[]
+    }});
+    let source = serde_json::to_value(source_at(&owner, "").unwrap()).unwrap();
+    assert_eq!(
+        source["content"],
+        json!({"version":2,"text":"read aloud","annotations":[{"type":"emphasis","start":0,"end":4,"level":"strong"}]})
+    );
+}

@@ -1,5 +1,10 @@
 //! Single-entry publication. See tsz/docs/features/lexicon-next-publishing/README.md.
-use super::{language, model::*, publication_model::*};
+use super::{
+    form_audio_preparation::{self, Job, Status},
+    language,
+    model::*,
+    publication_model::*,
+};
 use crate::{
     admin::{AdminAuth, permissions},
     api::{ApiJson, ApiPath},
@@ -198,6 +203,7 @@ pub async fn read(
 }
 
 struct Prepared {
+    audio: Status,
     preview: NextPublicationPreview,
     snapshot: NextPublicationSnapshot,
     assets: BTreeMap<Uuid, Uuid>,
@@ -365,6 +371,8 @@ async fn prepare(
     }
     let relation_targets = prepare_relation_targets(tx, &entry, &mut issues, &mut warnings).await?;
     issues.extend(super::components::publication_issues(tx, &mut entry).await?);
+    let audio =
+        form_audio_preparation::load(tx, id, base, entry.draft.form_editor.as_mut()).await?;
     let snapshot = NextPublicationSnapshot {
         draft: entry.draft,
         sentence_resources,
@@ -400,6 +408,9 @@ async fn prepare(
                                    WHERE g.asset_id=a.id AND g.state<>'ready')
                    AND (EXISTS (SELECT 1 FROM lexicon_next.audio_asset_references r
                                 WHERE r.asset_id=a.id AND r.entry_id=wanted.resource_id)
+                     OR (wanted.resource_id=$3 AND $4 AND EXISTS (
+                         SELECT 1 FROM lexicon_next.form_audio_preparation_assets r
+                         WHERE r.asset_id=a.id AND r.entry_id=wanted.resource_id))
                      OR EXISTS (SELECT 1 FROM lexicon_next.sentence_audio_asset_references r
                                 WHERE r.asset_id=a.id AND r.sentence_id=wanted.resource_id))
              )
@@ -407,6 +418,8 @@ async fn prepare(
         )
         .bind(&asset_ids)
         .bind(&resource_ids)
+        .bind(id)
+        .bind(matches!(audio, Status::Ready))
         .fetch_all(&mut **tx)
         .await
         .map_err(AppError::internal)?;
@@ -465,6 +478,7 @@ async fn prepare(
     .map(|v| format!("{v:02x}"))
     .collect::<String>();
     Ok(Prepared {
+        audio,
         preview: NextPublicationPreview {
             entry_id: id,
             revision,
@@ -795,17 +809,63 @@ fn completeness(id: Uuid, draft: &NextDraft, medium: &str) -> Vec<NextPublicatio
     issues
 }
 
-#[utoipa::path(post, path="/api/v1/admin/lexicon-next/entries/{id}/publication-preview", tag="admin-lexicon-next", security(("bearer_auth"=[])), params(("id"=Uuid, Path)), request_body=NextPublicationBase, responses((status=200, body=NextPublicationPreview), (status=401), (status=403), (status=404), (status=409), (status=422)))]
+#[utoipa::path(post, path="/api/v1/admin/lexicon-next/entries/{id}/publication-preview", tag="admin-lexicon-next", security(("bearer_auth"=[])), params(("id"=Uuid, Path),("X-TSZ-Test-Run"=Option<String>, Header, description="正式配音使用词条所属的隔离批次")), request_body=NextPublicationBase, responses((status=200, body=NextPublicationPreview), (status=401), (status=403), (status=404), (status=409), (status=422)))]
 pub async fn preview(
     State(state): State<AppState>,
     auth: AdminAuth,
     ApiPath(id): ApiPath<Uuid>,
+    headers: axum::http::HeaderMap,
     ApiJson(base): ApiJson<NextPublicationBase>,
 ) -> Result<Json<NextPublicationPreview>, AppError> {
-    let mut tx = state.pool.begin().await.map_err(AppError::internal)?;
-    let prepared = prepare(&mut tx, &auth, id, &base).await?;
-    tx.commit().await.map_err(AppError::internal)?;
-    Ok(Json(prepared.preview))
+    let mut poll_only = base.poll_only;
+    loop {
+        let mut tx = state.pool.begin().await.map_err(AppError::internal)?;
+        let mut prepared = prepare(&mut tx, &auth, id, &base).await?;
+        // Do inexpensive editorial checks before starting paid synthesis.
+        if !prepared.preview.can_publish || prepared.audio.blocking_issue(id).is_none() {
+            tx.commit().await.map_err(AppError::internal)?;
+            return Ok(Json(prepared.preview));
+        }
+        if poll_only || matches!(prepared.audio, Status::Running { .. }) {
+            if let Some((node, field, message)) = prepared.audio.blocking_issue(id) {
+                prepared.preview.issues.push(issue(node, field, message));
+                prepared.preview.can_publish = false;
+            }
+            tx.commit().await.map_err(AppError::internal)?;
+            return Ok(Json(prepared.preview));
+        }
+        let key = match prepared.audio {
+            Status::Failed { key, .. } | Status::Missing(key) => key,
+            _ => unreachable!("only missing or failed jobs may be claimed"),
+        };
+        let (scoped, run) = crate::test_resources::scoped_write(&state, &headers, auth.subject)?;
+        let registered = crate::test_resources::entry_run(&mut tx, id).await?;
+        crate::test_resources::require_same_run(run.as_deref(), registered.as_deref())?;
+        if let Some(run) = run.as_deref() {
+            crate::test_resources::lock_run(&mut tx, auth.subject, run).await?;
+        }
+        let editor = prepared
+            .snapshot
+            .draft
+            .form_editor
+            .ok_or_else(language::invalid)?;
+        let job = Job::claim(&mut tx, id, base.clone(), key, editor).await?;
+        tx.commit().await.map_err(AppError::internal)?;
+        let worker = tokio::spawn(job.run(scoped, auth.clone(), run));
+        // Fast checks keep the existing single-response workflow. A long check
+        // continues even if the HTTP connection or the editor goes away.
+        if let Ok(joined) =
+            tokio::time::timeout(std::time::Duration::from_millis(700), worker).await
+            && let Err(error) = joined.map_err(AppError::internal)?
+            && matches!(
+                error.status_code(),
+                axum::http::StatusCode::FORBIDDEN | axum::http::StatusCode::UNAUTHORIZED
+            )
+        {
+            return Err(error);
+        }
+        poll_only = true;
+    }
 }
 
 #[utoipa::path(post, path="/api/v1/admin/lexicon-next/entries/{id}/publications", tag="admin-lexicon-next", security(("bearer_auth"=[])), params(("X-TSZ-Reading-Spelling-Speech"=Option<String>,Header,description="v1 exposes per-reading spelling audio settings"),("x-tsz-next-published-sentence-texts"=Option<String>,Header,description="v1 includes frozen sentence texts on a restricted response, including idempotent replay."),("X-TSZ-Test-Run"=Option<String>, Header, description="专用测试管理员的独占批次"),("x-tsz-next-component-usages"=Option<String>,Header,description="v1 includes phrase component word links by sense."),("x-tsz-next-form-questions"=Option<String>,Header,description="v1 exposes concrete form question eligibility"),("id"=Uuid, Path)), request_body=NextPublishInput, responses((status=200, body=NextPublication), (status=401), (status=403), (status=404), (status=409), (status=422)))]
@@ -861,11 +921,15 @@ pub async fn publish(
         &auth,
         id,
         &NextPublicationBase {
+            poll_only: true,
             base_revision: input.base_revision,
             base_lifecycle_revision: input.base_lifecycle_revision,
         },
     )
     .await?;
+    if prepared.audio.blocking_issue(id).is_some() {
+        return Err(conflict("请先检查发布并等待词形配音完成"));
+    }
     if prepared.preview.preview_token != input.preview_token {
         return Err(conflict("发布内容或依赖已变化，请重新检查并确认发布"));
     }

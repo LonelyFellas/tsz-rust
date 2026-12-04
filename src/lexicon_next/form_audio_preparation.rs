@@ -1,0 +1,333 @@
+//! The draft owns configuration and recordings. This receipt owns the rendering
+//! for one checked revision until publish transfers it to an immutable snapshot.
+use super::{publication_model::NextPublicationBase, repository::lock_list_writers};
+use crate::{
+    admin::{AdminAuth, permissions},
+    error::{AppError, ErrorCode},
+    lexicon::dto::SharedFormsStepContentV3,
+    speech::publication_audio::next_forms,
+    state::AppState,
+};
+use sqlx::{PgConnection, Row};
+use std::time::Duration;
+use uuid::Uuid;
+
+pub(super) enum Status {
+    Unneeded,
+    Missing(String),
+    Running {
+        node: Uuid,
+        message: String,
+    },
+    Failed {
+        key: String,
+        message: String,
+        node: Uuid,
+    },
+    Ready,
+}
+
+impl Status {
+    pub(super) fn blocking_issue(&self, entry: Uuid) -> Option<(Uuid, &str, &str)> {
+        match self {
+            Self::Unneeded | Self::Ready => None,
+            Self::Missing(_) => Some((entry, "form_audio_unprepared", "请检查发布以准备词形配音")),
+            Self::Running { node, message } => Some((*node, "form_audio_preparing", message)),
+            Self::Failed { message, node, .. } => Some((*node, "form_audio_failed", message)),
+        }
+    }
+}
+
+// Group order, catalog eligibility and provider versions affect the selected
+// voices even when nobody has edited this entry since the previous check.
+async fn catalog_key(conn: &mut PgConnection) -> Result<String, AppError> {
+    sqlx::query_scalar(
+        "SELECT g.revision::text || ':' || COALESCE((
+             SELECT md5(string_agg(to_jsonb(v)::text, ',' ORDER BY v.id))
+             FROM speech.voices v WHERE v.enabled AND v.provider='azure'
+         ), '') FROM speech.dubbing_groups g WHERE singleton",
+    )
+    .fetch_one(conn)
+    .await
+    .map_err(AppError::internal)
+}
+
+pub(super) async fn load(
+    conn: &mut PgConnection,
+    entry: Uuid,
+    base: &NextPublicationBase,
+    editor: Option<&mut SharedFormsStepContentV3>,
+) -> Result<Status, AppError> {
+    let Some(editor) = editor.filter(|e| next_forms::has_configured_audio(e)) else {
+        return Ok(Status::Unneeded);
+    };
+    let key = catalog_key(conn).await?;
+    let row = sqlx::query(
+        "SELECT state, failure, failure_node_id, progress, progress_node_id, form_editor, heartbeat < now() - interval '2 minutes' AS interrupted
+         FROM lexicon_next.form_audio_preparations
+         WHERE entry_id=$1 AND revision=$2 AND lifecycle_revision=$3 AND catalog_key=$4",
+    )
+    .bind(entry)
+    .bind(base.base_revision)
+    .bind(base.base_lifecycle_revision)
+    .bind(&key)
+    .fetch_optional(conn)
+    .await
+    .map_err(AppError::internal)?;
+    let Some(row) = row else {
+        return Ok(Status::Missing(key));
+    };
+    match row.get::<&str, _>("state") {
+        "ready" => {
+            *editor = serde_json::from_value(row.get("form_editor")).map_err(AppError::internal)?;
+            Ok(Status::Ready)
+        }
+        "failed" => Ok(Status::Failed {
+            key,
+            message: row.get("failure"),
+            node: row
+                .get::<Option<Uuid>, _>("failure_node_id")
+                .unwrap_or(entry),
+        }),
+        _ if row.get::<bool, _>("interrupted") => Ok(Status::Failed {
+            key,
+            node: entry,
+            message: "词形配音准备已中断，请重试检查发布。".into(),
+        }),
+        _ => Ok(Status::Running {
+            node: row
+                .get::<Option<Uuid>, _>("progress_node_id")
+                .unwrap_or(entry),
+            message: row
+                .get::<Option<String>, _>("progress")
+                .unwrap_or_else(|| "正在准备词形配音".into()),
+        }),
+    }
+}
+
+/// Pin each successful output before attempting the next voice. A different
+/// authorized publisher can resume a partially failed check without paying twice.
+pub(crate) async fn retain_prepared_form_audio(
+    pool: &sqlx::PgPool,
+    entry: Uuid,
+    job: Uuid,
+    asset: Uuid,
+    run: Option<&str>,
+) -> Result<(), AppError> {
+    let mut tx = pool.begin().await.map_err(AppError::internal)?;
+    lock_list_writers(&mut tx).await?;
+    let current: bool = sqlx::query_scalar(
+        "SELECT EXISTS(SELECT 1 FROM lexicon_next.form_audio_preparations p
+         JOIN lexicon_next.entries e ON e.id=p.entry_id AND e.revision=p.revision
+                                    AND e.lifecycle_revision=p.lifecycle_revision
+         WHERE p.entry_id=$1 AND p.job_id=$2 AND p.state='running' AND e.status<>'archived')",
+    )
+    .bind(entry)
+    .bind(job)
+    .fetch_one(&mut *tx)
+    .await
+    .map_err(AppError::internal)?;
+    if run.is_some() {
+        super::test_purge::ensure_lifecycle_available(&mut tx, entry).await?;
+    }
+    if !current {
+        return Err(AppError::conflict(
+            ErrorCode::RevisionConflict,
+            None,
+            "词条或配音任务已变化，请重新检查发布",
+        ));
+    }
+    validate_assets(&mut tx, entry, &[asset], run).await?;
+    sqlx::query(
+        "INSERT INTO lexicon_next.form_audio_preparation_assets(entry_id,asset_id) VALUES($1,$2)
+                 ON CONFLICT(entry_id,asset_id) DO NOTHING",
+    )
+    .bind(entry)
+    .bind(asset)
+    .execute(&mut *tx)
+    .await
+    .map_err(AppError::internal)?;
+    tx.commit().await.map_err(AppError::internal)
+}
+
+async fn validate_assets(
+    conn: &mut PgConnection,
+    entry: Uuid,
+    assets: &[Uuid],
+    run: Option<&str>,
+) -> Result<(), AppError> {
+    // Use the same lock and fresh-snapshot order as reclamation and draft binding.
+    sqlx::query("SELECT id FROM lexicon.audio_assets WHERE id=ANY($1) ORDER BY id FOR UPDATE")
+        .bind(assets)
+        .fetch_all(&mut *conn)
+        .await
+        .map_err(AppError::internal)?;
+    let ready: i64 = sqlx::query_scalar(
+            "SELECT count(*)
+         FROM lexicon.audio_assets a JOIN lexicon.audio_generations g ON a.id=g.asset_id
+             WHERE a.id=ANY($1) AND a.reclamation_started_at IS NULL AND g.state='ready'
+               AND g.test_run_id IS NOT DISTINCT FROM $2
+               AND NOT EXISTS (SELECT 1 FROM lexicon_next.audio_asset_references r WHERE r.asset_id=a.id AND r.entry_id<>$3)
+               AND NOT EXISTS (SELECT 1 FROM lexicon_next.publication_audio_references r WHERE r.asset_id=a.id AND r.resource_id<>$3)
+               AND NOT EXISTS (SELECT 1 FROM lexicon_next.form_audio_preparation_assets r WHERE r.asset_id=a.id AND r.entry_id<>$3)
+               AND NOT EXISTS (SELECT 1 FROM lexicon_next.sentence_audio_asset_references r WHERE r.asset_id=a.id)
+               AND NOT EXISTS (SELECT 1 FROM lexicon.v3_audio_asset_references r WHERE r.asset_id=a.id)
+               AND NOT EXISTS (SELECT 1 FROM lexicon.shared_sentence_audio_asset_references r WHERE r.asset_id=a.id)
+               AND NOT EXISTS (SELECT 1 FROM learning_question_audio r WHERE r.asset_id=a.id)"
+        )
+    .bind(assets)
+    .bind(run)
+    .bind(entry)
+    .fetch_one(&mut *conn)
+    .await.map_err(AppError::internal)?;
+    if ready != assets.len() as i64 {
+        return Err(AppError::conflict(
+            ErrorCode::RevisionConflict,
+            None,
+            "词形音频已失效，请重试检查发布",
+        ));
+    }
+    Ok(())
+}
+
+pub(super) struct Job {
+    id: Uuid,
+    entry: Uuid,
+    base: NextPublicationBase,
+    key: String,
+    editor: SharedFormsStepContentV3,
+}
+
+impl Job {
+    /// Called under the same entry lock as preview and publish.
+    pub(super) async fn claim(
+        conn: &mut PgConnection,
+        entry: Uuid,
+        base: NextPublicationBase,
+        key: String,
+        editor: SharedFormsStepContentV3,
+    ) -> Result<Self, AppError> {
+        let id = Uuid::now_v7();
+        sqlx::query(
+            "INSERT INTO lexicon_next.form_audio_preparations
+             (entry_id,job_id,revision,lifecycle_revision,catalog_key,state)
+             VALUES ($1,$2,$3,$4,$5,'running')
+             ON CONFLICT(entry_id) DO UPDATE SET job_id=excluded.job_id,revision=excluded.revision,
+                 lifecycle_revision=excluded.lifecycle_revision,catalog_key=excluded.catalog_key,
+                 state='running',heartbeat=clock_timestamp(),form_editor=NULL,failure=NULL,failure_node_id=NULL,progress=NULL,progress_node_id=NULL",
+        )
+        .bind(entry)
+    .bind(id)
+    .bind(base.base_revision)
+    .bind(base.base_lifecycle_revision)
+    .bind(&key)
+        .execute(conn)
+    .await.map_err(AppError::internal)?;
+        Ok(Self {
+            id,
+            entry,
+            base,
+            key,
+            editor,
+        })
+    }
+
+    async fn render(
+        &mut self,
+        state: &AppState,
+        auth: &AdminAuth,
+        run: Option<&str>,
+    ) -> Result<(), AppError> {
+        let assets =
+            next_forms::prepare(state, auth, self.entry, &mut self.editor, run, self.id).await?;
+        let mut tx = state.pool.begin().await.map_err(AppError::internal)?;
+        permissions::lock_session(&mut tx, auth, "words.publish").await?;
+        lock_list_writers(&mut tx).await?;
+        let (owner, revision, lifecycle): (Uuid, i64, i64) = sqlx::query_as(
+            "SELECT owner_id,revision,lifecycle_revision FROM lexicon_next.entries WHERE id=$1 FOR UPDATE"
+        )
+    .bind(self.entry)
+    .fetch_one(&mut *tx)
+    .await.map_err(AppError::internal)?;
+        permissions::lock(&mut tx, auth.subject)
+            .await?
+            .require_owned_action("words.publish", owner)?;
+        if let Some(run) = run {
+            crate::test_resources::lock_run(&mut tx, auth.subject, run).await?;
+        }
+        if revision != self.base.base_revision
+            || lifecycle != self.base.base_lifecycle_revision
+            || self.key != catalog_key(&mut tx).await?
+        {
+            return Err(AppError::conflict(
+                ErrorCode::RevisionConflict,
+                None,
+                "词条或语音配置已变化，请重新检查发布",
+            ));
+        }
+        let updated = sqlx::query(
+            "UPDATE lexicon_next.form_audio_preparations SET state='ready',form_editor=$3,failure=NULL
+             WHERE entry_id=$1 AND job_id=$2 AND state='running'",
+        )
+    .bind(self.entry)
+    .bind(self.id)
+    .bind(sqlx::types::Json(&self.editor))
+            .execute(&mut *tx)
+    .await.map_err(AppError::internal)?;
+        if updated.rows_affected() == 0 {
+            return Ok(());
+        }
+        validate_assets(&mut tx, self.entry, &assets, run).await?;
+        sqlx::query("DELETE FROM lexicon_next.form_audio_preparation_assets WHERE entry_id=$1 AND asset_id<>ALL($2)")
+            .bind(self.entry)
+    .bind(&assets)
+    .execute(&mut *tx)
+    .await.map_err(AppError::internal)?;
+        tx.commit().await.map_err(AppError::internal)
+    }
+
+    pub(super) async fn run(
+        mut self,
+        state: AppState,
+        auth: AdminAuth,
+        run: Option<String>,
+    ) -> Result<(), AppError> {
+        let job_id = self.id;
+        let entry = self.entry;
+        let render = self.render(&state, &auth, run.as_deref());
+        tokio::pin!(render);
+        let mut heartbeat = tokio::time::interval(Duration::from_secs(20));
+        heartbeat.tick().await;
+        let result = loop {
+            tokio::select! {
+                result = &mut render => break result,
+                _ = heartbeat.tick() => {
+                    let _ = sqlx::query(
+                        "UPDATE lexicon_next.form_audio_preparations SET heartbeat=clock_timestamp()
+                         WHERE entry_id=$1 AND job_id=$2 AND state='running'",
+                    )
+                    .bind(entry)
+                    .bind(job_id)
+                    .execute(&state.pool)
+                    .await;
+                }
+            }
+        };
+        if let Err(err) = &result {
+            let issue = err.first_field_issue();
+            let message = issue.map_or_else(|| err.to_string(), |issue| issue.message.clone());
+            sqlx::query(
+                "UPDATE lexicon_next.form_audio_preparations SET state='failed',failure=$3,failure_node_id=$4
+                 WHERE entry_id=$1 AND job_id=$2 AND state='running'",
+            )
+            .bind(entry)
+            .bind(job_id)
+            .bind(message)
+            .bind(issue.map(|issue| issue.node_id))
+            .execute(&state.pool)
+            .await
+            .map_err(AppError::internal)?;
+        }
+        result
+    }
+}
