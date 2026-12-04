@@ -362,7 +362,7 @@ pub async fn materialize(
         c.content = content;
         c.supplemental_entries = algorithm.supplemental_entries.clone();
         c.deferred = false;
-        shuffle_answer(&mut answer);
+        shuffle_answer(&mut answer, None);
         sqlx::query("UPDATE learning_cycle_units SET answer_snapshot=$2 WHERE id=$1")
             .bind(unit.id)
             .bind(serde_json::to_value(answer).map_err(AppError::internal)?)
@@ -372,10 +372,23 @@ pub async fn materialize(
     }
     Ok(())
 }
-pub fn shuffle_answer(value: &mut AnswerSnapshot) {
+pub fn shuffle_answer(value: &mut AnswerSnapshot, previous_correct_position: Option<usize>) {
     if let Some(choice) = &mut value.choice {
-        use rand::seq::SliceRandom;
-        choice.options.shuffle(&mut rand::rng());
+        use rand::{RngExt, seq::SliceRandom};
+
+        let mut rng = rand::rng();
+        choice.options.shuffle(&mut rng);
+        if let Some(position) = previous_correct_position
+            && choice
+                .options
+                .get(position)
+                .is_some_and(|option| option.option_id == choice.correct_option_id)
+            && choice.options.len() > 1
+        {
+            let offset = rng.random_range(1..choice.options.len());
+            let other = (position + offset) % choice.options.len();
+            choice.options.swap(position, other);
+        }
         // IDs are fresh and unrelated to bank position; A is never a signal for correctness.
         let old = choice.correct_option_id.clone();
         for option in &mut choice.options {

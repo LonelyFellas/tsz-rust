@@ -5,8 +5,9 @@ use crate::{
     error::AppError,
     learning_tasks::{dto::*, mastery, question::*, repository::*, service},
     platform::hash_json as hash,
+    question_bank::learning as choice_learning,
 };
-use sqlx::PgPool;
+use sqlx::{PgPool, types::Json};
 use uuid::Uuid;
 
 pub async fn start(
@@ -168,7 +169,8 @@ pub async fn start(
         if selected.is_empty() {
             return Err(conflict("本次已无新词或到期复习，请按下次复习日期继续"));
         }
-        if t.question_type.as_deref() == Some(crate::question_bank::learning::CHOICE) {
+        let choice_task = t.question_type.as_deref() == Some(choice_learning::CHOICE);
+        if choice_task {
             let selected_units: Vec<_> = rows
                 .iter()
                 .filter(|u| selected.contains(&u.question.id))
@@ -176,12 +178,12 @@ pub async fn start(
                 .collect();
             let settings =
                 serde_json::from_value(c.settings_snapshot.clone()).map_err(AppError::internal)?;
-            crate::question_bank::learning::materialize(
+            choice_learning::materialize(
                 &mut tx,
                 &selected_units,
                 &settings,
                 c.generation_version == WORDLIST_GENERATION_VERSION
-                    && !crate::question_bank::learning::is_strict(m.choice_policy.as_deref()),
+                    && !choice_learning::is_strict(m.choice_policy.as_deref()),
             )
             .await?;
         }
@@ -190,6 +192,9 @@ pub async fn start(
         sqlx::query("INSERT INTO learning_runs(id,task_id,user_id,task_revision,task_type,business_day,window_start,window_end,expires_at,settings_snapshot,seed,target_count,state,generation_version,grading_version,cycle_id,question_type,practice_mode) VALUES($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,'active',$13,$14,$15,$16,$17)")
   .bind(run_id).bind(id).bind(auth.subject).bind(t.revision).bind(t.task_type).bind(daily.then_some(day)).bind(daily.then_some(window_start)).bind(daily.then_some(window_end)).bind(expires).bind(&c.settings_snapshot).bind(Uuid::now_v7()).bind(selected.len() as i32).bind(&c.generation_version).bind(if c.generation_version == WORDLIST_GENERATION_VERSION && t.question_type.as_deref()==Some(crate::question_bank::learning::CHOICE) {WORDLIST_GRADING_VERSION} else {&c.grading_version}).bind(c.id).bind(t.question_type.as_deref().unwrap_or("spelling_zh_to_en")).bind((m.generation_policy==mastery::MODE).then_some(mastery::MODE)).execute(&mut *tx).await.map_err(AppError::internal)?;
         sqlx::query("INSERT INTO learning_questions(id,run_id,cycle_id,cycle_unit_id,position,source_wordlist_id,source_revision,source_membership_id,source_public_generation,entry_id,entry_archive_generation,publication_id,pos_id,sense_id,definition_id,form_ids,unit_key,prompt_snapshot,answer_snapshot,fingerprint,custom_item_id,practice_kind) SELECT gen_random_uuid(),$1,cycle_id,id,(row_number() OVER(ORDER BY array_position($2::uuid[],id))-1)::integer,source_wordlist_id,source_revision,source_membership_id,source_public_generation,entry_id,entry_archive_generation,publication_id,pos_id,sense_id,definition_id,form_ids,unit_key,prompt_snapshot,answer_snapshot,fingerprint,custom_item_id,CASE WHEN covered_answer_id IS NULL THEN 'new' ELSE 'review' END FROM learning_cycle_units WHERE id=ANY($2) ORDER BY position").bind(run_id).bind(&selected).execute(&mut *tx).await.map_err(AppError::internal)?;
+        if choice_task && m.generation_policy == mastery::MODE {
+            shuffle_review_choices(&mut tx, id, run_id).await?;
+        }
         run_id
     };
     let row = run(&mut tx, auth, run_id).await?;
@@ -213,4 +218,70 @@ pub async fn start(
     }
     tx.commit().await.map_err(AppError::internal)?;
     service::get_run(pool, auth, run_id).await
+}
+
+async fn shuffle_review_choices(
+    tx: &mut Tx<'_>,
+    task_id: Uuid,
+    run_id: Uuid,
+) -> Result<(), AppError> {
+    let questions = sqlx::query_as::<
+        _,
+        (
+            Uuid,
+            Json<AnswerSnapshot>,
+            Option<Json<choice_learning::ChoiceSnapshot>>,
+        ),
+    >(
+        "SELECT current_question.id, current_question.answer_snapshot, previous.choice
+         FROM learning_questions current_question
+         LEFT JOIN LATERAL (
+             SELECT prior_question.answer_snapshot->'choice' AS choice
+             FROM learning_runs prior_run
+             JOIN learning_questions prior_question ON prior_question.run_id=prior_run.id
+              AND prior_question.unit_key=current_question.unit_key
+             WHERE prior_run.task_id=$2 AND prior_run.id<>$1
+               AND prior_question.cycle_unit_id=current_question.cycle_unit_id
+               AND prior_question.practice_kind<>'retry'
+               AND jsonb_typeof(prior_question.answer_snapshot->'choice')='object'
+             ORDER BY prior_run.started_at DESC, prior_run.id DESC
+             LIMIT 1
+         ) previous ON true
+         WHERE current_question.run_id=$1 AND current_question.practice_kind='review'
+           AND jsonb_typeof(current_question.answer_snapshot->'choice')='object'",
+    )
+    .bind(run_id)
+    .bind(task_id)
+    .fetch_all(&mut **tx)
+    .await
+    .map_err(AppError::internal)?;
+    if questions.is_empty() {
+        return Ok(());
+    }
+
+    let mut ids = Vec::with_capacity(questions.len());
+    let mut answers = Vec::with_capacity(questions.len());
+    for (id, mut answer, previous) in questions {
+        let previous_correct_position = previous.and_then(|choice| {
+            choice
+                .options
+                .iter()
+                .position(|option| option.option_id == choice.correct_option_id)
+        });
+        choice_learning::shuffle_answer(&mut answer.0, previous_correct_position);
+        ids.push(id);
+        answers.push(answer);
+    }
+    sqlx::query(
+        "UPDATE learning_questions q SET answer_snapshot=updates.answer
+         FROM unnest($1::uuid[], $2::jsonb[]) AS updates(id, answer)
+         WHERE q.id=updates.id AND q.run_id=$3",
+    )
+    .bind(&ids)
+    .bind(&answers)
+    .bind(run_id)
+    .execute(&mut **tx)
+    .await
+    .map_err(AppError::internal)?;
+    Ok(())
 }
