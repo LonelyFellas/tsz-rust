@@ -145,7 +145,7 @@ class CiWorkflowTests(unittest.TestCase):
     def test_ci10_release_artifact_is_exact_main_and_auditable(self) -> None:
         release = self._job("release-artifact")
 
-        self.assertIn("github.repository == 'LonelyFellas/tsz-rust'", release)
+        self.assertIn("github.repository_id == '1330509180'", release)
         self.assertIn("github.ref == 'refs/heads/main'", release)
         self.assertNotIn("github.event_name == 'pull_request'", release)
         self.assertIn("tsz-rust.manifest.json", release)
@@ -214,7 +214,7 @@ class CiWorkflowTests(unittest.TestCase):
                 self.assertIn("steps.ci-fingerprint.outputs.cache_key", job)
                 self.assertIn("github.event_name == 'push'", job)
                 self.assertIn("github.ref == 'refs/heads/main'", job)
-                self.assertIn("github.repository == 'LonelyFellas/tsz-rust'", job)
+                self.assertIn("github.repository_id == '1330509180'", job)
                 self.assertIn("ops/ci_cargo_fetch.py", job)
 
     def test_ci13_phase_zero_metrics_cover_every_cargo_gate(self) -> None:

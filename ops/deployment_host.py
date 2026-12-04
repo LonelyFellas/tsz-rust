@@ -748,7 +748,7 @@ def action(name, plan, credentials, milestone):
         formal_identity(plan["artifact_sha256"], slot)
         evidence = {key: plan["ci"][key] for key in ("run_attempt", "artifact_id", "verification_attempt", "verification_receipt_sha256")}
         evidence["artifact_sha256"] = plan["artifact_sha256"]
-        manifests.create_manifest(component="api", repository="LonelyFellas/tsz-rust", git_sha=plan["source"]["git_sha"],
+        manifests.create_manifest(component="api", repository=plan["source"]["repository"], git_sha=plan["source"]["git_sha"],
                                   git_tree=plan["source"]["git_tree"], ci_run_id=plan["ci"]["run_id"], ci_run_url=plan["ci"]["run_url"],
                                   artifact=slot.binary, artifact_path=str(slots.SLOTS[slot.port].binary), output=MANIFEST, release_evidence=evidence)
         value = state(plan)

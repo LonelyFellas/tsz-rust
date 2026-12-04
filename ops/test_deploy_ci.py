@@ -451,8 +451,8 @@ class WorkflowTests(unittest.TestCase):
             condition = job.split("if: >-\n", 1)[1].split("runs-on:", 1)[0]
             for clause in (
                 f"vars.TSHB_TEST_VPC_DEPLOY_REPO {operator} ''",
-                f"github.repository == '{ci.REPOSITORY}'",
-                "github.event.workflow_run.head_repository.full_name == github.repository",
+                "github.repository_id == '1330509180'",
+                "github.event.workflow_run.head_repository.id == github.event.repository.id",
                 "github.event.workflow_run.head_branch == 'main'",
                 "(github.event.workflow_run.event == 'push' || github.event.workflow_run.event == 'workflow_dispatch')",
                 "github.event.workflow_run.conclusion == 'success'",
