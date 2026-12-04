@@ -8,6 +8,7 @@ import unittest
 sys.path.insert(0, str(pathlib.Path(__file__).parent))
 
 from deployment_manifest import (  # noqa: E402
+    EXPECTED_REPOSITORY,
     ManifestError,
     create_manifest,
     restore_deployment,
@@ -49,6 +50,14 @@ class DeploymentManifestTests(unittest.TestCase):
             self.assertEqual(manifest["component"], "api")
             self.assertEqual(manifest["artifact"]["file_count"], 1)
             self.assertEqual(len(manifest["artifact"]["sha256"]), 64)
+
+            args["repository"] = EXPECTED_REPOSITORY
+            args["ci_run_url"] = f"https://github.com/{EXPECTED_REPOSITORY}/actions/runs/123456789"
+            current = create_manifest(**args)
+            self.assertEqual(verify_manifest(args["output"], args["artifact"]), current)
+            current["ci"]["run_url"] = manifest["ci"]["run_url"]
+            with self.assertRaisesRegex(ManifestError, "run_url"):
+                validate_manifest(current)
 
     def test_p02_binary_tampering_is_rejected(self) -> None:
         with tempfile.TemporaryDirectory() as directory:

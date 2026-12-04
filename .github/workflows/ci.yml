@@ -162,7 +162,7 @@ jobs:
           save-if: >-
             ${{ github.event_name == 'push' &&
                 github.ref == 'refs/heads/main' &&
-                github.repository == 'LonelyFellas/tsz-rust' }}
+                github.repository_id == '1330509180' }}
 
       - name: Record Cargo cache result
         run: >-
@@ -351,7 +351,7 @@ jobs:
           save-if: >-
             ${{ github.event_name == 'push' &&
                 github.ref == 'refs/heads/main' &&
-                github.repository == 'LonelyFellas/tsz-rust' }}
+                github.repository_id == '1330509180' }}
 
       - name: Record Cargo cache result
         run: >-
@@ -467,7 +467,7 @@ jobs:
           save-if: >-
             ${{ github.event_name == 'push' &&
                 github.ref == 'refs/heads/main' &&
-                github.repository == 'LonelyFellas/tsz-rust' }}
+                github.repository_id == '1330509180' }}
 
       - name: Record Cargo cache result
         if: needs.change-scope.outputs.docs_only != 'true'
@@ -655,7 +655,7 @@ jobs:
     # clippy 已覆盖 --all-targets --all-features（debug profile），这类差异极少见，接受。
     # workflow_dispatch 只允许 main；PR 与特性分支不产生可部署 artifact。
     if: >-
-      github.repository == 'LonelyFellas/tsz-rust' &&
+      github.repository_id == '1330509180' &&
       github.ref == 'refs/heads/main' &&
       (github.event_name == 'push' || github.event_name == 'workflow_dispatch')
     # Match the deployment host ABI. The hosted Jammy image includes the native build tools.
@@ -683,7 +683,7 @@ jobs:
       - name: Verify exact main source
         id: source
         run: |
-          test "$GITHUB_REPOSITORY" = "LonelyFellas/tsz-rust"
+          test "$GITHUB_REPOSITORY_ID" = "1330509180"
           test "$GITHUB_REF" = "refs/heads/main"
           test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
           echo "git_tree=$(git rev-parse 'HEAD^{tree}')" >> "$GITHUB_OUTPUT"
@@ -723,7 +723,7 @@ jobs:
           save-if: >-
             ${{ github.event_name == 'push' &&
                 github.ref == 'refs/heads/main' &&
-                github.repository == 'LonelyFellas/tsz-rust' }}
+                github.repository_id == '1330509180' }}
 
       - name: Record Cargo cache result
         run: >-
@@ -824,7 +824,7 @@ jobs:
       actions: read
     needs: [release-artifact]
     if: >-
-      github.repository == 'LonelyFellas/tsz-rust' &&
+      github.repository_id == '1330509180' &&
       github.ref == 'refs/heads/main' &&
       (github.event_name == 'push' || github.event_name == 'workflow_dispatch')
     runs-on: ubuntu-24.04

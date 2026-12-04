@@ -11,6 +11,7 @@ import sys
 import time
 
 from artifact_test_runtime import IsolatedRuntime, VerificationError, digest, install_signals, write_receipt
+from deployment_manifest import EXPECTED_REPOSITORY, LEGACY_REPOSITORY
 from release_artifact_manifest import ArtifactManifestError, verify_manifest
 from release_artifact_smoke import verify_artifact_record, verify_ledger
 
@@ -51,7 +52,7 @@ def migration_interval(info, ledger, *, recovery_mode="verified_down"):
 
 def baseline_identity(baseline, manifest):
     deployment = baseline["deployment_manifest"]
-    if deployment["source"]["repository"] != "LonelyFellas/tsz-rust" or deployment["ci"]["conclusion"] != "success":
+    if deployment["source"]["repository"] not in (EXPECTED_REPOSITORY, LEGACY_REPOSITORY) or deployment["ci"]["conclusion"] != "success":
         raise VerificationError("baseline_not_accepted")
     for field in ("git_sha", "git_tree"):
         if deployment["source"][field] != manifest["source"][field]:

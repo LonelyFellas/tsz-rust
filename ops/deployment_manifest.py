@@ -19,7 +19,8 @@ REPOSITORY_RE = re.compile(r"^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+$")
 ACCEPTED_AT_RE = re.compile(
     r"^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d{1,6})?Z$"
 )
-EXPECTED_REPOSITORY = "LonelyFellas/tsz-rust"
+EXPECTED_REPOSITORY = "Nyaapet/tsz-rust"
+LEGACY_REPOSITORY = "LonelyFellas/tsz-rust"
 EXPECTED_ARTIFACT_PATH = "/opt/tsz-rust/target/release/tsz-rust"
 SECONDARY_ARTIFACT_PATH = "/opt/tsz-rust/slots/18384/tsz-rust"
 
@@ -72,7 +73,7 @@ def validate_manifest(manifest: Any) -> dict[str, Any]:
         source["repository"]
     ):
         raise ManifestError("source.repository is invalid")
-    if source["repository"] != EXPECTED_REPOSITORY:
+    if source["repository"] not in (EXPECTED_REPOSITORY, LEGACY_REPOSITORY):
         raise ManifestError("source.repository does not match api")
     if not isinstance(source["git_sha"], str) or not SHA_RE.fullmatch(source["git_sha"]):
         raise ManifestError("source.git_sha is invalid")

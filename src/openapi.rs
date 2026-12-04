@@ -418,6 +418,7 @@ use utoipa::{
             crate::wordlists::dto::WordlistView,
             crate::wordlists::dto::WordlistSort,
             crate::wordlists::dto::WordlistReviewState,
+            crate::wordlists::library::dto::LibrarySpace,
             crate::wordlists::custom_audio::dto::AudioGeneration,
             crate::wordlists::custom_audio::dto::AudioState,
             crate::wordlists::custom_audio::dto::AudioStatus,
@@ -1163,6 +1164,25 @@ mod tests {
             .unwrap_or_else(|| panic!("missing strict graph root {root}"));
         visited_refs.insert(root.to_owned());
         walk(schema, schemas, root, &mut visited_refs);
+    }
+
+    #[test]
+    fn library_space_path_parameter_resolves_to_its_wire_enum() {
+        let spec = serde_json::to_value(ApiDoc::openapi()).unwrap();
+        let parameters = &spec["paths"]["/api/v1/me/wordlist-library/{space}"]["get"]["parameters"];
+        let parameter = parameters
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|parameter| parameter["name"] == "space" && parameter["in"] == "path")
+            .unwrap();
+        assert_eq!(
+            parameter["schema"]["$ref"],
+            "#/components/schemas/LibrarySpace"
+        );
+        let schema = &spec["components"]["schemas"]["LibrarySpace"];
+        assert_eq!(schema["type"], "string");
+        assert_eq!(schema["enum"], serde_json::json!(["owned", "favorites"]));
     }
 
     /// spec 能生成、能序列化，且示范接口 + 安全方案都在。

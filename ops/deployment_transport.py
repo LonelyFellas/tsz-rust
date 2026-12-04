@@ -15,7 +15,7 @@ from deployment_slots import slot_for_manifest
 
 
 ROOT = Path(__file__).resolve().parent
-REPOSITORY = "LonelyFellas/tsz-rust"
+REPOSITORY = "Nyaapet/tsz-rust"
 MODULES = ("deployment_manifest", "deployment_auth_smoke", "deployment_business_smoke", "postgresql_backup_job", "deployment_slots", "deployment_host")
 REMOTE_UPLOAD_TIMEOUT_SECONDS = 30 * 60
 REMOTE_UPLOAD_KILL_GRACE_SECONDS = 5

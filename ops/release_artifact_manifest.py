@@ -17,7 +17,8 @@ from ci_fingerprint import FingerprintError, validate_fingerprint
 
 SHA_RE = re.compile(r"^[0-9a-f]{40}$")
 SHA256_RE = re.compile(r"^[0-9a-f]{64}$")
-EXPECTED_REPOSITORY = "LonelyFellas/tsz-rust"
+EXPECTED_REPOSITORY = "Nyaapet/tsz-rust"
+LEGACY_REPOSITORY = "LonelyFellas/tsz-rust"
 EXPECTED_RUNNER = {"os": "Linux", "arch": "X64"}
 EXPECTED_TARGET = "x86_64-unknown-linux-gnu"
 
@@ -58,7 +59,7 @@ def validate_manifest(value: Any) -> dict[str, Any]:
 
     source = value["source"]
     _exact_keys(source, {"repository", "git_ref", "git_sha", "git_tree"}, "source")
-    if source["repository"] != EXPECTED_REPOSITORY:
+    if source["repository"] not in (EXPECTED_REPOSITORY, LEGACY_REPOSITORY):
         raise ArtifactManifestError("source.repository is invalid")
     if source["git_ref"] != "refs/heads/main":
         raise ArtifactManifestError("source.git_ref must be refs/heads/main")
