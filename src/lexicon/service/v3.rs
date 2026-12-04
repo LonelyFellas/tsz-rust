@@ -4626,6 +4626,7 @@ async fn validate_requested_audio_assets(
                    SELECT 1 FROM lexicon.shared_sentence_audio_asset_references reference
                    WHERE reference.asset_id = asset.id
                ) OR EXISTS (SELECT 1 FROM lexicon_next.audio_asset_references reference WHERE reference.asset_id=asset.id)
+               OR EXISTS (SELECT 1 FROM lexicon_next.form_audio_preparation_assets r WHERE r.asset_id=asset.id)
                OR EXISTS (SELECT 1 FROM lexicon_next.sentence_audio_asset_references reference WHERE reference.asset_id=asset.id)
                OR EXISTS (SELECT 1 FROM lexicon_next.publication_audio_references reference WHERE reference.asset_id=asset.id) AS taken
         FROM lexicon.audio_assets asset

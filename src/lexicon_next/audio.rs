@@ -83,6 +83,7 @@ pub(super) async fn persist_value(
        OR EXISTS(SELECT 1 FROM lexicon_next.publication_audio_references r WHERE r.asset_id=a.id AND r.resource_id=$3)) AS accessible,
       (EXISTS(SELECT 1 FROM lexicon_next.audio_asset_references r WHERE r.asset_id=a.id AND (r.entry_id<>$3 OR $4))
        OR EXISTS(SELECT 1 FROM lexicon_next.sentence_audio_asset_references r WHERE r.asset_id=a.id AND (r.sentence_id<>$3 OR NOT $4))
+       OR EXISTS(SELECT 1 FROM lexicon_next.form_audio_preparation_assets r WHERE r.asset_id=a.id AND (r.entry_id<>$3 OR $4))
        OR EXISTS(SELECT 1 FROM lexicon.v3_audio_asset_references r WHERE r.asset_id=a.id)
        OR EXISTS(SELECT 1 FROM lexicon.shared_sentence_audio_asset_references r WHERE r.asset_id=a.id)
        OR EXISTS(SELECT 1 FROM lexicon_next.publication_audio_references r WHERE r.asset_id=a.id AND r.resource_id<>$3)) AS taken,

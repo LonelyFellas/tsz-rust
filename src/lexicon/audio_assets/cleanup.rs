@@ -73,6 +73,7 @@ async fn reclaim_until_shutdown(
     storage: &Arc<dyn ObjectStore>,
     shutting_down: impl Fn() -> bool,
 ) -> Result<usize, sqlx::Error> {
+    expire_form_audio_preparations(pool).await?;
     let mut deleted = 0;
     // 删不掉的行会被 rollback 放回候选集，不记下来就会在同一轮里被反复选中，
     // 一个坏对象足以把这一轮的名额全部耗光、挡住其余资产的回收。
@@ -100,6 +101,7 @@ async fn reclaim_until_shutdown(
               )
               AND NOT EXISTS (SELECT 1 FROM lexicon_next.audio_asset_references reference WHERE reference.asset_id = asset.id)
               AND NOT EXISTS (SELECT 1 FROM lexicon_next.sentence_audio_asset_references reference WHERE reference.asset_id=asset.id)
+              AND NOT EXISTS (SELECT 1 FROM lexicon_next.form_audio_preparation_assets r WHERE r.asset_id=asset.id)
               AND NOT EXISTS (SELECT 1 FROM lexicon_next.publication_audio_references reference WHERE reference.asset_id=asset.id)
               AND NOT EXISTS (SELECT 1 FROM learning_question_audio reference WHERE reference.asset_id = asset.id)
             ORDER BY asset.created_at
@@ -120,7 +122,7 @@ async fn reclaim_until_shutdown(
         // 候选查询的语句快照可能早于并发保存提交。持有资产排他锁后，
         // 用新的 READ COMMITTED 快照再次确认，不能先删对象再靠 FK 拒绝删行。
         let referenced: bool = sqlx::query_scalar(
-            "SELECT EXISTS(SELECT 1 FROM lexicon.v3_audio_asset_references WHERE asset_id = $1 UNION ALL SELECT 1 FROM lexicon.shared_sentence_audio_asset_references WHERE asset_id = $1 UNION ALL SELECT 1 FROM learning_question_audio WHERE asset_id = $1 UNION ALL SELECT 1 FROM lexicon_next.audio_asset_references WHERE asset_id = $1 UNION ALL SELECT 1 FROM lexicon_next.sentence_audio_asset_references WHERE asset_id=$1 UNION ALL SELECT 1 FROM lexicon_next.publication_audio_references WHERE asset_id=$1)",
+            "SELECT EXISTS(SELECT 1 FROM lexicon.v3_audio_asset_references WHERE asset_id = $1 UNION ALL SELECT 1 FROM lexicon.shared_sentence_audio_asset_references WHERE asset_id = $1 UNION ALL SELECT 1 FROM learning_question_audio WHERE asset_id = $1 UNION ALL SELECT 1 FROM lexicon_next.audio_asset_references WHERE asset_id = $1 UNION ALL SELECT 1 FROM lexicon_next.sentence_audio_asset_references WHERE asset_id=$1 UNION ALL SELECT 1 FROM lexicon_next.form_audio_preparation_assets WHERE asset_id=$1 UNION ALL SELECT 1 FROM lexicon_next.publication_audio_references WHERE asset_id=$1)",
         )
         .bind(id)
         .fetch_one(&mut *tx)
@@ -189,4 +191,37 @@ async fn reclaim_until_shutdown(
         deleted += 1;
     }
     Ok(deleted)
+}
+
+// Preparation receipts are temporary. Published audio has its own references;
+// abandoned checks and superseded partial results must not pin objects forever.
+async fn expire_form_audio_preparations(pool: &PgPool) -> Result<(), sqlx::Error> {
+    sqlx::query(
+        "WITH expired AS (
+            SELECT entry_id FROM lexicon_next.form_audio_preparations
+            WHERE heartbeat < now() - make_interval(days => $1)
+            ORDER BY heartbeat LIMIT $2 FOR UPDATE SKIP LOCKED
+         )
+         DELETE FROM lexicon_next.form_audio_preparations p
+         USING expired WHERE p.entry_id=expired.entry_id",
+    )
+    .bind(GRACE_DAYS)
+    .bind(BATCH as i64)
+    .execute(pool)
+    .await?;
+    sqlx::query(
+        "WITH expired AS (
+            SELECT a.entry_id,a.asset_id FROM lexicon_next.form_audio_preparation_assets a
+            JOIN lexicon_next.form_audio_preparations p ON p.entry_id=a.entry_id
+            WHERE p.state<>'ready' AND a.retained_at < now() - make_interval(days => $1)
+            ORDER BY a.retained_at LIMIT $2 FOR UPDATE OF p,a SKIP LOCKED
+         )
+         DELETE FROM lexicon_next.form_audio_preparation_assets a
+         USING expired WHERE a.entry_id=expired.entry_id AND a.asset_id=expired.asset_id",
+    )
+    .bind(GRACE_DAYS)
+    .bind(BATCH as i64)
+    .execute(pool)
+    .await?;
+    Ok(())
 }
