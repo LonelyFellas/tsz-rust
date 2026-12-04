@@ -71,6 +71,7 @@ fn retry_identity_uses_the_persistent_reading_not_the_position_or_saved_asset() 
         owner: reading,
         reading,
         initial_speech: None,
+        initial_candidate: None,
         spelling: "read".into(),
         reading_number: 1,
     };
@@ -163,4 +164,24 @@ fn failed_reading_identifies_spelling_side_source_and_actionable_cause() {
     for detail in ["read", "美式", "UPS", "配音内容或参数无效"] {
         assert!(issue.message.contains(detail), "{}", issue.message);
     }
+}
+
+#[test]
+fn legacy_top_level_phonemes_keep_their_recorded_locale() {
+    let reading = Uuid::now_v7();
+    let mut forms = json!({"contents":[{"regional_variants":{"common":{
+        "id":Uuid::now_v7(),"spelling":"read","pronunciations":[{
+            "id":reading,"synthesis":{"alphabet":"ipa","ipa":"riːd","ipa_locale":"en-GB","ups":"","use_spelling":false}
+        }]
+    }}}]});
+    let mut tasks = selections(&forms);
+    assert_eq!(tasks.len(), 1);
+    assert_eq!(tasks[0].side, "uk");
+    tasks[0].initialize(&mut forms).unwrap();
+    let source = serde_json::to_value(
+        source_at_for_accent(&forms, &tasks[0].path, Some(tasks[0].accent())).unwrap(),
+    )
+    .unwrap();
+    assert_eq!(source["phoneme"], "riːd");
+    assert_eq!(source["phoneme_locale"], "en-GB");
 }

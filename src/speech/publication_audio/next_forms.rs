@@ -31,6 +31,7 @@ struct Selection {
     owner: Uuid,
     reading: Uuid,
     initial_speech: Option<Value>,
+    initial_candidate: Option<Value>,
     spelling: String,
     reading_number: usize,
 }
@@ -39,6 +40,10 @@ impl Selection {
     fn initialize(&mut self, forms: &mut Value) -> Result<(), AppError> {
         if let Some(speech) = self.initial_speech.take() {
             let (path, field) = self.path.rsplit_once('/').ok_or_else(invalid)?;
+            if let Some(candidate) = self.initial_candidate.take() {
+                let (parent, side) = path.rsplit_once('/').ok_or_else(invalid)?;
+                forms.pointer_mut(parent).ok_or_else(invalid)?[side] = candidate;
+            }
             forms.pointer_mut(path).ok_or_else(invalid)?[field] = speech;
         }
         Ok(())
@@ -124,7 +129,7 @@ fn selections(forms: &Value) -> Vec<Selection> {
                         .into_iter()
                         .filter(|side| region == "common" || region == *side)
                     {
-                        if let Some(item) = selection(variant, path, reading, i, side)
+                        if let Some(item) = selection(variant, path, reading, i, side, region)
                             && seen.insert((item.owner, item.side, item.kind))
                         {
                             result.push(item);
@@ -150,6 +155,7 @@ fn selection(
     reading: &Value,
     index: usize,
     side: &'static str,
+    region: &str,
 ) -> Option<Selection> {
     let reading_id = super::id(&reading["id"])?;
     let reading_path = format!("{path}/pronunciations/{index}");
@@ -208,9 +214,28 @@ fn selection(
         _ => return None,
     };
     // Historical side-specific phonemes use the same default profile as live preview.
+    let locale = if side == "uk" { "en-GB" } else { "en-US" };
+    let legacy_locale = synthesis[format!("{selected}_locale")]
+        .as_str()
+        .or_else(|| if region == side { Some(locale) } else { None });
+    let top_phone = candidate.is_null()
+        && matches!(selected, "ipa" | "ups")
+        && legacy_locale == Some(locale)
+        && synthesis[selected]
+            .as_str()
+            .is_some_and(|phone| !phone.trim().is_empty());
+    let initial_candidate = top_phone.then(|| {
+        let mut value = json!({"ipa": "", "ups": ""});
+        value[selected] = synthesis[selected].clone();
+        if selected == "ups" && synthesis["ups_words"].is_array() {
+            value["ups_words"] = synthesis["ups_words"].clone();
+        }
+        value
+    });
+    let effective_candidate = initial_candidate.as_ref().unwrap_or(candidate);
     let has_legacy_phoneme = explicit.is_none()
         && matches!(selected, "ipa" | "ups")
-        && candidate[selected]
+        && effective_candidate[selected]
             .as_str()
             .is_some_and(|phone| !phone.trim().is_empty());
     let initial_speech = if owner_value.is_null() && (explicit.is_some() || has_legacy_phoneme) {
@@ -220,7 +245,7 @@ fn selection(
         let profile = match selected {
             "spelling" => json!({"voices":[]}),
             "ipa" | "ups"
-                if candidate[selected]
+                if effective_candidate[selected]
                     .as_str()
                     .is_some_and(|phone| !phone.trim().is_empty()) =>
             {
@@ -270,6 +295,7 @@ fn selection(
         owner,
         reading: reading_id,
         initial_speech,
+        initial_candidate,
         spelling: variant["spelling"].as_str()?.to_owned(),
         reading_number: index + 1,
     })
