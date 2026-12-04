@@ -1589,9 +1589,31 @@ fn validate_variant(
                         (Dialect::Uk, Some(PhonemeLocaleV3::EnUs))
                             | (Dialect::Us, Some(PhonemeLocaleV3::EnGb))
                     );
-                    let unconfirmed_common = dialect == Dialect::Common
-                        && synthesis.use_spelling == Some(false)
-                        && candidate_locale.is_none();
+                    let unconfirmed_common =
+                        dialect == Dialect::Common && candidate_locale.is_none();
+                    if dialect == Dialect::Common && !dual {
+                        for (field, text, locale) in [
+                            ("synthesis.ipa", &synthesis.ipa, synthesis.ipa_locale),
+                            ("synthesis.ups", &synthesis.ups, synthesis.ups_locale),
+                        ] {
+                            let selected_field = match synthesis.alphabet {
+                                RichTextPhonemeAlphabet::Ipa => "synthesis.ipa",
+                                RichTextPhonemeAlphabet::Ups => "synthesis.ups",
+                            };
+                            if field != selected_field
+                                && !text.trim().is_empty()
+                                && locale.is_none()
+                            {
+                                issues.push(issue(
+                                    V3ValidationIssueCode::PronunciationRequired,
+                                    field,
+                                    pronunciation.id,
+                                    "phoneme accent must be confirmed before publication",
+                                    pronunciation_location.clone(),
+                                ));
+                            }
+                        }
+                    }
                     if mismatch || unconfirmed_common {
                         let field = if synthesis.alphabet == RichTextPhonemeAlphabet::Ipa {
                             "synthesis.ipa"
@@ -3186,9 +3208,30 @@ mod tests {
                 .iter()
                 .any(|problem| problem.field == "synthesis.ipa")
         );
+        raw.pointer_mut(path).unwrap()["synthesis"]
+            .as_object_mut()
+            .unwrap()
+            .remove("use_spelling");
+        assert!(
+            validate_forms(&decode_valid(raw.clone()).content, StepSaveIntent::Complete)
+                .iter()
+                .any(|problem| problem.field == "synthesis.ipa")
+        );
         raw.pointer_mut(path).unwrap()["synthesis"]["ipa_locale"] = json!("en-US");
         assert!(
             validate_forms(&decode_valid(raw.clone()).content, StepSaveIntent::Complete).is_empty()
+        );
+        raw.pointer_mut(path).unwrap()["synthesis"]["ups"] = json!("K AE T");
+        assert!(
+            validate_forms(&decode_valid(raw.clone()).content, StepSaveIntent::Complete)
+                .iter()
+                .any(|problem| problem.field == "synthesis.ups")
+        );
+        raw.pointer_mut(path).unwrap()["synthesis"]["ups_locale"] = json!("en-US");
+        assert!(
+            !validate_forms(&decode_valid(raw.clone()).content, StepSaveIntent::Complete)
+                .iter()
+                .any(|problem| problem.field == "synthesis.ups")
         );
         raw.pointer_mut(path).unwrap()["synthesis"]["ipa_locale"] = json!("en-AU");
         assert!(decode_v3_forms_request::<SaveFormsStepInputV3>(raw).is_err());
@@ -3444,6 +3487,8 @@ mod tests {
                 .any(|issue| issue.field == "synthesis.ups")
         );
         raw.pointer_mut(path).unwrap()["synthesis"]["ups"] = json!("K AE T");
+        raw.pointer_mut(path).unwrap()["synthesis"]["ipa_locale"] = json!("en-US");
+        raw.pointer_mut(path).unwrap()["synthesis"]["ups_locale"] = json!("en-US");
         let complete = decode_valid(raw.clone());
         assert!(validate_forms(&complete.content, StepSaveIntent::Complete).is_empty());
         raw.pointer_mut(path).unwrap()["synthesis"]["ups"] = json!("A".repeat(1601));

@@ -226,9 +226,16 @@ fn selection(
             .is_some_and(|phone| !phone.trim().is_empty());
     let initial_candidate = top_phone.then(|| {
         let mut value = json!({"ipa": "", "ups": ""});
-        value[selected] = synthesis[selected].clone();
-        if selected == "ups" && synthesis["ups_words"].is_array() {
-            value["ups_words"] = synthesis["ups_words"].clone();
+        for alphabet in ["ipa", "ups"] {
+            let stored_locale = synthesis[format!("{alphabet}_locale")]
+                .as_str()
+                .or_else(|| if region == side { Some(locale) } else { None });
+            if stored_locale == Some(locale) {
+                value[alphabet] = synthesis[alphabet].clone();
+                if alphabet == "ups" && synthesis["ups_words"].is_array() {
+                    value["ups_words"] = synthesis["ups_words"].clone();
+                }
+            }
         }
         value
     });

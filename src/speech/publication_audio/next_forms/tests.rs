@@ -171,7 +171,7 @@ fn legacy_top_level_phonemes_keep_their_recorded_locale() {
     let reading = Uuid::now_v7();
     let mut forms = json!({"contents":[{"regional_variants":{"common":{
         "id":Uuid::now_v7(),"spelling":"read","pronunciations":[{
-            "id":reading,"synthesis":{"alphabet":"ipa","ipa":"riːd","ipa_locale":"en-GB","ups":"","use_spelling":false}
+            "id":reading,"synthesis":{"alphabet":"ipa","ipa":"riːd","ipa_locale":"en-GB","ups":"R IY D","ups_locale":"en-GB","ups_words":[{"text":"read","phoneme":"R IY D"}],"use_spelling":false}
         }]
     }}}]});
     let mut tasks = selections(&forms);
@@ -184,4 +184,8 @@ fn legacy_top_level_phonemes_keep_their_recorded_locale() {
     .unwrap();
     assert_eq!(source["phoneme"], "riːd");
     assert_eq!(source["phoneme_locale"], "en-GB");
+    let candidate = &forms["contents"][0]["regional_variants"]["common"]["pronunciations"][0]["synthesis"]
+        ["uk"];
+    assert_eq!(candidate["ups"], "R IY D");
+    assert_eq!(candidate["ups_words"][0]["phoneme"], "R IY D");
 }
