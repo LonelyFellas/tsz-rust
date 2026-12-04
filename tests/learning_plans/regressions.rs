@@ -510,3 +510,114 @@ async fn old_invalid_unanswered_content_is_hidden_without_rewriting_history(pool
         "a round fruit"
     );
 }
+
+#[sqlx::test]
+async fn handwriting_plan_keeps_text_grading_and_requires_ownership_for_recognition(pool: PgPool) {
+    let (state, auth, list) = fixture(&pool, 1).await;
+    let mut body = preview_body(list, None);
+    body["question_type"] = json!("handwriting_zh_to_en");
+    let (status, _) = request_with_handwriting(
+        &state,
+        &auth,
+        "POST",
+        "/api/v1/me/learning-plans/preview",
+        body,
+    )
+    .await;
+    assert_eq!(status, 503);
+    let (plan, _) = create_plan(&state, &auth, list, None).await;
+    let id = plan["task"]["id"].as_str().unwrap();
+    sqlx::query("UPDATE learning_tasks SET question_type='handwriting_zh_to_en' WHERE id=$1")
+        .bind(Uuid::parse_str(id).unwrap())
+        .execute(&pool)
+        .await
+        .unwrap();
+    let detail_path = format!("/api/v1/me/learning-plans/{id}");
+    assert_eq!(
+        request(&state, &auth, "GET", &detail_path, Value::Null)
+            .await
+            .0,
+        409,
+    );
+    let detail = request_with_handwriting(&state, &auth, "GET", &detail_path, Value::Null).await;
+    assert_eq!(detail.0, 200, "{}", detail.1);
+    assert_eq!(detail.1["question_types"], json!(["handwriting_zh_to_en"]));
+    let (status, run) = request_with_handwriting(
+        &state,
+        &auth,
+        "POST",
+        &format!("{detail_path}/runs"),
+        start_body(None),
+    )
+    .await;
+    assert_eq!(status, 200, "{run}");
+    assert_eq!(run["question_type"], "handwriting_zh_to_en");
+    let question_path = format!(
+        "/api/v1/me/learning-runs/{}/questions",
+        run["id"].as_str().unwrap()
+    );
+    let (status, page) =
+        request_with_handwriting(&state, &auth, "GET", &question_path, Value::Null).await;
+    assert_eq!(status, 200, "{page}");
+    let q = &page["items"][0];
+    let ink_path = format!("{question_path}/{}/handwriting", q["id"].as_str().unwrap());
+    let ink = json!({"strokes":[[{"x":10,"y":10,"t":0},{"x":15,"y":25,"t":42}]]});
+    let (_, other) = crate::account_deletion_support::setup_bound(&pool).await;
+    assert_eq!(
+        request_with_handwriting(&state, &other, "POST", &ink_path, ink.clone())
+            .await
+            .0,
+        404
+    );
+    assert_eq!(
+        request_with_handwriting(&state, &auth, "POST", &ink_path, ink.clone())
+            .await
+            .0,
+        503
+    );
+    let (status, saved) = request_with_handwriting(
+        &state,
+        &auth,
+        "POST",
+        &answer_path(&run),
+        answer_body(q, "apple"),
+    )
+    .await;
+    assert_eq!(status, 200, "{saved}");
+    assert_eq!(saved["is_correct"], true);
+    assert_eq!(
+        request_with_handwriting(&state, &auth, "POST", &ink_path, ink)
+            .await
+            .0,
+        409
+    );
+    let (status, page) =
+        request_with_handwriting(&state, &auth, "GET", &question_path, Value::Null).await;
+    assert_eq!(status, 200, "{page}");
+    assert_eq!(page["items"][0]["feedback"]["submitted_answer"], "apple");
+}
+
+async fn request_with_handwriting(
+    state: &AppState,
+    auth: &AuthUser,
+    method: &str,
+    path: &str,
+    body: Value,
+) -> (axum::http::StatusCode, Value) {
+    let token = state
+        .token_manager
+        .generate_with_version(auth.subject, "student", 0)
+        .unwrap();
+    let response = tsz_rust::router(state.clone())
+        .oneshot(Request::builder()
+            .method(method)
+            .uri(path)
+            .header("Authorization", format!("Bearer {token}"))
+            .header("Content-Type", "application/json")
+            .header("X-TSZ-Learning-Capabilities", "choice-v1,mastery-v1,wordlist-spelling-v1,strict-choice-v1,practice-config-v1,handwriting-v1")
+            .body(Body::from(body.to_string())).unwrap())
+        .await.unwrap();
+    let status = response.status();
+    let bytes = response.into_body().collect().await.unwrap().to_bytes();
+    (status, serde_json::from_slice(&bytes).unwrap())
+}

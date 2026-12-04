@@ -6,9 +6,14 @@ pub fn router() -> Router<AppState> {
 }
 #[utoipa::path(get,path="/api/v1/me/learning-capabilities",tag="learning_plans",security(("bearer_auth"=[])),responses((status=200,description="支持的学习题型",body=LearningCapabilities),(status=401,description="需要登录")))]
 pub async fn capabilities(
+    axum::extract::State(state): axum::extract::State<AppState>,
     _auth: crate::auth::extract::AuthUser,
     headers: axum::http::HeaderMap,
 ) -> Json<LearningCapabilities> {
+    let mut question_types = vec!["spelling_zh_to_en".into(), super::learning::CHOICE.into()];
+    if state.handwriting.is_some() && crate::learning_tasks::handwriting::supported(&headers) {
+        question_types.push(crate::learning_tasks::handwriting::KIND.into());
+    }
     Json(LearningCapabilities {
         practice_features: super::learning::practice_config_capable(&headers)
             .then(|| vec!["mixed_types_v1".into(), "resume_wordlist_v1".into()]),
@@ -21,6 +26,6 @@ pub async fn capabilities(
         }),
         practice_modes: crate::learning_tasks::mastery::capable(&headers)
             .then(|| vec![crate::learning_tasks::mastery::MODE.into()]),
-        question_types: vec!["spelling_zh_to_en".into(), "choice_zh_to_en".into()],
+        question_types,
     })
 }

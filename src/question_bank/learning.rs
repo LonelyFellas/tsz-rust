@@ -91,8 +91,19 @@ pub fn require_capability(
     question_type: Option<&str>,
 ) -> Result<(), AppError> {
     if let Some(kind) = question_type {
-        if !["spelling_zh_to_en", CHOICE].contains(&kind) {
+        if ![
+            "spelling_zh_to_en",
+            CHOICE,
+            crate::learning_tasks::handwriting::KIND,
+        ]
+        .contains(&kind)
+        {
             return Err(super::invalid("题型无效"));
+        }
+        if kind == crate::learning_tasks::handwriting::KIND
+            && !crate::learning_tasks::handwriting::supported(headers)
+        {
+            return Err(super::conflict("此客户端不支持手写拼写，请更新后继续"));
         }
         if kind == CHOICE && !capable(headers) {
             return Err(super::conflict("此客户端不支持单选题，请更新后继续"));
@@ -110,7 +121,9 @@ pub async fn capability_guard(
     let spelling_capable = wordlist_capable(request.headers());
     let strict = strict_capable(request.headers());
     let configured = practice_config_capable(request.headers());
-    if choice_capable && mastery_capable && spelling_capable && strict && configured {
+    let handwriting = crate::learning_tasks::handwriting::supported(request.headers());
+    if choice_capable && mastery_capable && spelling_capable && strict && configured && handwriting
+    {
         return Ok(run_with_vary(request, next).await);
     }
     let path = request.uri().path();
@@ -169,6 +182,13 @@ pub async fn capability_guard(
         .fetch_optional(&state.pool)
         .await
         .map_err(AppError::internal)?;
+    if !handwriting
+        && kind
+            .as_ref()
+            .is_some_and(|(kind, _, _)| kind == crate::learning_tasks::handwriting::KIND)
+    {
+        return Err(super::conflict("此客户端不支持手写拼写，请更新后继续"));
+    }
     if kind.as_ref().is_some_and(|(kind, _, mixed)| {
         kind == CHOICE
             && (!choice_capable

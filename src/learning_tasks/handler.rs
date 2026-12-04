@@ -7,7 +7,7 @@ use crate::{
 };
 use axum::{
     Json, Router,
-    extract::State,
+    extract::{DefaultBodyLimit, State},
     routing::{get, post},
 };
 use uuid::Uuid;
@@ -29,6 +29,10 @@ pub fn router() -> Router<AppState> {
             get(get_questions),
         )
         .route("/api/v1/me/learning-runs/{id}/answers", post(answer))
+        .route(
+            "/api/v1/me/learning-runs/{id}/questions/{question_id}/handwriting",
+            post(super::handwriting::recognize).layer(DefaultBodyLimit::max(192 * 1024)),
+        )
         .route(
             "/api/v1/me/learning-runs/{id}/questions/{question_id}/audio",
             get(super::audio::read),
