@@ -2052,10 +2052,13 @@ async fn mastery_choice_confirmation_is_cross_day_and_snapshots_restore(pool: Pg
     assert_eq!(state.1["status"], "review_waiting");
     // Move only owned fixture scheduling evidence to the previous business day.
     sqlx::query("UPDATE learning_cycle_units SET practice_last_success_day=practice_last_success_day-1,practice_last_day=practice_last_day-1,practice_next_day=practice_next_day-1 WHERE cycle_id=$1").bind(Uuid::parse_str(p["current_cycle"]["id"].as_str().unwrap()).unwrap()).execute(&pool).await.unwrap();
+    let initial = questions(&f, &r).await;
     let review = open(&f, &p).await;
     assert_ne!(review["id"], r["id"]);
     let before = questions(&f, &review).await;
-    assert_eq!(before, questions(&f, &review).await);
+    let resumed = open(&f, &p).await;
+    assert_eq!(resumed["id"], review["id"]);
+    assert_eq!(before, questions(&f, &resumed).await);
     assert!(
         before["items"]
             .as_array()
@@ -2072,15 +2075,44 @@ async fn mastery_choice_confirmation_is_cross_day_and_snapshots_restore(pool: Pg
             .iter()
             .find(|q| q["answered"] == false)
             .unwrap();
-        let correct:String=sqlx::query_scalar("SELECT answer_snapshot->'choice'->>'correct_option_id' FROM learning_questions WHERE id=$1").bind(Uuid::parse_str(q["id"].as_str().unwrap()).unwrap()).fetch_one(&pool).await.unwrap();
+        let previous = initial["items"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|previous| previous["prompt"] == q["prompt"])
+            .unwrap();
+        let old_options = previous["options"].as_array().unwrap();
+        let old_position = old_options
+            .iter()
+            .position(|option| option["option_id"] == previous["feedback"]["correct_option_id"])
+            .unwrap();
+        let options = q["options"].as_array().unwrap();
+        let spellings = |options: &[Value]| {
+            let mut words: Vec<_> = options
+                .iter()
+                .map(|option| option["spelling"].clone())
+                .collect();
+            words.sort_unstable_by(|left, right| left.as_str().cmp(&right.as_str()));
+            words
+        };
+        assert_eq!(spellings(options), spellings(old_options));
+        let position = options
+            .iter()
+            .position(|option| option["spelling"] == old_options[old_position]["spelling"])
+            .unwrap();
+        assert_ne!(
+            position, old_position,
+            "cross-batch review must move the correct option"
+        );
         let a = call(
             &f,
             "POST",
             &format!("/api/v1/me/learning-runs/{rr}/answers"),
-            json!({"idempotency_key":Uuid::now_v7(),"question_id":q["id"],"answer":correct}),
+            json!({"idempotency_key":Uuid::now_v7(),"question_id":q["id"],"answer":options[position]["option_id"]}),
         )
         .await;
         assert_eq!(a.0, 200, "{}", a.1);
+        assert_eq!(a.1["is_correct"], true);
     }
     let state = call(
         &f,
