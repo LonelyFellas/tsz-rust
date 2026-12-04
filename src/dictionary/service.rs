@@ -4,6 +4,10 @@ use crate::{
     lexicon::{
         audio_assets::dto::AudioAsset, dto::*, normalization::normalize_headword, published,
     },
+    lexicon_next::{
+        assessment_document, model, publication_model::NextPublicationSnapshot,
+        sentence_model::NextSentence,
+    },
     wordlists::{dto::*, service as reading},
 };
 use sqlx::{PgPool, Postgres, Transaction};
@@ -52,9 +56,57 @@ pub async fn entries(
     tx: &mut Transaction<'_, Postgres>,
     ids: &[Uuid],
 ) -> Result<Vec<DictionaryEntry>, AppError> {
-    use crate::lexicon_next::{
-        assessment_document, model, publication_model::NextPublicationSnapshot,
-    };
+    let publications = locked_publications(tx, ids).await?;
+    if publications.is_empty() {
+        return Ok(Vec::new());
+    }
+    let labels = reading::reading_labels(tx).await?;
+    let mut result = Vec::with_capacity(publications.len());
+    let mut catalog = None;
+    for publication in publications {
+        let referenced = referenced_examples(&publication.snapshot);
+        let candidates = snapshot_audio(&publication.snapshot, &referenced);
+        let examples = frozen_examples(referenced, &publication.medium);
+        let doc = assessment_document::project(
+            publication.id,
+            publication.kind,
+            &publication.medium,
+            publication.snapshot,
+            &[],
+        )?;
+        let audio =
+            publication_audio(tx, &doc.forms, candidates, publication.assets, &mut catalog).await?;
+        let content = crate::wordlists::projection::project_content(
+            publication.id,
+            publication.publication_id,
+            doc.presentation.label,
+            doc.kind,
+            &doc.forms,
+            &doc.meanings,
+            Some(&labels),
+        );
+        result.push(DictionaryEntry {
+            content,
+            audio,
+            examples,
+        });
+    }
+    Ok(result)
+}
+
+struct DictionaryPublication {
+    id: Uuid,
+    publication_id: Uuid,
+    kind: WordEntryKindV3,
+    medium: String,
+    snapshot: NextPublicationSnapshot,
+    assets: Vec<Uuid>,
+}
+
+async fn locked_publications(
+    tx: &mut Transaction<'_, Postgres>,
+    ids: &[Uuid],
+) -> Result<Vec<DictionaryPublication>, AppError> {
     // A withdrawal or a replacement publication cannot race the audio signing check.
     sqlx::query("SELECT id FROM lexicon_next.entries WHERE id=ANY($1) ORDER BY id FOR SHARE")
         .bind(ids)
@@ -67,85 +119,95 @@ pub async fn entries(
          FROM lexicon_next.dictionary_publications p WHERE p.entry_id=ANY($1)
          ORDER BY array_position($1,p.entry_id)")
         .bind(ids).fetch_all(&mut **tx).await.map_err(AppError::internal)?;
-    if rows.is_empty() {
-        return Ok(Vec::new());
-    }
-    let labels = reading::reading_labels(tx).await?;
-    let mut result = Vec::with_capacity(rows.len());
-    let mut catalog = None;
-    for (id, publication, kind, medium, mut raw, assets) in rows {
-        if let Some(draft) = raw.get_mut("draft") {
-            model::strip_legacy_creation_detection(draft);
-        }
-        let snapshot: NextPublicationSnapshot =
-            serde_json::from_value(raw).map_err(AppError::internal)?;
-        let mut audio = Vec::new();
-        let examples = frozen_examples(&snapshot, &medium, &mut audio);
-        for g in snapshot.draft.grammar_structures.iter().flatten() {
-            for variant in &g.variants {
-                let side = dialect(&variant.locale);
-                generated_audio(&mut audio, g.id, side, variant.voice_profile.as_ref());
-                uploaded_audio(&mut audio, g.id, side, &variant.audio_assets);
+    rows.into_iter()
+        .map(|(id, publication_id, kind, medium, mut raw, assets)| {
+            if let Some(draft) = raw.get_mut("draft") {
+                model::strip_legacy_creation_detection(draft);
             }
-        }
-        for sense in &snapshot.draft.senses {
-            for definition in &sense.definitions {
-                if matches!(definition.locale.as_str(), "en" | "en-GB" | "en-US") {
-                    let side = dialect(&definition.locale);
-                    generated_audio(
-                        &mut audio,
-                        definition.id,
-                        side,
-                        definition.voice_profile.as_ref(),
-                    );
-                    uploaded_audio(&mut audio, definition.id, side, &definition.audio_assets);
+            let snapshot = serde_json::from_value(raw).map_err(AppError::internal)?;
+            let kind = match kind.as_str() {
+                "word" => WordEntryKindV3::Word,
+                "phrase" => WordEntryKindV3::Phrase,
+                _ => {
+                    return Err(AppError::internal(std::io::Error::other(
+                        "unknown published entry kind",
+                    )));
                 }
+            };
+            Ok(DictionaryPublication {
+                id,
+                publication_id,
+                kind,
+                medium,
+                snapshot,
+                assets,
+            })
+        })
+        .collect()
+}
+
+fn snapshot_audio(
+    snapshot: &NextPublicationSnapshot,
+    examples: &[(Uuid, &NextSentence)],
+) -> Vec<DictionaryAudio> {
+    let mut audio = Vec::new();
+    for (_, sentence) in examples {
+        for variant in &sentence.draft.variants {
+            let side = dialect(&variant.locale);
+            generated_audio(
+                &mut audio,
+                sentence.id,
+                side,
+                variant.voice_profile.as_ref(),
+            );
+            uploaded_audio(&mut audio, sentence.id, side, &variant.audio_assets);
+        }
+    }
+    for g in snapshot.draft.grammar_structures.iter().flatten() {
+        for variant in &g.variants {
+            let side = dialect(&variant.locale);
+            generated_audio(&mut audio, g.id, side, variant.voice_profile.as_ref());
+            uploaded_audio(&mut audio, g.id, side, &variant.audio_assets);
+        }
+    }
+    for sense in &snapshot.draft.senses {
+        for definition in &sense.definitions {
+            if matches!(definition.locale.as_str(), "en" | "en-GB" | "en-US") {
+                let side = dialect(&definition.locale);
+                generated_audio(
+                    &mut audio,
+                    definition.id,
+                    side,
+                    definition.voice_profile.as_ref(),
+                );
+                uploaded_audio(&mut audio, definition.id, side, &definition.audio_assets);
             }
         }
-        let kind = match kind.as_str() {
-            "word" => WordEntryKindV3::Word,
-            "phrase" => WordEntryKindV3::Phrase,
-            _ => {
-                return Err(AppError::internal(std::io::Error::other(
-                    "unknown published entry kind",
-                )));
-            }
-        };
-        let doc = assessment_document::project(id, kind, &medium, snapshot, &[])?;
-        let content = crate::wordlists::projection::project_content(
-            id,
-            publication,
-            doc.presentation.label.clone(),
-            doc.kind,
-            &doc.forms,
-            &doc.meanings,
-            Some(&labels),
-        );
-        let native = published::PublishedContentV3 {
-            excluded_form_ids: doc.excluded_forms,
-            forms: doc.forms,
-            meanings: doc.meanings,
-        };
-        audio.extend(own_audio(&native));
-        let assets: std::collections::HashSet<_> = assets.into_iter().collect();
-        let mut seen = std::collections::HashSet::new();
-        audio.retain(|item| {
-            assets.contains(&item.asset_id)
-                && seen.insert((
-                    item.target_id,
-                    item.asset_id,
-                    item.locale.clone(),
-                    std::mem::discriminant(&item.source_dialect),
-                ))
-        });
-        let audio = playable_audio_with_catalog(tx, audio, &mut catalog).await?;
-        result.push(DictionaryEntry {
-            content,
-            audio,
-            examples,
-        });
     }
-    Ok(result)
+    audio
+}
+
+// Keep publication references, active source selection and catalog readiness identical for reading and signing.
+async fn publication_audio(
+    tx: &mut Transaction<'_, Postgres>,
+    forms: &DraftFormsStepContentV3,
+    mut audio: Vec<DictionaryAudio>,
+    assets: Vec<Uuid>,
+    catalog: &mut Option<Vec<sqlx::postgres::PgRow>>,
+) -> Result<Vec<DictionaryAudio>, AppError> {
+    audio.extend(form_audio(forms));
+    let assets: std::collections::HashSet<_> = assets.into_iter().collect();
+    let mut seen = std::collections::HashSet::new();
+    audio.retain(|item| {
+        assets.contains(&item.asset_id)
+            && seen.insert((
+                item.target_id,
+                item.asset_id,
+                item.locale.clone(),
+                std::mem::discriminant(&item.source_dialect),
+            ))
+    });
+    playable_audio_with_catalog(tx, audio, catalog).await
 }
 
 fn dialect(locale: &str) -> Dialect {
@@ -156,22 +218,33 @@ fn dialect(locale: &str) -> Dialect {
     }
 }
 
-fn frozen_examples(
-    snapshot: &crate::lexicon_next::publication_model::NextPublicationSnapshot,
-    medium: &str,
-    audio: &mut Vec<DictionaryAudio>,
-) -> Vec<DictionaryExample> {
+fn referenced_examples(snapshot: &NextPublicationSnapshot) -> Vec<(Uuid, &NextSentence)> {
     let resources: std::collections::HashMap<_, _> = snapshot
         .sentence_resources
         .iter()
-        .map(|s| (s.id, &s.draft))
+        .map(|s| (s.id, s))
         .collect();
-    let mut result = Vec::new();
-    for sense in &snapshot.draft.senses {
-        for id in sense.sentence_ids.iter().flatten() {
-            let Some(sentence) = resources.get(id) else {
-                continue;
-            };
+    snapshot
+        .draft
+        .senses
+        .iter()
+        .flat_map(|sense| {
+            sense
+                .sentence_ids
+                .iter()
+                .flatten()
+                .map(move |id| (sense.id, id))
+        })
+        .filter_map(move |(sense_id, id)| resources.get(id).map(|s| (sense_id, *s)))
+        .collect()
+}
+
+fn frozen_examples(referenced: Vec<(Uuid, &NextSentence)>, medium: &str) -> Vec<DictionaryExample> {
+    referenced
+        .into_iter()
+        .map(|(sense_id, sentence)| {
+            let id = sentence.id;
+            let sentence = &sentence.draft;
             let mut texts = Vec::new();
             for v in &sentence.variants {
                 let side = dialect(&v.locale);
@@ -179,8 +252,6 @@ fn frozen_examples(
                     dialect: side,
                     content: v.content.clone(),
                 });
-                generated_audio(audio, *id, side, v.voice_profile.as_ref());
-                uploaded_audio(audio, *id, side, &v.audio_assets);
             }
             // The public example has one translation field. Keep the first translation
             // in the reader's medium, including its formatting and original text spans.
@@ -197,22 +268,19 @@ fn frozen_examples(
                         annotations: vec![],
                     })
                 });
-            result.push(DictionaryExample {
-                id: *id,
-                sense_id: sense.id,
+            DictionaryExample {
+                id,
+                sense_id,
                 texts,
                 translation,
-            });
-        }
-    }
-    result
+            }
+        })
+        .collect()
 }
 
-// The immutable publication is the authority for selectable owned audio. Sharing
-// this collector with the reader keeps signing independent of display projection.
-pub(crate) fn own_audio(native: &published::PublishedContentV3) -> Vec<DictionaryAudio> {
+fn form_audio(forms: &DraftFormsStepContentV3) -> Vec<DictionaryAudio> {
     let mut audio = Vec::new();
-    for pos in &native.forms.pos {
+    for pos in &forms.pos {
         for form in &pos.forms {
             let variants = form
                 .regional_variants
@@ -496,6 +564,13 @@ pub(crate) fn own_audio(native: &published::PublishedContentV3) -> Vec<Dictionar
             }
         }
     }
+    audio
+}
+
+// The immutable publication is the authority for selectable owned audio. Sharing
+// this collector with the reader keeps signing independent of display projection.
+pub(crate) fn own_audio(native: &published::PublishedContentV3) -> Vec<DictionaryAudio> {
+    let mut audio = form_audio(&native.forms);
     for pos in &native.meanings.pos {
         for grammar in &pos.grammar_structures {
             for variant in &grammar.variants {
@@ -559,10 +634,22 @@ pub(crate) async fn audio_available(
     let allowed = |audio: &DictionaryAudio| {
         audio.asset_id == asset_id && (models_supported || !audio.hd_flash)
     };
-    Ok(entries(tx, &[id])
-        .await?
-        .into_iter()
-        .any(|entry| entry.audio.iter().any(allowed)))
+    let Some(publication) = locked_publications(tx, &[id]).await?.pop() else {
+        return Ok(false);
+    };
+    let candidates = snapshot_audio(
+        &publication.snapshot,
+        &referenced_examples(&publication.snapshot),
+    );
+    let forms = publication
+        .snapshot
+        .draft
+        .form_editor
+        .ok_or_else(crate::lexicon_next::language::invalid)?
+        .resolve()
+        .map_err(|error| error.into_app_error())?;
+    let audio = publication_audio(tx, &forms, candidates, publication.assets, &mut None).await?;
+    Ok(audio.iter().any(allowed))
 }
 
 fn sourced_english_variants(
