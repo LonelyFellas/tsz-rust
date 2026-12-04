@@ -9,7 +9,7 @@ use crate::{
     state::AppState,
 };
 use sqlx::{PgConnection, Row};
-use std::time::Duration;
+use std::{future::Future, time::Duration};
 use uuid::Uuid;
 
 pub(super) enum Status {
@@ -140,7 +140,7 @@ pub(crate) async fn retain_prepared_form_audio(
     validate_assets(&mut tx, entry, &[asset], run).await?;
     sqlx::query(
         "INSERT INTO lexicon_next.form_audio_preparation_assets(entry_id,asset_id) VALUES($1,$2)
-                 ON CONFLICT(entry_id,asset_id) DO NOTHING",
+                 ON CONFLICT(entry_id,asset_id) DO UPDATE SET retained_at=clock_timestamp()",
     )
     .bind(entry)
     .bind(asset)
@@ -266,7 +266,7 @@ impl Job {
             ));
         }
         let updated = sqlx::query(
-            "UPDATE lexicon_next.form_audio_preparations SET state='ready',form_editor=$3,failure=NULL
+            "UPDATE lexicon_next.form_audio_preparations SET state='ready',form_editor=$3,failure=NULL,heartbeat=clock_timestamp()
              WHERE entry_id=$1 AND job_id=$2 AND state='running'",
         )
     .bind(self.entry)
@@ -294,30 +294,25 @@ impl Job {
     ) -> Result<(), AppError> {
         let job_id = self.id;
         let entry = self.entry;
-        let render = self.render(&state, &auth, run.as_deref());
-        tokio::pin!(render);
-        let mut heartbeat = tokio::time::interval(Duration::from_secs(20));
-        heartbeat.tick().await;
-        let result = loop {
-            tokio::select! {
-                result = &mut render => break result,
-                _ = heartbeat.tick() => {
-                    let _ = sqlx::query(
-                        "UPDATE lexicon_next.form_audio_preparations SET heartbeat=clock_timestamp()
-                         WHERE entry_id=$1 AND job_id=$2 AND state='running'",
-                    )
-                    .bind(entry)
-                    .bind(job_id)
-                    .execute(&state.pool)
-                    .await;
-                }
+        let result = render_with_heartbeat(self.render(&state, &auth, run.as_deref()), || {
+            let pool = &state.pool;
+            async move {
+                let _ = sqlx::query(
+                    "UPDATE lexicon_next.form_audio_preparations SET heartbeat=clock_timestamp()
+                     WHERE entry_id=$1 AND job_id=$2 AND state='running'",
+                )
+                .bind(entry)
+                .bind(job_id)
+                .execute(pool)
+                .await;
             }
-        };
+        })
+        .await;
         if let Err(err) = &result {
             let issue = err.first_field_issue();
             let message = issue.map_or_else(|| err.to_string(), |issue| issue.message.clone());
             sqlx::query(
-                "UPDATE lexicon_next.form_audio_preparations SET state='failed',failure=$3,failure_node_id=$4
+                "UPDATE lexicon_next.form_audio_preparations SET state='failed',failure=$3,failure_node_id=$4,heartbeat=clock_timestamp()
                  WHERE entry_id=$1 AND job_id=$2 AND state='running'",
             )
             .bind(entry)
@@ -329,5 +324,47 @@ impl Job {
             .map_err(AppError::internal)?;
         }
         result
+    }
+}
+
+async fn render_with_heartbeat<T, P: Future<Output = ()>>(
+    render: impl Future<Output = T>,
+    mut refresh: impl FnMut() -> P,
+) -> T {
+    let maintain_heartbeat = async {
+        let mut heartbeat = tokio::time::interval(Duration::from_secs(20));
+        heartbeat.tick().await;
+        loop {
+            heartbeat.tick().await;
+            refresh().await;
+        }
+    };
+    // Keep polling the renderer while the heartbeat waits for a connection or row lock.
+    tokio::select! {
+        result = render => result,
+        () = maintain_heartbeat => unreachable!("heartbeat runs until rendering completes"),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use tokio::sync::Notify;
+
+    #[tokio::test(start_paused = true)]
+    async fn rendering_can_release_a_lock_while_the_heartbeat_waits_for_it() {
+        let heartbeat_started = Notify::new();
+        let result = tokio::time::timeout(
+            Duration::from_secs(21),
+            render_with_heartbeat(async { heartbeat_started.notified().await }, || async {
+                heartbeat_started.notify_one();
+                std::future::pending::<()>().await;
+            }),
+        )
+        .await;
+        assert!(
+            result.is_ok(),
+            "a stalled heartbeat must not block rendering"
+        );
     }
 }

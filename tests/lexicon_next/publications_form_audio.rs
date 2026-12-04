@@ -276,6 +276,17 @@ async fn preview_prepares_regional_assets_once_and_confirmation_freezes_them(poo
     let mut expected_refs: Vec<_> = by_locale.values().copied().collect();
     expected_refs.sort();
     assert_eq!(refs, expected_refs);
+    let remaining_preparations: i64 = sqlx::query_scalar(
+        "SELECT count(*) FROM lexicon_next.form_audio_preparation_assets WHERE entry_id=$1",
+    )
+    .bind(Uuid::parse_str(saved["id"].as_str().unwrap()).unwrap())
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    assert_eq!(
+        remaining_preparations, 0,
+        "publication now holds all permanent references"
+    );
     let (status, reopened) = full_call(&state, actor, "GET", &path, Value::Null).await;
     assert_eq!(status, StatusCode::OK, "{reopened}");
     assert_eq!(reopened["draft"], saved["draft"]);
@@ -583,4 +594,31 @@ async fn uploaded_reading_survives_reopen_and_publication_without_synthesis(pool
     );
     assert_eq!(speech.calls.load(Ordering::SeqCst), 0);
     assert!(ready_assets(&pool, actor).await.is_empty());
+}
+
+#[sqlx::test]
+async fn expired_preparation_releases_unpublished_audio_and_requires_a_new_check(pool: PgPool) {
+    let (state, speech, actor, path, saved) = configured_draft(&pool, true).await;
+    let (_, prepared) = completed_check(&state, actor, &path, &saved).await;
+    assert_eq!(prepared["can_publish"], true, "{prepared}");
+    let entry = Uuid::parse_str(saved["id"].as_str().unwrap()).unwrap();
+    sqlx::query(
+        "UPDATE lexicon_next.form_audio_preparations SET heartbeat=now()-interval '8 days' WHERE entry_id=$1",
+    ).bind(entry).execute(&pool).await.unwrap();
+    sqlx::query(
+        "UPDATE lexicon.audio_assets SET created_at=now()-interval '8 days' WHERE created_by_admin_id=$1",
+    ).bind(actor).execute(&pool).await.unwrap();
+
+    let store = state
+        .object_storage
+        .get(&StorageSpace::parse("audio").unwrap())
+        .unwrap();
+    let removed = tsz_rust::lexicon::audio_assets::reclaim_once(&pool, &store)
+        .await
+        .unwrap();
+    assert_eq!(removed, 2);
+    assert!(ready_assets(&pool, actor).await.is_empty());
+    let polled = poll(&state, actor, &path, &saved).await;
+    assert!(has_issue(&polled, "form_audio_unprepared"), "{polled}");
+    assert_eq!(speech.calls.load(Ordering::SeqCst), 2);
 }

@@ -19,6 +19,9 @@ CREATE TABLE lexicon_next.form_audio_preparations (
 CREATE TABLE lexicon_next.form_audio_preparation_assets (
     entry_id uuid NOT NULL REFERENCES lexicon_next.form_audio_preparations(entry_id) ON DELETE CASCADE,
     asset_id uuid NOT NULL REFERENCES lexicon.audio_assets(id),
+    retained_at timestamptz NOT NULL DEFAULT clock_timestamp(),
     PRIMARY KEY(entry_id,asset_id),
     UNIQUE(asset_id)
 );
+
+ALTER TABLE lexicon_next.test_resource_runs ADD COLUMN publication_audio_used boolean NOT NULL DEFAULT false;

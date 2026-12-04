@@ -843,6 +843,8 @@ pub async fn preview(
         crate::test_resources::require_same_run(run.as_deref(), registered.as_deref())?;
         if let Some(run) = run.as_deref() {
             crate::test_resources::lock_run(&mut tx, auth.subject, run).await?;
+            sqlx::query("UPDATE lexicon_next.test_resource_runs SET publication_audio_used=true WHERE run_id=$1 AND NOT publication_audio_used")
+                .bind(run).execute(&mut *tx).await.map_err(AppError::internal)?;
         }
         let editor = prepared
             .snapshot
@@ -955,6 +957,12 @@ pub async fn publish(
         .await
         .map_err(AppError::internal)?;
     }
+    // The immutable snapshot owns the successful bindings after this commit.
+    sqlx::query("DELETE FROM lexicon_next.form_audio_preparations WHERE entry_id=$1")
+        .bind(id)
+        .execute(&mut *tx)
+        .await
+        .map_err(AppError::internal)?;
     for taxonomy in prepared.taxonomies {
         sqlx::query("INSERT INTO lexicon_next.publication_taxonomy_refs(publication_id,taxonomy_id) VALUES($1,$2)")
             .bind(publication).bind(taxonomy).execute(&mut *tx).await.map_err(AppError::internal)?;

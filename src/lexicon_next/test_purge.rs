@@ -268,8 +268,8 @@ async fn check_batch(
     input: &TestPurgeRequest,
     request: &Value,
 ) -> Result<(), AppError> {
-    let batch: Option<(Uuid, Option<Uuid>, Option<Value>)> = sqlx::query_as(
-        "SELECT actor_id,purge_request_id,purge_request FROM lexicon_next.test_resource_runs WHERE run_id=$1 FOR NO KEY UPDATE NOWAIT",
+    let batch: Option<(Uuid, Option<Uuid>, Option<Value>, bool)> = sqlx::query_as(
+        "SELECT actor_id,purge_request_id,purge_request,publication_audio_used FROM lexicon_next.test_resource_runs WHERE run_id=$1 FOR NO KEY UPDATE NOWAIT",
     ).bind(run).fetch_optional(&mut *conn).await.map_err(|error| {
         if error.as_database_error().and_then(|error| error.code()).as_deref() == Some("55P03") {
             return conflict("测试资源有写入正在进行，请稍后重试");
@@ -286,12 +286,20 @@ async fn check_batch(
         ));
     }
     let Some(sentence_ids) = input.sentence_ids.as_ref() else {
-        if batch.is_some_and(|(owner, id, _)| owner != actor || id.is_some()) {
+        if batch
+            .as_ref()
+            .is_some_and(|(owner, id, _, _)| *owner != actor || id.is_some())
+        {
             return Err(test_resources::scope_conflict());
+        }
+        if batch.is_some_and(|(_, _, _, used)| used) {
+            return Err(conflict(
+                "已检查正式词形配音的测试批次必须提交完整清理列表，未创建例句时传 sentence_ids: []",
+            ));
         }
         return Ok(());
     };
-    let Some((owner, id, original)) = batch else {
+    let Some((owner, id, original, _)) = batch else {
         return Err(test_resources::scope_conflict());
     };
     if owner != actor
@@ -742,6 +750,33 @@ pub async fn purge(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[sqlx::test]
+    async fn publication_audio_batches_require_a_complete_purge_list(pool: sqlx::PgPool) {
+        let actor = Uuid::now_v7();
+        sqlx::query("INSERT INTO admins(id,phone,display_name,password_hash,role,must_change_password) VALUES($1,'prep-purge-test','Test','unused','super_admin',false)")
+            .bind(actor).execute(&pool).await.unwrap();
+        let run = "publication-audio-purge";
+        sqlx::query("INSERT INTO lexicon_next.test_resource_runs(run_id,actor_id,publication_audio_used) VALUES($1,$2,true)")
+            .bind(run).bind(actor).execute(&pool).await.unwrap();
+        let mut conn = pool.acquire().await.unwrap();
+        let mut input = TestPurgeRequest {
+            request_id: Uuid::now_v7(),
+            entry_ids: Vec::new(),
+            sentence_ids: None,
+        };
+        let body = serde_json::to_value(&input).unwrap();
+        let error = check_batch(&mut conn, run, actor, &input, &body)
+            .await
+            .unwrap_err();
+        assert_eq!(error.status_code(), axum::http::StatusCode::CONFLICT);
+
+        input.sentence_ids = Some(Vec::new());
+        let body = serde_json::to_value(&input).unwrap();
+        check_batch(&mut conn, run, actor, &input, &body)
+            .await
+            .unwrap();
+    }
 
     #[test]
     fn canonical_request_rejects_duplicate_ids_and_sorts_exact_ids() {

@@ -73,6 +73,7 @@ async fn reclaim_until_shutdown(
     storage: &Arc<dyn ObjectStore>,
     shutting_down: impl Fn() -> bool,
 ) -> Result<usize, sqlx::Error> {
+    expire_form_audio_preparations(pool).await?;
     let mut deleted = 0;
     // 删不掉的行会被 rollback 放回候选集，不记下来就会在同一轮里被反复选中，
     // 一个坏对象足以把这一轮的名额全部耗光、挡住其余资产的回收。
@@ -190,4 +191,37 @@ async fn reclaim_until_shutdown(
         deleted += 1;
     }
     Ok(deleted)
+}
+
+// Preparation receipts are temporary. Published audio has its own references;
+// abandoned checks and superseded partial results must not pin objects forever.
+async fn expire_form_audio_preparations(pool: &PgPool) -> Result<(), sqlx::Error> {
+    sqlx::query(
+        "WITH expired AS (
+            SELECT entry_id FROM lexicon_next.form_audio_preparations
+            WHERE heartbeat < now() - make_interval(days => $1)
+            ORDER BY heartbeat LIMIT $2 FOR UPDATE SKIP LOCKED
+         )
+         DELETE FROM lexicon_next.form_audio_preparations p
+         USING expired WHERE p.entry_id=expired.entry_id",
+    )
+    .bind(GRACE_DAYS)
+    .bind(BATCH as i64)
+    .execute(pool)
+    .await?;
+    sqlx::query(
+        "WITH expired AS (
+            SELECT a.entry_id,a.asset_id FROM lexicon_next.form_audio_preparation_assets a
+            JOIN lexicon_next.form_audio_preparations p ON p.entry_id=a.entry_id
+            WHERE p.state<>'ready' AND a.retained_at < now() - make_interval(days => $1)
+            ORDER BY a.retained_at LIMIT $2 FOR UPDATE OF p,a SKIP LOCKED
+         )
+         DELETE FROM lexicon_next.form_audio_preparation_assets a
+         USING expired WHERE a.entry_id=expired.entry_id AND a.asset_id=expired.asset_id",
+    )
+    .bind(GRACE_DAYS)
+    .bind(BATCH as i64)
+    .execute(pool)
+    .await?;
+    Ok(())
 }
