@@ -2,11 +2,15 @@
 
 ## 工作流
 
-### 按任务选择路径
+### 通用流程与项目约束
 
-- **小改动**：明确结果 → 最小修改 → 定向验证 → 按授权交付。不强制评估、写 spec 或新增测试。
-- **Bug**：固定版本与现场 → 复现失败 → 最小修复 → 原路径回归；使用 [bugfix](.agents/skills/bugfix/SKILL.md)，不重走新功能评估。
-- **新功能/跨仓改动**：查已有能力与依赖 → 确定契约和必要设计 → 实现 → 风险验证与真实联调 → 按授权交付/发布。使用 [feature](.agents/skills/feature/SKILL.md)；仅评估交付方案，已有明确方案直接实施。旧 assess/build 仅作兼容入口。接口变化按需使用 [contract-sync](.agents/skills/contract-sync/SKILL.md)。
+Superpowers 可用时，按任务调用对应技能：新功能的 `brainstorming`、`writing-plans` 和执行技能，Bug 的 `systematic-debugging`，需要回归测试时的 `test-driven-development`，完成前的 `verification-before-completion`。复用相同设计、验证和审查证据，避免重复执行。新功能、Bug 和测试任务分别加载项目专用补充 [feature](.agents/skills/feature/SKILL.md)、[bugfix](.agents/skills/bugfix/SKILL.md) 和 [test](.agents/skills/test/SKILL.md)，无论插件是否可用均遵守其中项目约束；接口变化按需使用 [contract-sync](.agents/skills/contract-sync/SKILL.md)。旧 assess/build 仅作兼容入口。
+
+Superpowers 不可用时使用本地技能及项目规则完成任务，不假装已调用插件；在交付结果中说明不可用。项目规则和用户明确指令优先于插件通用流程，尤其是：
+
+- 小改动直接实施并定向验证；仅评估交付方案，需求、方案和授权已明确时继续实施。只有影响产品行为、范围、不可逆风险或缺少授权的决定才提问，不为流程单独要求设计审批。
+- 业务逻辑及可稳定复现的 Bug 优先测试先行，先确认失败再修复；纯文案、静态样式、文档等低风险变更不强制新建测试。不得为了形式删除已完成的有效代码或覆盖用户改动。
+- 定向检查、全量测试、审查及交付按本文件和项目技能执行；不因通用技能重复全量检查、逐任务审查或自动提交。子代理仅在宿主能力和授权允许时使用。
 
 新任务先 `git fetch origin`，从最新 `origin/main` 创建独立任务分支和 worktree，默认 `codex/<slug>`；已有本任务 worktree/PR 必须复用。通过 PR 进入 main，不在 main 或 dev 直接开发、提交、推送。保留用户改动，每个 checkout/index 保持一个写入者。
 
@@ -40,7 +44,7 @@
 
 ## 后端验证
 
-测试层选择、隔离与结果复用见 [test](.agents/skills/test/SKILL.md)；生成与兼容见 [contract-sync](.agents/skills/contract-sync/SKILL.md)。项目约定已覆盖的通用编码原则不重复加载全局技能。
+测试层选择、隔离与结果复用见 [test](.agents/skills/test/SKILL.md)；生成与兼容见 [contract-sync](.agents/skills/contract-sync/SKILL.md)。
 
 - 本地 pre-commit 按变更范围执行 SQLx/Clippy；pre-push 仅执行 `cargo fmt --all -- --check`，不依赖 PostgreSQL/Redis。开发时按风险运行定向测试。main 推送只有能核对到同仓 PR 的成功 CI、相同的测试文件树和本次合并来源时，才复用单元、文档和集成测试结果；手动 CI 始终重跑。
 - 验收写明可执行命令与预期；只能人工验收时给步骤与判据。按实际 Cargo、CI 与 `.githooks` 选择检查，不套前端命令。
