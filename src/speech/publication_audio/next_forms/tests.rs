@@ -71,6 +71,7 @@ fn retry_identity_uses_the_persistent_reading_not_the_position_or_saved_asset() 
         owner: reading,
         reading,
         initial_speech: None,
+        initial_candidate: None,
         spelling: "read".into(),
         reading_number: 1,
     };
@@ -118,11 +119,11 @@ fn frozen_voice_order_matches_the_effective_pool_and_replaces_obsolete_cached_au
 }
 
 #[test]
-fn explicit_source_without_a_speech_owner_schedules_both_phoneme_types_but_plain_legacy_does_not() {
+fn explicit_and_legacy_phonemes_without_speech_owners_are_scheduled() {
     let reading = Uuid::now_v7();
     let mut forms = json!({"contents":[{"regional_variants":{"common":{"id":Uuid::now_v7(),"spelling":"read","pronunciations":[
         {"id":reading,"synthesis":{"uk":{"source":"ipa","ipa":"riːd"},"us":{"source":"ups","ups":"R IY D"}}},
-        {"id":Uuid::now_v7(),"dict_phonetic":"legacy","synthesis":{"alphabet":"ipa","ipa":"old","uk":{"ipa":"old"},"us":{"ipa":"old"}}}
+        {"id":Uuid::nil(),"dict_phonetic":"legacy","synthesis":{"alphabet":"ipa","ipa":"old","uk":{"ipa":"old"},"us":{"ipa":"old"}}}
     ]}}}]});
     let mut tasks = selections(&forms);
     assert_eq!(
@@ -130,7 +131,12 @@ fn explicit_source_without_a_speech_owner_schedules_both_phoneme_types_but_plain
             .iter()
             .map(|t| (t.owner, t.side, t.kind))
             .collect::<Vec<_>>(),
-        [(reading, "uk", "ipa_speech"), (reading, "us", "ups_speech")]
+        [
+            (reading, "uk", "ipa_speech"),
+            (reading, "us", "ups_speech"),
+            (Uuid::nil(), "uk", "ipa_speech"),
+            (Uuid::nil(), "us", "ipa_speech")
+        ]
     );
     for (task, (locale, phone)) in tasks
         .iter_mut()
@@ -158,4 +164,28 @@ fn failed_reading_identifies_spelling_side_source_and_actionable_cause() {
     for detail in ["read", "美式", "UPS", "配音内容或参数无效"] {
         assert!(issue.message.contains(detail), "{}", issue.message);
     }
+}
+
+#[test]
+fn legacy_top_level_phonemes_keep_their_recorded_locale() {
+    let reading = Uuid::now_v7();
+    let mut forms = json!({"contents":[{"regional_variants":{"common":{
+        "id":Uuid::now_v7(),"spelling":"read","pronunciations":[{
+            "id":reading,"synthesis":{"alphabet":"ipa","ipa":"riːd","ipa_locale":"en-GB","ups":"R IY D","ups_locale":"en-GB","ups_words":[{"text":"read","phoneme":"R IY D"}],"use_spelling":false}
+        }]
+    }}}]});
+    let mut tasks = selections(&forms);
+    assert_eq!(tasks.len(), 1);
+    assert_eq!(tasks[0].side, "uk");
+    tasks[0].initialize(&mut forms).unwrap();
+    let source = serde_json::to_value(
+        source_at_for_accent(&forms, &tasks[0].path, Some(tasks[0].accent())).unwrap(),
+    )
+    .unwrap();
+    assert_eq!(source["phoneme"], "riːd");
+    assert_eq!(source["phoneme_locale"], "en-GB");
+    let candidate = &forms["contents"][0]["regional_variants"]["common"]["pronunciations"][0]["synthesis"]
+        ["uk"];
+    assert_eq!(candidate["ups"], "R IY D");
+    assert_eq!(candidate["ups_words"][0]["phoneme"], "R IY D");
 }

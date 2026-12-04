@@ -622,3 +622,114 @@ async fn expired_preparation_releases_unpublished_audio_and_requires_a_new_check
     assert!(has_issue(&polled, "form_audio_unprepared"), "{polled}");
     assert_eq!(speech.calls.load(Ordering::SeqCst), 2);
 }
+
+#[sqlx::test]
+async fn historical_phonemes_are_prepared_once_and_frozen(pool: PgPool) {
+    let (state, speech, actor, _, _) = configured_draft(&pool, true).await;
+    let (path, saved) = fixture(&state, &pool, actor).await;
+    let mut draft = saved["draft"].clone();
+    let regions = &mut draft["form_editor"]["contents"][0]["regional_variants"];
+    for (side, ipa) in [("uk", "sɛntə"), ("us", "sɛntɚ")] {
+        regions[side]
+            .as_object_mut()
+            .unwrap()
+            .remove("spelling_speech");
+        let reading = &mut regions[side]["pronunciations"][0];
+        reading.as_object_mut().unwrap().remove("voice_profile");
+        reading["synthesis"] = json!({"alphabet":"ipa","ipa":"","ups":"","use_spelling":false,
+            "uk":{"ipa":if side == "uk" {ipa} else {""},"ups":""},
+            "us":{"ipa":if side == "us" {ipa} else {""},"ups":""}
+        });
+    }
+    let (status, saved) = full_call(
+        &state,
+        actor,
+        "PUT",
+        &path,
+        json!({"expected_revision":saved["revision"],"draft":draft}),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{saved}");
+    assert_eq!(speech.calls.load(Ordering::SeqCst), 0);
+    let (status, preview) = completed_check(&state, actor, &path, &saved).await;
+    assert_eq!(status, StatusCode::OK, "{preview}");
+    assert_eq!(preview["can_publish"], true, "{preview}");
+    assert_eq!(speech.calls.load(Ordering::SeqCst), 2);
+    let assets = ready_assets(&pool, actor).await;
+    let (_, again) = completed_check(&state, actor, &path, &saved).await;
+    assert_eq!(preview["preview_token"], again["preview_token"]);
+    assert_eq!(speech.calls.load(Ordering::SeqCst), 2);
+    assert_eq!(assets, ready_assets(&pool, actor).await);
+    let (status, published) = full_call(
+        &state,
+        actor,
+        "POST",
+        &format!("{path}/publications"),
+        command(&preview),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{published}");
+    for (side, _) in [("uk", "en-GB"), ("us", "en-US")] {
+        let speech = &published["snapshot"]["draft"]["form_editor"]["contents"][0]["regional_variants"]
+            [side]["pronunciations"][0]["synthesis"][side]["ipa_speech"];
+        assert!(
+            speech["voice_profile"]["voices"][0]["audio_asset_id"].is_string(),
+            "{side}: {speech}, content: {}",
+            published["snapshot"]["draft"]["form_editor"]["contents"][0]
+        );
+    }
+}
+
+#[sqlx::test]
+async fn historical_top_level_phonemes_are_prepared_once_and_frozen(pool: PgPool) {
+    let (state, speech, actor, _, _) = configured_draft(&pool, true).await;
+    let (path, saved) = fixture(&state, &pool, actor).await;
+    let mut draft = saved["draft"].clone();
+    let regions = &mut draft["form_editor"]["contents"][0]["regional_variants"];
+    for (side, ipa) in [("uk", "sɛntə"), ("us", "sɛntɚ")] {
+        regions[side]
+            .as_object_mut()
+            .unwrap()
+            .remove("spelling_speech");
+        let reading = &mut regions[side]["pronunciations"][0];
+        reading.as_object_mut().unwrap().remove("voice_profile");
+        reading["synthesis"] = json!({"alphabet":"ipa","ipa":ipa,"ipa_locale":if side == "uk" {"en-GB"} else {"en-US"},"ups":"","use_spelling":false});
+    }
+    let (status, saved) = full_call(
+        &state,
+        actor,
+        "PUT",
+        &path,
+        json!({"expected_revision":saved["revision"],"draft":draft}),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{saved}");
+    assert_eq!(speech.calls.load(Ordering::SeqCst), 0);
+    let (status, preview) = completed_check(&state, actor, &path, &saved).await;
+    assert_eq!(status, StatusCode::OK, "{preview}");
+    assert_eq!(preview["can_publish"], true, "{preview}");
+    assert_eq!(speech.calls.load(Ordering::SeqCst), 2);
+    let assets = ready_assets(&pool, actor).await;
+    let (_, again) = completed_check(&state, actor, &path, &saved).await;
+    assert_eq!(preview["preview_token"], again["preview_token"]);
+    assert_eq!(speech.calls.load(Ordering::SeqCst), 2);
+    assert_eq!(assets, ready_assets(&pool, actor).await);
+    let (status, published) = full_call(
+        &state,
+        actor,
+        "POST",
+        &format!("{path}/publications"),
+        command(&preview),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{published}");
+    for (side, _) in [("uk", "en-GB"), ("us", "en-US")] {
+        let speech = &published["snapshot"]["draft"]["form_editor"]["contents"][0]["regional_variants"]
+            [side]["pronunciations"][0]["synthesis"][side]["ipa_speech"];
+        assert!(
+            speech["voice_profile"]["voices"][0]["audio_asset_id"].is_string(),
+            "{side}: {speech}, content: {}",
+            published["snapshot"]["draft"]["form_editor"]["contents"][0]
+        );
+    }
+}
