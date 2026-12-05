@@ -4,6 +4,7 @@ pub mod capabilities;
 mod catalog;
 mod config;
 pub mod dubbing;
+pub mod follow_along;
 pub mod generated;
 pub(crate) mod generated_references;
 pub mod generated_source;

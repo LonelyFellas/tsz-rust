@@ -1,0 +1,199 @@
+pub(crate) mod dto;
+mod service;
+mod source;
+
+use crate::{
+    api::{ApiJson, ApiPath},
+    auth::extract::AuthUser,
+    error::{AppError, ErrorCode},
+    speech::follow_along::{MAX_WAV_BYTES, validate_wav},
+    state::AppState,
+};
+use axum::{
+    Json, Router,
+    body::Bytes,
+    extract::{DefaultBodyLimit, State, rejection::BytesRejection},
+    http::{HeaderMap, HeaderValue, StatusCode, header},
+    routing::{get, post, put},
+};
+use dto::*;
+use serde::Serialize;
+use utoipa::ToSchema;
+use uuid::Uuid;
+
+pub(crate) fn router() -> Router<AppState> {
+    Router::new()
+        .route(
+            "/api/v1/me/wordlists/{wordlist_id}/follow-along",
+            get(availability).post(start),
+        )
+        .route("/api/v1/me/follow-along-runs/{run_id}", get(run))
+        .route(
+            "/api/v1/me/follow-along-runs/{run_id}/questions/{question_id}/audio",
+            get(audio),
+        )
+        .route(
+            "/api/v1/me/follow-along-runs/{run_id}/questions/{question_id}/attempts/{attempt_id}",
+            put(assess)
+                .layer(DefaultBodyLimit::max(MAX_WAV_BYTES))
+                .delete(cancel),
+        )
+        .route(
+            "/api/v1/me/follow-along-runs/{run_id}/advance",
+            post(advance),
+        )
+        .route("/api/v1/me/follow-along-runs/{run_id}/finish", post(finish))
+}
+
+fn private<T: Serialize>(value: T) -> (HeaderMap, Json<T>) {
+    let mut headers = HeaderMap::new();
+    headers.insert(
+        header::CACHE_CONTROL,
+        HeaderValue::from_static("private, no-store"),
+    );
+    (headers, Json(value))
+}
+
+#[utoipa::path(get, path="/api/v1/me/wordlists/{wordlist_id}/follow-along", tag="follow_along",
+    params(("wordlist_id"=Uuid, Path)), security(("bearer_auth"=[])),
+    responses((status=200, body=FollowAlongAvailability), (status=400), (status=401), (status=403), (status=404), (status=409)))]
+pub(crate) async fn availability(
+    State(state): State<AppState>,
+    auth: AuthUser,
+    ApiPath(wordlist): ApiPath<Uuid>,
+) -> Result<(HeaderMap, Json<FollowAlongAvailability>), AppError> {
+    Ok(private(
+        service::availability(&state, &auth, wordlist).await?,
+    ))
+}
+
+#[utoipa::path(post, path="/api/v1/me/wordlists/{wordlist_id}/follow-along", tag="follow_along",
+    params(("wordlist_id"=Uuid, Path)), request_body=FollowAlongOperation, security(("bearer_auth"=[])),
+    responses((status=200, body=FollowAlongRun), (status=400), (status=401), (status=403), (status=404), (status=409), (status=503)))]
+pub(crate) async fn start(
+    State(state): State<AppState>,
+    auth: AuthUser,
+    ApiPath(wordlist): ApiPath<Uuid>,
+    ApiJson(input): ApiJson<FollowAlongOperation>,
+) -> Result<(HeaderMap, Json<FollowAlongRun>), AppError> {
+    Ok(private(
+        service::start(&state, &auth, wordlist, input.operation_id).await?,
+    ))
+}
+
+#[utoipa::path(get, path="/api/v1/me/follow-along-runs/{run_id}", tag="follow_along",
+    params(("run_id"=Uuid, Path)), security(("bearer_auth"=[])),
+    responses((status=200, body=FollowAlongRun), (status=400), (status=401), (status=403), (status=404), (status=409)))]
+pub(crate) async fn run(
+    State(state): State<AppState>,
+    auth: AuthUser,
+    ApiPath(run): ApiPath<Uuid>,
+) -> Result<(HeaderMap, Json<FollowAlongRun>), AppError> {
+    Ok(private(service::get(&state, &auth, run).await?))
+}
+
+#[utoipa::path(get, path="/api/v1/me/follow-along-runs/{run_id}/questions/{question_id}/audio", tag="follow_along",
+    params(("run_id"=Uuid, Path), ("question_id"=Uuid, Path)), security(("bearer_auth"=[])),
+    responses((status=200, body=FollowAlongAudio), (status=400), (status=401), (status=403), (status=404), (status=409), (status=503)))]
+pub(crate) async fn audio(
+    State(state): State<AppState>,
+    auth: AuthUser,
+    ApiPath((run, question)): ApiPath<(Uuid, Uuid)>,
+) -> Result<(HeaderMap, Json<FollowAlongAudio>), AppError> {
+    Ok(private(service::audio(&state, &auth, run, question).await?))
+}
+
+#[derive(ToSchema)]
+#[schema(value_type=String, format=Binary)]
+pub(crate) struct FollowAlongWav(Bytes);
+
+impl FollowAlongWav {
+    fn parse(headers: &HeaderMap, body: Result<Bytes, BytesRejection>) -> Result<Self, AppError> {
+        let is_wav = headers
+            .get(header::CONTENT_TYPE)
+            .and_then(|value| value.to_str().ok())
+            .and_then(|value| value.split(';').next())
+            .is_some_and(|value| value.trim().eq_ignore_ascii_case("audio/wav"));
+        if !is_wav {
+            return Err(AppError::bad_request(
+                ErrorCode::UnsupportedAudioContentType,
+                "录音类型必须是 audio/wav",
+            ));
+        }
+        let wav = body.map_err(|error| {
+            if error.status() == StatusCode::PAYLOAD_TOO_LARGE {
+                AppError::request_error(ErrorCode::PayloadTooLarge, "录音超过六秒上限")
+            } else {
+                AppError::bad_request(ErrorCode::InvalidRequestBody, "无法读取录音")
+            }
+        })?;
+        validate_wav(&wav)?;
+        Ok(Self(wav))
+    }
+}
+
+#[utoipa::path(put, path="/api/v1/me/follow-along-runs/{run_id}/questions/{question_id}/attempts/{attempt_id}", tag="follow_along",
+    params(("run_id"=Uuid, Path), ("question_id"=Uuid, Path), ("attempt_id"=Uuid, Path)), security(("bearer_auth"=[])),
+    request_body(content=inline(FollowAlongWav), content_type="audio/wav", description="最多六秒的 16 kHz 单声道 PCM WAV"),
+    responses((status=200, body=FollowAlongAssessment), (status=400), (status=401), (status=403), (status=404),
+        (status=409, description="题目变更、来源不可用、尝试已取消或同一次评测仍在进行"), (status=413), (status=503)))]
+pub(crate) async fn assess(
+    State(state): State<AppState>,
+    auth: AuthUser,
+    ApiPath((run, question, attempt)): ApiPath<(Uuid, Uuid, Uuid)>,
+    headers: HeaderMap,
+    body: Result<Bytes, BytesRejection>,
+) -> Result<(HeaderMap, Json<FollowAlongAssessment>), AppError> {
+    let FollowAlongWav(wav) = FollowAlongWav::parse(&headers, body)?;
+    Ok(private(
+        service::assess(
+            state,
+            auth,
+            service::AttemptPath {
+                run,
+                question,
+                attempt,
+            },
+            wav,
+        )
+        .await?,
+    ))
+}
+
+#[utoipa::path(delete, path="/api/v1/me/follow-along-runs/{run_id}/questions/{question_id}/attempts/{attempt_id}", tag="follow_along",
+    params(("run_id"=Uuid, Path), ("question_id"=Uuid, Path), ("attempt_id"=Uuid, Path)), security(("bearer_auth"=[])),
+    responses((status=204), (status=400), (status=401), (status=403), (status=404), (status=409)))]
+pub(crate) async fn cancel(
+    State(state): State<AppState>,
+    auth: AuthUser,
+    ApiPath((run, question, attempt)): ApiPath<(Uuid, Uuid, Uuid)>,
+) -> Result<StatusCode, AppError> {
+    service::cancel(&state, &auth, run, question, attempt).await?;
+    Ok(StatusCode::NO_CONTENT)
+}
+
+#[utoipa::path(post, path="/api/v1/me/follow-along-runs/{run_id}/advance", tag="follow_along",
+    params(("run_id"=Uuid, Path)), request_body=FollowAlongAdvance, security(("bearer_auth"=[])),
+    responses((status=200, body=FollowAlongRun), (status=400), (status=401), (status=403), (status=404), (status=409)))]
+pub(crate) async fn advance(
+    State(state): State<AppState>,
+    auth: AuthUser,
+    ApiPath(run): ApiPath<Uuid>,
+    ApiJson(input): ApiJson<FollowAlongAdvance>,
+) -> Result<(HeaderMap, Json<FollowAlongRun>), AppError> {
+    Ok(private(service::advance(&state, &auth, run, input).await?))
+}
+
+#[utoipa::path(post, path="/api/v1/me/follow-along-runs/{run_id}/finish", tag="follow_along",
+    params(("run_id"=Uuid, Path)), request_body=FollowAlongOperation, security(("bearer_auth"=[])),
+    responses((status=200, body=FollowAlongRun), (status=400), (status=401), (status=403), (status=404), (status=409)))]
+pub(crate) async fn finish(
+    State(state): State<AppState>,
+    auth: AuthUser,
+    ApiPath(run): ApiPath<Uuid>,
+    ApiJson(input): ApiJson<FollowAlongOperation>,
+) -> Result<(HeaderMap, Json<FollowAlongRun>), AppError> {
+    Ok(private(
+        service::finish(&state, &auth, run, input.operation_id).await?,
+    ))
+}

@@ -39,6 +39,7 @@ pub struct AppState {
     pub test_resource_purge_enabled: bool,
     pub avatar_public_base_url: Option<String>,
     pub speech_provider: Option<Arc<dyn SpeechProvider>>,
+    pub follow_along_speech: Option<Arc<crate::speech::follow_along::FollowAlongSpeech>>,
     pub smart_lexicon_v3_flags: SmartLexiconV3Flags,
 }
 
@@ -114,6 +115,7 @@ impl AppState {
             test_resource_purge_enabled: false,
             avatar_public_base_url: None,
             speech_provider: None,
+            follow_along_speech: None,
             smart_lexicon_v3_flags: SmartLexiconV3Flags::all_disabled(),
             vocabulary_agent: None,
             opencode: None,

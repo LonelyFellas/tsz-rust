@@ -35,6 +35,7 @@ pub fn title(code: ErrorCode, locale: Locale) -> &'static str {
         InvalidDisplayName => ("显示名称无效", "顯示名稱無效"),
         InvalidOtpCode => ("验证码无效或已过期", "驗證碼無效或已過期"),
         InvalidInvitationCode => ("邀请码无效", "邀請碼無效"),
+        FollowAlongAttemptInProgress => ("跟读评测正在进行", "跟讀評測正在進行"),
         LearningTaskConflict => ("学习任务已变化", "學習任務已變更"),
         LearningRunUnavailable => ("学习轮次不可继续", "學習回合無法繼續"),
         LearningSettingsRequired => ("请先完成学习设置", "請先完成學習設定"),
