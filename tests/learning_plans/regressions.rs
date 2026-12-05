@@ -512,6 +512,60 @@ async fn old_invalid_unanswered_content_is_hidden_without_rewriting_history(pool
 }
 
 #[sqlx::test]
+async fn direct_spelling_resumes_an_unfinished_legacy_handwriting_run(pool: PgPool) {
+    use tsz_rust::learning_tasks::plans::{self, dto::*};
+    let (state, auth, list) = fixture(&pool, 1).await;
+    let path = "/api/v1/me/learning-plans";
+    let mut body = json!({"question_type":"handwriting_zh_to_en","practice_mode":"mastery_v1","task_type":"longterm","wordlist_ids":[list],"daily_question_count":null,"schedule":null});
+    // Seed a task as it was saved when the legacy recognizer was available.
+    let old_preview = plans::preview(
+        &pool,
+        &auth,
+        serde_json::from_value::<PreviewLearningPlan>(body.clone()).unwrap(),
+    )
+    .await
+    .unwrap();
+    body["reuse_active"] = json!(true);
+    body["idempotency_key"] = json!(Uuid::now_v7());
+    body["name"] = json!("旧手写练习");
+    body["preview_fingerprint"] = json!(old_preview.preview_fingerprint);
+    let old_plan = plans::create(
+        &pool,
+        &auth,
+        serde_json::from_value::<CreateLearningPlan>(body.clone()).unwrap(),
+        false,
+    )
+    .await
+    .unwrap();
+    let opened = request_with_handwriting(
+        &state,
+        &auth,
+        "POST",
+        &format!("{path}/{}/runs", old_plan.task.id),
+        start_body(None),
+    )
+    .await;
+    assert_eq!(opened.0, 200, "{}", opened.1);
+    body.as_object_mut().unwrap().remove("question_type");
+    let unified = serde_json::from_value::<CreateLearningPlan>(body.clone()).unwrap();
+    let preview = plans::preview(&pool, &auth, unified.preview())
+        .await
+        .unwrap();
+    body["idempotency_key"] = json!(Uuid::now_v7());
+    body["preview_fingerprint"] = json!(preview.preview_fingerprint);
+    let reused =
+        request_with_learning_capabilities(&state, &auth, "POST", path, body.clone(), true).await;
+    assert_eq!(reused.0, 200, "{}", reused.1);
+    assert_eq!(reused.1["task"]["id"], json!(old_plan.task.id));
+    assert_eq!(reused.1["current_run"]["id"], opened.1["id"]);
+
+    body["idempotency_key"] = json!(Uuid::now_v7());
+    let old_client = request_with_handwriting(&state, &auth, "POST", path, body).await;
+    assert_eq!(old_client.0, 200, "{}", old_client.1);
+    assert_ne!(old_client.1["task"]["id"], json!(old_plan.task.id));
+}
+
+#[sqlx::test]
 async fn spelling_question_can_reach_recognition_without_changing_text_grading(pool: PgPool) {
     let (state, auth, list) = fixture(&pool, 1).await;
     let (plan, _) = create_plan(&state, &auth, list, None).await;
@@ -625,6 +679,20 @@ async fn handwriting_plan_keeps_text_grading_and_requires_ownership_for_recognit
         request_with_handwriting(&state, &auth, "GET", &question_path, Value::Null).await;
     assert_eq!(status, 200, "{page}");
     assert_eq!(page["items"][0]["feedback"]["submitted_answer"], "apple");
+    sqlx::query("UPDATE learning_questions SET answer_snapshot=answer_snapshot-'normalization_version' WHERE id=$1")
+        .bind(q["id"].as_str().unwrap().parse::<Uuid>().unwrap())
+        .execute(&pool)
+        .await
+        .unwrap();
+    let invalidated = request_with_handwriting(
+        &state,
+        &auth,
+        "POST",
+        &ink_path,
+        json!({"strokes":[[{"x":10,"y":10,"t":0},{"x":15,"y":25,"t":42}]]}),
+    )
+    .await;
+    assert_eq!(invalidated.0, 409, "{}", invalidated.1);
 }
 
 async fn request_with_handwriting(
@@ -634,19 +702,40 @@ async fn request_with_handwriting(
     path: &str,
     body: Value,
 ) -> (axum::http::StatusCode, Value) {
+    request_with_learning_capabilities(state, auth, method, path, body, false).await
+}
+
+async fn request_with_learning_capabilities(
+    state: &AppState,
+    auth: &AuthUser,
+    method: &str,
+    path: &str,
+    body: Value,
+    unified_spelling: bool,
+) -> (axum::http::StatusCode, Value) {
+    let legacy = "choice-v1,mastery-v1,wordlist-spelling-v1,strict-choice-v1,practice-config-v1,handwriting-v1";
+    let capabilities = if unified_spelling {
+        format!("{legacy},unified-spelling-v1")
+    } else {
+        legacy.into()
+    };
     let token = state
         .token_manager
         .generate_with_version(auth.subject, "student", 0)
         .unwrap();
     let response = tsz_rust::router(state.clone())
-        .oneshot(Request::builder()
-            .method(method)
-            .uri(path)
-            .header("Authorization", format!("Bearer {token}"))
-            .header("Content-Type", "application/json")
-            .header("X-TSZ-Learning-Capabilities", "choice-v1,mastery-v1,wordlist-spelling-v1,strict-choice-v1,practice-config-v1,handwriting-v1")
-            .body(Body::from(body.to_string())).unwrap())
-        .await.unwrap();
+        .oneshot(
+            Request::builder()
+                .method(method)
+                .uri(path)
+                .header("Authorization", format!("Bearer {token}"))
+                .header("Content-Type", "application/json")
+                .header("X-TSZ-Learning-Capabilities", capabilities)
+                .body(Body::from(body.to_string()))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
     let status = response.status();
     let bytes = response.into_body().collect().await.unwrap().to_bytes();
     (status, serde_json::from_slice(&bytes).unwrap())

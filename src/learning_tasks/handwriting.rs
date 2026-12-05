@@ -1,4 +1,4 @@
-use super::{dto::LearningRunState, question::AnswerSnapshot, repository::*};
+use super::{dto::LearningRunState, repository::*};
 use crate::{
     api::{ApiJson, ApiPath},
     auth::extract::AuthUser,
@@ -382,9 +382,10 @@ async fn authorize(
         .iter()
         .find(|q| q.id == question_id)
         .ok_or_else(unavailable)?;
-    let snapshot: AnswerSnapshot =
-        serde_json::from_value(q.answer_snapshot.clone()).map_err(AppError::internal)?;
-    if snapshot.choice.is_some() {
+    if q.answer_snapshot
+        .get("choice")
+        .is_some_and(|choice| !choice.is_null())
+    {
         return Err(unavailable());
     }
     let answered = answers(&mut tx, id).await?;
