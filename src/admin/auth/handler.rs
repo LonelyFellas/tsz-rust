@@ -285,6 +285,7 @@ pub struct AdminLoginResponse {
 /// POST /api/v1/admin/auth/login
 ///
 /// admin 登录须**三要素齐全**：手机号 + 密码 + 短信验证码（先调 `login-code` 取码）。
+/// 支持活动上报的 Admin 客户端发送 `X-Admin-Session-Activity: v1` 启用跨天空闲策略。
 /// 失败一律压成逐字节一致的 401（密码错 / 码错 / 查无此号不可区分，反枚举）；
 /// 禁用 403、锁定 423、验证码基础设施抖动 503 是仅有的可区分分支。
 #[utoipa::path(
@@ -307,6 +308,7 @@ pub struct AdminLoginResponse {
 pub async fn admin_login(
     State(state): State<AppState>,
     jar: CookieJar,
+    headers: HeaderMap,
     ApiJson(req): ApiJson<AdminLoginRequest>,
 ) -> Result<impl IntoResponse, AppError> {
     let admin = admin_svc(&state)
@@ -315,7 +317,10 @@ pub async fn admin_login(
         .map_err(map_admin_login_error)?;
 
     // 拼响应：签 access（可失败、无副作用）→ 发 refresh cookie（唯一 DB 副作用，压轴）
-    let (jar, resp) = build_admin_login_response(&state, admin, jar).await?;
+    let tracks_activity = headers
+        .get("x-admin-session-activity")
+        .is_some_and(|value| value == "v1");
+    let (jar, resp) = build_admin_login_response(&state, admin, jar, tracks_activity).await?;
 
     // 返回响应
     Ok((jar, Json(resp)))
@@ -470,11 +475,11 @@ async fn build_admin_login_response(
     state: &AppState,
     admin: Admin,
     jar: CookieJar,
+    tracks_activity: bool,
 ) -> Result<(CookieJar, AdminLoginResponse), AppError> {
     let admin_profile = build_admin_profile(&admin);
-    let session_id = Uuid::now_v7();
-    let token =
-        generate_admin_token(state, &admin, Some(session_id)).map_err(map_admin_session_error)?;
+    let session_id = tracks_activity.then(Uuid::now_v7);
+    let token = generate_admin_token(state, &admin, session_id).map_err(map_admin_session_error)?;
     let (jar, refresh_token_expires_at) =
         issue_admin_refresh_cookie(state, jar, admin.id, admin.security_version, session_id)
             .await?;
@@ -535,7 +540,7 @@ async fn issue_admin_refresh_cookie(
     jar: CookieJar,
     admin_id: Uuid,
     security_version: i64,
-    session_id: Uuid,
+    session_id: Option<Uuid>,
 ) -> Result<(CookieJar, DateTime<Utc>), AppError> {
     let refresh = admin_session_svc(state)
         .issue_for_session(&admin_id, security_version, session_id)

@@ -58,15 +58,23 @@ async fn create_admin(pool: &PgPool, phone: &str) -> uuid::Uuid {
 /// POST /api/v1/admin/auth/login，返回 (状态码, Set-Cookie, 原始 body 文本)。
 /// body 返回**原始文本**而非 JSON——逐字节一致断言必须比对原文。
 async fn admin_login(state: &AppState, body: Value) -> (StatusCode, Option<String>, String) {
+    login_with_activity_support(state, body, false).await
+}
+
+async fn login_with_activity_support(
+    state: &AppState,
+    body: Value,
+    supported: bool,
+) -> (StatusCode, Option<String>, String) {
+    let mut request = Request::builder()
+        .method("POST")
+        .uri("/api/v1/admin/auth/login")
+        .header(header::CONTENT_TYPE, "application/json");
+    if supported {
+        request = request.header("X-Admin-Session-Activity", "v1");
+    }
     let resp = tsz_rust::router(state.clone())
-        .oneshot(
-            Request::builder()
-                .method("POST")
-                .uri("/api/v1/admin/auth/login")
-                .header(header::CONTENT_TYPE, "application/json")
-                .body(Body::from(body.to_string()))
-                .unwrap(),
-        )
+        .oneshot(request.body(Body::from(body.to_string())).unwrap())
         .await
         .unwrap();
     let status = resp.status();
@@ -80,6 +88,33 @@ async fn admin_login(state: &AppState, body: Value) -> (StatusCode, Option<Strin
         set_cookie,
         String::from_utf8(bytes.to_vec()).unwrap(),
     )
+}
+
+#[sqlx::test]
+async fn login_enables_activity_tracking_for_supported_admin_clients(pool: PgPool) {
+    let (state, store) = AppState::for_test_with_otp_store(pool.clone());
+    let id = create_admin(&pool, PHONE).await;
+    for supported in [false, true] {
+        store
+            .save_code(PHONE, Purpose::AdminLogin, CODE, ttl())
+            .await
+            .unwrap();
+        let (status, cookie, _) =
+            login_with_activity_support(&state, login_body(PHONE, PASSWORD, CODE), supported).await;
+        assert_eq!(status, StatusCode::OK);
+        let cookie = cookie.unwrap();
+        let token = cookie.split(';').next().unwrap().split_once('=').unwrap().1;
+        let tracks_activity: bool = sqlx::query_scalar(
+            "SELECT session_id IS NOT NULL AND last_activity_at IS NOT NULL
+               FROM admin_refresh_tokens WHERE admin_id = $1 AND token_hash = $2",
+        )
+        .bind(id)
+        .bind(tsz_rust::platform::hash_token(token))
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+        assert_eq!(tracks_activity, supported);
+    }
 }
 
 fn login_body(phone: &str, password: &str, code: &str) -> Value {

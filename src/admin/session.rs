@@ -102,6 +102,7 @@ impl AdminRefreshTokenRepository {
         &self,
         row: NewAdminRefreshToken,
         security_version: i64,
+        session_id: Option<Uuid>,
     ) -> Result<(), AdminRefreshTokenError> {
         let mut tx = self.pool.begin().await?;
 
@@ -118,12 +119,14 @@ impl AdminRefreshTokenRepository {
         sqlx::query(
             r#"INSERT INTO admin_refresh_tokens
                   (id, admin_id, token_hash, expires_at, session_id, created_at, last_activity_at)
-               VALUES ($1, $2, $3, $4, $1, statement_timestamp(), statement_timestamp())"#,
+               VALUES ($1, $2, $3, $4, $5, statement_timestamp(),
+                       CASE WHEN $5 IS NOT NULL THEN statement_timestamp() END)"#,
         )
         .bind(row.id)
         .bind(row.admin_id)
         .bind(row.token_hash)
         .bind(row.expires_at)
+        .bind(session_id)
         .execute(&mut *tx)
         .await?;
 
@@ -374,7 +377,7 @@ impl AdminSessionService {
         admin_id: &Uuid,
         security_version: i64,
     ) -> Result<IssuedAdminRefresh, AdminSessionError> {
-        self.issue_for_session(admin_id, security_version, Uuid::now_v7())
+        self.issue_for_session(admin_id, security_version, Some(Uuid::now_v7()))
             .await
     }
 
@@ -382,7 +385,7 @@ impl AdminSessionService {
         &self,
         admin_id: &Uuid,
         security_version: i64,
-        session_id: Uuid,
+        session_id: Option<Uuid>,
     ) -> Result<IssuedAdminRefresh, AdminSessionError> {
         let plaintext = generate_token_plaintext();
         let token_hash = hash_token(&plaintext);
@@ -391,12 +394,13 @@ impl AdminSessionService {
         self.repository
             .insert_for_active_admin(
                 NewAdminRefreshToken {
-                    id: session_id,
+                    id: session_id.unwrap_or_else(Uuid::now_v7),
                     admin_id: *admin_id,
                     token_hash,
                     expires_at,
                 },
                 security_version,
+                session_id,
             )
             .await?;
         Ok(IssuedAdminRefresh {
