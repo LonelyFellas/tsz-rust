@@ -373,7 +373,9 @@ async fn authorize(
     let run = run(&mut tx, auth, id).await?;
     if !matches!(
         run.question_type.as_str(),
-        KIND | "spelling_zh_to_en" | crate::question_bank::learning::CHOICE
+        KIND | "spelling_zh_to_en"
+            | crate::question_bank::learning::CHOICE
+            | crate::question_bank::learning::CHOICE_EN_TO_ZH
     ) {
         return Err(unavailable());
     }

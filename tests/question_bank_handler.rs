@@ -3276,6 +3276,69 @@ async fn active_choice_practice_does_not_resume_an_unanswerable_legacy_batch(poo
 }
 
 #[sqlx::test]
+async fn meaning_choice_run_only_accepts_handwriting_on_its_spelling_fallback(pool: PgPool) {
+    let f = fixture(&pool).await;
+    let list = call_with_capabilities(&f, "POST", "/api/v1/me/wordlists", json!({
+        "idempotency_key":Uuid::now_v7(),"name":"英选中文和手写拼写",
+        "items":[{"entry_id":f.entries[0],"private_note":""},{"item_id":Uuid::now_v7(),"custom_word":{"word":"teach","definition":"教；教授"},"private_note":""}]
+    }), ACTIVE_CHOICE_CAPS).await;
+    assert_eq!(list.0, 200, "{}", list.1);
+    let plan = begin_configured_practice(&f, json!({"question_type":"choice_en_to_zh","choice_policy":"mixed_tiered_v1","practice_mode":"mastery_v1","task_type":"longterm","wordlist_ids":[list.1["id"]],"daily_question_count":null,"schedule":null}), ACTIVE_CHOICE_CAPS).await;
+    let run = open_configured_practice(&f, &plan).await;
+    assert_eq!(run["question_type"], "choice_en_to_zh");
+    let path = format!(
+        "/api/v1/me/learning-runs/{}/questions",
+        run["id"].as_str().unwrap()
+    );
+    let (status, page) =
+        call_with_capabilities(&f, "GET", &path, Value::Null, ACTIVE_CHOICE_CAPS).await;
+    assert_eq!(status, 200, "{page}");
+    let items = page["items"].as_array().unwrap();
+    assert_eq!(items.len(), 2);
+    let choice = &items[0];
+    let spelling = &items[1];
+    assert_eq!(choice["meaning_choice"]["spelling"], "apple");
+    assert_eq!(spelling["prompt"]["definition"], "教；教授");
+    let ink = json!({"strokes":[[{"x":10,"y":10,"t":0},{"x":15,"y":25,"t":42}]]});
+    let caps = format!("{ACTIVE_CHOICE_CAPS},handwriting-v1,unified-spelling-v1");
+    let choice_ink = format!("{path}/{}/handwriting", choice["id"].as_str().unwrap());
+    let spelling_ink = format!("{path}/{}/handwriting", spelling["id"].as_str().unwrap());
+    assert_eq!(
+        call_with_capabilities(&f, "POST", &choice_ink, ink.clone(), &caps)
+            .await
+            .0,
+        409
+    );
+    assert_eq!(
+        call_with_capabilities(&f, "POST", &spelling_ink, ink.clone(), &caps)
+            .await
+            .0,
+        409
+    );
+    let correct = choice["meaning_choice"]["options"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|option| option["definition"] == "苹果")
+        .unwrap()["option_id"]
+        .as_str()
+        .unwrap();
+    let submitted = call_with_capabilities(
+        &f,
+        "POST",
+        &learning_tasks_support::answer_path(&run),
+        learning_tasks_support::answer_body(choice, correct),
+        &caps,
+    )
+    .await;
+    assert_eq!(submitted.0, 200, "{}", submitted.1);
+    assert_eq!(submitted.1["is_correct"], true);
+    let recognized = call_with_capabilities(&f, "POST", &spelling_ink, ink, &caps).await;
+    // The isolated fixture has no recognizer: 503 demonstrates the request passed authorization.
+    assert_eq!(recognized.0, 503, "{}", recognized.1);
+}
+
+#[sqlx::test]
 async fn active_choice_practice_cannot_sign_prompt_audio_after_run_invalidation(pool: PgPool) {
     let mut f = fixture(&pool).await;
     let (_, asset) = publish_form_recording(&pool, &mut f).await;
