@@ -590,6 +590,38 @@ pub fn question_view(
         feedback,
     })
 }
+pub(crate) fn has_answerable_question(
+    questions: &[QuestionRow],
+    answers: &HashMap<Uuid, AnswerRow>,
+    access: &SourceAccess,
+) -> bool {
+    questions
+        .iter()
+        .any(|q| !answers.contains_key(&q.id) && access.can_practice(q))
+}
+
+pub(crate) fn effective_run_state(
+    row: &RunRow,
+    qs: &[QuestionRow],
+    access: &SourceAccess,
+    time: DateTime<Utc>,
+) -> LearningRunState {
+    if row.state == LearningRunState::Active {
+        if qs.iter().any(|q| !super::question::valid_question(q))
+            || ((row.cycle_id.is_none() || row.practice_mode.is_some())
+                && qs.iter().any(|q| !access.available(q)))
+        {
+            LearningRunState::Invalidated
+        } else if row.expires_at.is_some_and(|e| e <= time) {
+            LearningRunState::Expired
+        } else {
+            row.state
+        }
+    } else {
+        row.state
+    }
+}
+
 pub async fn run_view(
     tx: &mut Tx<'_>,
     row: &RunRow,
@@ -609,20 +641,7 @@ pub async fn run_view(
         .fetch_optional(&mut **tx)
         .await
         .map_err(AppError::internal)?;
-    let state = if row.state == LearningRunState::Active {
-        if qs.iter().any(|q| !super::question::valid_question(q))
-            || ((row.cycle_id.is_none() || row.practice_mode.is_some())
-                && qs.iter().any(|q| !access.available(q)))
-        {
-            LearningRunState::Invalidated
-        } else if row.expires_at.is_some_and(|e| e <= time) {
-            LearningRunState::Expired
-        } else {
-            row.state
-        }
-    } else {
-        row.state
-    };
+    let state = effective_run_state(row, qs, access, time);
     Ok(LearningRun {
         practice_mode: row.practice_mode.clone(),
         id: row.id,

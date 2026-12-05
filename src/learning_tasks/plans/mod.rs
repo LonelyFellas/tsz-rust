@@ -295,8 +295,11 @@ async fn unfinished_legacy_practice(
     let row = run(tx, auth, run_id).await?;
     let items = questions(tx, run_id).await?;
     let access = sources_for_questions(tx, auth, lists, &row, &items).await?;
-    let view = run_view(tx, &row, &items, &access).await?;
-    Ok((view.state == LearningRunState::Active).then_some(task_id))
+    if effective_run_state(&row, &items, &access, now(tx).await?) != LearningRunState::Active {
+        return Ok(None);
+    }
+    let answers = answers(tx, run_id).await?;
+    Ok(has_answerable_question(&items, &answers, &access).then_some(task_id))
 }
 
 pub async fn create(

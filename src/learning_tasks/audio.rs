@@ -119,10 +119,6 @@ async fn read_in(
         && !(run.question_type == CHOICE_EN_TO_ZH
             && run.state == LearningRunState::Active
             && task.state == LearningTaskState::Active
-            && match run.expires_at {
-                Some(expires) => expires > now(&mut tx).await?,
-                None => true,
-            }
             && q.answer_snapshot
                 .get("choice")
                 .is_some_and(serde_json::Value::is_object))
@@ -136,6 +132,11 @@ async fn read_in(
         access.can_practice(q)
     }) {
         return Err(unavailable());
+    }
+    if !answered
+        && effective_run_state(&run, &qs, &access, now(&mut tx).await?) != LearningRunState::Active
+    {
+        return Err(AppError::forbidden(ErrorCode::Forbidden, "请先完成作答"));
     }
     let (publication, form_ids): (Option<Uuid>, Vec<Uuid>) =
         sqlx::query_as("SELECT publication_id,form_ids FROM learning_questions WHERE id=$1")

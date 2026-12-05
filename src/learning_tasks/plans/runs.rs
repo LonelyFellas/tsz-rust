@@ -202,11 +202,7 @@ pub async fn start(
     let qs = questions(&mut tx, run_id).await?;
     let access = sources_for_questions(&mut tx, auth, &lists, &row, &qs).await?;
     let ans = answers(&mut tx, run_id).await?;
-    if row.state == LearningRunState::Active
-        && !qs
-            .iter()
-            .any(|q| !ans.contains_key(&q.id) && access.can_practice(q))
-    {
+    if row.state == LearningRunState::Active && !has_answerable_question(&qs, &ans, &access) {
         return Err(unavailable());
     }
     service::save_start(&mut tx, auth, id, run_id, &input, h).await?;

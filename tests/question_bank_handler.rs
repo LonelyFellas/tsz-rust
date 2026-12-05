@@ -3205,6 +3205,108 @@ async fn direct_meaning_choice_resumes_the_matching_unfinished_legacy_run(pool: 
     assert_ne!(created.1["task"]["id"], first.1["task"]["id"]);
 }
 
+async fn begin_configured_practice(f: &Fixture, mut input: Value, caps: &str) -> Value {
+    let preview = call_with_capabilities(
+        f,
+        "POST",
+        "/api/v1/me/learning-plans/preview",
+        input.clone(),
+        caps,
+    )
+    .await;
+    assert!(
+        preview.0 == 200 && preview.1["can_create"] == true,
+        "{}",
+        preview.1
+    );
+    input["reuse_active"] = json!(true);
+    input["name"] = json!("练习音频与可答性");
+    input["idempotency_key"] = json!(Uuid::now_v7());
+    input["preview_fingerprint"] = preview.1["preview_fingerprint"].clone();
+    let result = call_with_capabilities(f, "POST", "/api/v1/me/learning-plans", input, caps).await;
+    assert_eq!(result.0, 200, "{}", result.1);
+    result.1
+}
+
+const ACTIVE_CHOICE_CAPS: &str = "choice-v1,choice-en-to-zh-v1,mastery-v1,wordlist-spelling-v1,strict-choice-v1,practice-config-v1";
+
+async fn open_configured_practice(f: &Fixture, plan: &Value) -> Value {
+    let task = &plan["task"];
+    let path = format!(
+        "/api/v1/me/learning-plans/{}/runs",
+        task["id"].as_str().unwrap()
+    );
+    let run = call_with_capabilities(f, "POST", &path, json!({"idempotency_key":Uuid::now_v7(),"expected_revision":task["revision"],"after_run_id":null}), ACTIVE_CHOICE_CAPS).await;
+    assert_eq!(run.0, 200, "{}", run.1);
+    run.1
+}
+
+#[sqlx::test]
+async fn active_choice_practice_does_not_resume_an_unanswerable_legacy_batch(pool: PgPool) {
+    let f = fixture(&pool).await;
+    let mut input = json!({"question_type":"choice_zh_to_en","choice_policy":"mixed_tiered_v1","task_type":"longterm","wordlist_ids":[f.list],"daily_question_count":null,"schedule":null});
+    let old = begin_configured_practice(&f, input.clone(), ACTIVE_CHOICE_CAPS).await;
+    let run = open_configured_practice(&f, &old).await;
+    assert_eq!(run["target_count"], 1);
+    wordlists_support::next::review(&pool, f.entries[1], false).await;
+    let path = format!(
+        "/api/v1/me/learning-runs/{}/questions",
+        run["id"].as_str().unwrap()
+    );
+    let qs = call_with_capabilities(&f, "GET", &path, Value::Null, ACTIVE_CHOICE_CAPS).await;
+    assert_eq!(qs.0, 200, "{}", qs.1);
+    assert_eq!(qs.1["items"][0]["content_available"], false);
+    input["question_type"] = json!("choice_en_to_zh");
+    let next = begin_configured_practice(&f, input, ACTIVE_CHOICE_CAPS).await;
+    assert_ne!(next["task"]["id"], old["task"]["id"]);
+    assert_eq!(next["task"]["question_type"], "choice_en_to_zh");
+}
+
+#[sqlx::test]
+async fn active_choice_practice_cannot_sign_prompt_audio_after_run_invalidation(pool: PgPool) {
+    let mut f = fixture(&pool).await;
+    let (_, asset) = publish_form_recording(&pool, &mut f).await;
+    let item = Uuid::now_v7();
+    let list = call_with_capabilities(&f, "POST", "/api/v1/me/wordlists", json!({
+        "idempotency_key":Uuid::now_v7(),"name":"混合音频权限",
+        "items":[{"entry_id":f.entries[0],"private_note":""},{"item_id":item,"custom_word":{"word":"teach","definition":"教；教授"},"private_note":""}]
+    }), ACTIVE_CHOICE_CAPS).await;
+    assert_eq!(list.0, 200, "{}", list.1);
+    let plan = begin_configured_practice(&f, json!({"question_type":"choice_en_to_zh","choice_policy":"mixed_tiered_v1","practice_mode":"mastery_v1","task_type":"longterm","wordlist_ids":[list.1["id"]],"daily_question_count":null,"schedule":null}), ACTIVE_CHOICE_CAPS).await;
+    let run = open_configured_practice(&f, &plan).await;
+    let run_path = format!("/api/v1/me/learning-runs/{}", run["id"].as_str().unwrap());
+    let question_path = format!("{run_path}/questions");
+    let page =
+        call_with_capabilities(&f, "GET", &question_path, Value::Null, ACTIVE_CHOICE_CAPS).await;
+    assert_eq!(page.0, 200, "{}", page.1);
+    let item_id = page.1["items"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|q| q["meaning_choice"]["spelling"] == "apple")
+        .unwrap()["id"]
+        .as_str()
+        .unwrap();
+    let audio_path = format!("{question_path}/{item_id}/audio?accent=uk");
+    let audio =
+        call_with_capabilities(&f, "GET", &audio_path, Value::Null, ACTIVE_CHOICE_CAPS).await;
+    assert_eq!(audio.0, 200, "{}", audio.1);
+    assert_eq!(audio.1["audio"]["asset_id"], json!(asset));
+    sqlx::query("UPDATE wordlist_items SET custom_word=$2 WHERE item_id=$1")
+        .bind(item)
+        .bind(json!({"word":"teach","definition":"当老师"}))
+        .execute(&pool)
+        .await
+        .unwrap();
+    let invalidated =
+        call_with_capabilities(&f, "GET", &run_path, Value::Null, ACTIVE_CHOICE_CAPS).await;
+    assert_eq!(invalidated.0, 200, "{}", invalidated.1);
+    assert_eq!(invalidated.1["state"], "invalidated");
+    let forbidden =
+        call_with_capabilities(&f, "GET", &audio_path, Value::Null, ACTIVE_CHOICE_CAPS).await;
+    assert_eq!(forbidden.0, 403, "{}", forbidden.1);
+}
+
 #[sqlx::test]
 async fn mixed_open_fallback_records_eligible_spelling_memory_only(pool: PgPool) {
     const CAPS: &str =
