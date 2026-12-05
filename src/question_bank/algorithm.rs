@@ -139,6 +139,7 @@ impl Pool {
         target: &QuestionCandidate,
         level: &str,
         supplement: bool,
+        meaning_choice: bool,
     ) -> Result<Option<BankQuestionContent>, AppError> {
         self.supplemental_entries.clear();
         self.failure_reason = Some("insufficient_distractors");
@@ -219,7 +220,7 @@ impl Pool {
         // Explicit relations use indexed word lookup; domain pages are shared across targets.
         for key in recalls {
             let supplementary = key.domains.is_empty() && key.related.is_empty();
-            if supplementary && best_choices(&choices, target).len() == 3 {
+            if supplementary && best_choices(&choices, target, meaning_choice).len() == 3 {
                 break;
             }
             let mut start = 0;
@@ -291,6 +292,14 @@ impl Pool {
                     {
                         continue;
                     }
+                    if meaning_choice
+                        && target
+                            .other_definitions
+                            .iter()
+                            .any(|d| definitions_overlap(d, &c.definition))
+                    {
+                        continue;
+                    }
                     let candidate_key = c
                         .accepted_spellings
                         .iter()
@@ -337,7 +346,8 @@ impl Pool {
                     }
                 }
                 // A bounded window of distinct entries; continue if spelling aliases still prevent a triple.
-                if choices.len() >= 24 && best_choices(&choices, target).len() == 3 {
+                if choices.len() >= 24 && best_choices(&choices, target, meaning_choice).len() == 3
+                {
                     break;
                 }
                 start = end;
@@ -351,7 +361,7 @@ impl Pool {
             .filter(|(_, (score, _))| score.0 == 0)
             .map(|(id, _)| *id)
             .collect();
-        let mut choices = best_choices(&choices, target);
+        let mut choices = best_choices(&choices, target, meaning_choice);
         if choices.len() != 3 {
             return Ok(None);
         }
@@ -390,6 +400,7 @@ impl Pool {
 fn best_choices(
     choices: &HashMap<Uuid, (Quality, QuestionCandidate)>,
     target: &QuestionCandidate,
+    meaning_choice: bool,
 ) -> Vec<QuestionCandidate> {
     let mut ranked: Vec<_> = choices.values().collect();
     ranked.sort_by(|a, b| {
@@ -402,7 +413,7 @@ fn best_choices(
         .chain(std::iter::once(&target.spelling))
         .map(|s| key_v1(s))
         .collect();
-    let mut selected = Vec::new();
+    let mut selected: Vec<QuestionCandidate> = Vec::new();
     for (_, c) in ranked {
         let keys: HashSet<_> = c
             .accepted_spellings
@@ -410,7 +421,12 @@ fn best_choices(
             .chain(std::iter::once(&c.spelling))
             .map(|s| key_v1(s))
             .collect();
-        if !keys.is_disjoint(&used) {
+        if !keys.is_disjoint(&used)
+            || (meaning_choice
+                && selected
+                    .iter()
+                    .any(|other| definitions_overlap(&other.definition, &c.definition)))
+        {
             continue;
         }
         used.extend(keys);

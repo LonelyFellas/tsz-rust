@@ -50,6 +50,21 @@ pub fn require_strict(headers: &HeaderMap, policy: Option<&str>) -> Result<(), A
     Ok(())
 }
 pub const CHOICE: &str = "choice_zh_to_en";
+pub const CHOICE_EN_TO_ZH: &str = "choice_en_to_zh";
+pub fn is_choice(kind: Option<&str>) -> bool {
+    matches!(kind, Some(CHOICE | CHOICE_EN_TO_ZH))
+}
+pub fn meaning_choice_capable(headers: &HeaderMap) -> bool {
+    capable(headers)
+        && headers
+            .get("x-tsz-learning-capabilities")
+            .and_then(|value| value.to_str().ok())
+            .is_some_and(|value| {
+                value
+                    .split(',')
+                    .any(|token| token.trim() == "choice-en-to-zh-v1")
+            })
+}
 pub const GRADING: &str = "choice_id_v1";
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ChoiceSnapshot {
@@ -81,7 +96,7 @@ pub fn require_wordlist_capability(
     headers: &HeaderMap,
     kind: Option<&str>,
 ) -> Result<(), AppError> {
-    if kind == Some(CHOICE) && !wordlist_capable(headers) {
+    if is_choice(kind) && !wordlist_capable(headers) {
         return Err(super::conflict("此客户端不支持拼写回退，请更新后继续"));
     }
     Ok(())
@@ -94,6 +109,7 @@ pub fn require_capability(
         if ![
             "spelling_zh_to_en",
             CHOICE,
+            CHOICE_EN_TO_ZH,
             crate::learning_tasks::handwriting::KIND,
         ]
         .contains(&kind)
@@ -105,7 +121,9 @@ pub fn require_capability(
         {
             return Err(super::conflict("此客户端不支持手写拼写，请更新后继续"));
         }
-        if kind == CHOICE && !capable(headers) {
+        if (kind == CHOICE && !capable(headers))
+            || (kind == CHOICE_EN_TO_ZH && !meaning_choice_capable(headers))
+        {
             return Err(super::conflict("此客户端不支持单选题，请更新后继续"));
         }
     }
@@ -122,7 +140,8 @@ pub async fn capability_guard(
     let strict = strict_capable(request.headers());
     let configured = practice_config_capable(request.headers());
     let handwriting = crate::learning_tasks::handwriting::supported(request.headers());
-    if choice_capable && mastery_capable && spelling_capable && strict && configured && handwriting
+    let meaning_choice = meaning_choice_capable(request.headers());
+    if meaning_choice && mastery_capable && spelling_capable && strict && configured && handwriting
     {
         return Ok(run_with_vary(request, next).await);
     }
@@ -190,11 +209,12 @@ pub async fn capability_guard(
         return Err(super::conflict("此客户端不支持手写拼写，请更新后继续"));
     }
     if kind.as_ref().is_some_and(|(kind, _, mixed)| {
-        kind == CHOICE
-            && (!choice_capable
-                || ((*mixed
-                    || (request_parts.method == axum::http::Method::POST && creates_cycle))
-                    && !spelling_capable))
+        (kind == CHOICE_EN_TO_ZH && !meaning_choice)
+            || (is_choice(Some(kind))
+                && (!choice_capable
+                    || ((*mixed
+                        || (request_parts.method == axum::http::Method::POST && creates_cycle))
+                        && !spelling_capable)))
     }) {
         return Err(super::conflict("此客户端不支持当前练习题型，请更新后继续"));
     }
@@ -241,6 +261,7 @@ pub async fn build_pool(
     sources: &[LearningSource],
     settings: &LearningContext,
     strict: bool,
+    meaning_choice: bool,
 ) -> Result<CandidatePool, AppError> {
     let mut pool = crate::learning_tasks::question::build_candidates(sources, settings)?;
     let mut ids: Vec<_> = sources.iter().map(|s| s.entry_id).collect();
@@ -268,7 +289,7 @@ pub async fn build_pool(
             continue;
         };
         let Some(content) = algorithm
-            .content(tx, target, &settings.cefr_level, strict)
+            .content(tx, target, &settings.cefr_level, strict, meaning_choice)
             .await?
         else {
             pool.choice_failures.insert(
@@ -316,6 +337,7 @@ pub async fn materialize(
     units: &[&crate::learning_tasks::repository::QuestionRow],
     settings: &LearningContext,
     spelling_fallback: bool,
+    meaning_choice: bool,
 ) -> Result<(), AppError> {
     let mut has_deferred = false;
     for unit in units {
@@ -351,6 +373,7 @@ pub async fn materialize(
                 &c.content.target,
                 &settings.cefr_level,
                 c.strategy_version.is_some(),
+                meaning_choice,
             )
             .await?;
         let Some(content) = content else {

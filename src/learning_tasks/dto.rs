@@ -237,6 +237,9 @@ pub struct LearningQuestion {
     #[serde(skip_serializing_if = "Option::is_none")]
     #[schema(nullable = false)]
     pub options: Option<Vec<LearningOption>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    #[schema(nullable = false)]
+    pub meaning_choice: Option<LearningMeaningChoice>,
     pub id: Uuid,
     pub position: i32,
     pub answered: bool,
@@ -274,4 +277,18 @@ pub struct LearningAnswerReceipt {
 pub struct LearningOption {
     pub option_id: String,
     pub spelling: String,
+}
+
+#[derive(Serialize, ToSchema)]
+#[serde(deny_unknown_fields)]
+pub struct LearningMeaningChoice {
+    pub spelling: String,
+    pub options: Vec<LearningMeaningOption>,
+}
+
+#[derive(Serialize, ToSchema)]
+#[serde(deny_unknown_fields)]
+pub struct LearningMeaningOption {
+    pub option_id: String,
+    pub definition: String,
 }

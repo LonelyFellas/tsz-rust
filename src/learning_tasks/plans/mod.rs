@@ -78,7 +78,7 @@ fn validate(input: &PreviewLearningPlan) -> Result<(), AppError> {
             crate::question_bank::learning::MIXED_POLICY,
         ]
         .contains(&p)
-            || input.question_type.as_deref() != Some(crate::question_bank::learning::CHOICE)
+            || !crate::question_bank::learning::is_choice(input.question_type.as_deref())
     }) {
         return Err(invalid("严格单选策略只适用于单选任务"));
     }
@@ -98,6 +98,7 @@ fn validate(input: &PreviewLearningPlan) -> Result<(), AppError> {
         ![
             "spelling_zh_to_en",
             crate::question_bank::learning::CHOICE,
+            crate::question_bank::learning::CHOICE_EN_TO_ZH,
             super::handwriting::KIND,
         ]
         .contains(&t)
@@ -144,7 +145,7 @@ async fn preview_in(
         tx,
         auth,
         &input.wordlist_ids,
-        input.question_type.as_deref() == Some(crate::question_bank::learning::CHOICE),
+        input.question_type.as_deref(),
         input.choice_policy.as_deref(),
     )
     .await?;
@@ -263,6 +264,44 @@ async fn write_cycle(
     }
     Ok(id)
 }
+// An upgraded client may finish a matching old-direction run before starting
+// a new one. Keep the original scope hash and recheck current run access.
+async fn unfinished_legacy_practice(
+    tx: &mut Tx<'_>,
+    auth: &AuthUser,
+    lists: &[Uuid],
+    key: &[u8],
+) -> Result<Option<Uuid>, AppError> {
+    let candidate: Option<(Uuid, Uuid)> = sqlx::query_as(
+        "SELECT t.id, r.id FROM learning_tasks t
+         JOIN LATERAL (
+           SELECT id, state FROM learning_runs
+           WHERE task_id=t.id AND user_id=t.user_id AND cycle_id=(
+             SELECT id FROM learning_cycles WHERE task_id=t.id ORDER BY cycle_number DESC LIMIT 1
+           )
+           ORDER BY started_at DESC, id DESC LIMIT 1
+         ) r ON r.state='active'
+         WHERE t.user_id=$1 AND t.state='active' AND t.direct_practice_key=$2
+         FOR UPDATE OF t",
+    )
+    .bind(auth.subject)
+    .bind(key)
+    .fetch_optional(&mut **tx)
+    .await
+    .map_err(AppError::internal)?;
+    let Some((task_id, run_id)) = candidate else {
+        return Ok(None);
+    };
+    let row = run(tx, auth, run_id).await?;
+    let items = questions(tx, run_id).await?;
+    let access = sources_for_questions(tx, auth, lists, &row, &items).await?;
+    if effective_run_state(&row, &items, &access, now(tx).await?) != LearningRunState::Active {
+        return Ok(None);
+    }
+    let answers = answers(tx, run_id).await?;
+    Ok(has_answerable_question(&items, &answers, &access).then_some(task_id))
+}
+
 pub async fn create(
     pool: &PgPool,
     auth: &AuthUser,
@@ -303,7 +342,7 @@ pub async fn create(
             crate::i18n::errors::DetailTemplate::LearningPlanReasons(p.reasons),
         ));
     }
-    let direct_key = if input.reuse_active {
+    let direct_keys = if input.reuse_active {
         let mut scope: Vec<_> = candidates
             .iter()
             .cloned()
@@ -314,13 +353,28 @@ pub async fn create(
             .collect();
         // Choice availability can reorder the pool without changing its learning targets.
         scope.sort_by(|a, b| a.unit_key.cmp(&b.unit_key));
-        Some(hash(&(&input.preview(), &p.settings, &scope))?)
+        use crate::question_bank::learning::{CHOICE, CHOICE_EN_TO_ZH};
+        let mut configuration = input.preview();
+        let key = hash(&(&configuration, &p.settings, &scope))?;
+        let legacy_key = if configuration.question_type.as_deref() == Some(CHOICE_EN_TO_ZH) {
+            configuration.question_type = Some(CHOICE.into());
+            Some(hash(&(&configuration, &p.settings, &scope))?)
+        } else {
+            None
+        };
+        Some((key, legacy_key))
     } else {
         None
     };
-    if let Some(key) = &direct_key {
-        let prior: Option<Uuid> = sqlx::query_scalar("SELECT id FROM learning_tasks WHERE user_id=$1 AND state='active' AND direct_practice_key=$2 FOR UPDATE")
+    if let Some((key, legacy_key)) = &direct_keys {
+        let mut prior: Option<Uuid> = sqlx::query_scalar("SELECT id FROM learning_tasks WHERE user_id=$1 AND state='active' AND direct_practice_key=$2 FOR UPDATE")
             .bind(auth.subject).bind(key).fetch_optional(&mut *tx).await.map_err(AppError::internal)?;
+        if prior.is_none()
+            && let Some(legacy_key) = legacy_key
+        {
+            prior =
+                unfinished_legacy_practice(&mut tx, auth, &input.wordlist_ids, legacy_key).await?;
+        }
         if let Some(id) = prior {
             sqlx::query("INSERT INTO learning_plan_reuse_receipts(user_id,request_key,request_hash,task_id) VALUES($1,$2,$3,$4)")
                 .bind(auth.subject).bind(input.idempotency_key).bind(&h).bind(id).execute(&mut *tx).await.map_err(AppError::internal)?;
@@ -332,7 +386,7 @@ pub async fn create(
     let s = input.schedule.as_ref();
     sqlx::query("INSERT INTO learning_tasks(id,user_id,name,task_type,wordlist_ids,daily_question_count,ends_at,create_key,create_hash,generation_policy,start_date,end_date,question_type,choice_policy) VALUES($1,$2,$3,$4,$5,$6,$7,$8,$9,$13,$10,$11,$12,$14)")
  .bind(id).bind(auth.subject).bind(input.name.trim()).bind(input.task_type).bind(&input.wordlist_ids).bind(input.daily_question_count).bind(s.map(|s|boundary(s.end_date+Duration::days(1)))).bind(input.idempotency_key).bind(h).bind(s.map(|s|s.start_date)).bind(s.map(|s|s.end_date)).bind(input.question_type.as_deref().unwrap_or("spelling_zh_to_en")).bind(input.practice_mode.as_deref().unwrap_or("coverage_v1")).bind(input.choice_policy.as_deref()).execute(&mut *tx).await.map_err(AppError::internal)?;
-    if let Some(key) = direct_key {
+    if let Some((key, _)) = direct_keys {
         sqlx::query("UPDATE learning_tasks SET direct_practice_key=$2 WHERE id=$1")
             .bind(id)
             .bind(key)

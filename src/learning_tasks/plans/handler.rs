@@ -83,14 +83,28 @@ pub async fn list(
     headers: HeaderMap,
     ApiQuery(query): ApiQuery<LearningPageQuery>,
 ) -> Result<Json<LearningPlanPage>, AppError> {
+    use crate::question_bank::learning as choice;
+    let unsupported: Vec<_> = [
+        (choice::CHOICE, choice::capable(&headers)),
+        (
+            choice::CHOICE_EN_TO_ZH,
+            choice::meaning_choice_capable(&headers),
+        ),
+        (
+            super::super::handwriting::KIND,
+            super::super::handwriting::supported(&headers),
+        ),
+    ]
+    .into_iter()
+    .filter_map(|(kind, supported)| (!supported).then_some(kind))
+    .collect();
     let mut page = super::list(
         &state.pool,
         &auth,
         query,
-        crate::question_bank::learning::capable(&headers),
+        &unsupported,
         super::super::mastery::capable(&headers),
-        crate::question_bank::learning::practice_config_capable(&headers),
-        super::super::handwriting::supported(&headers),
+        choice::practice_config_capable(&headers),
     )
     .await?;
     page.items = page

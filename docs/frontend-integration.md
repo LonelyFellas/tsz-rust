@@ -92,6 +92,12 @@ OPENAPI_SOURCE=/absolute/path/to/backend-worktree/docs/openapi.json pnpm --filte
 
 发布顺序为后端 → Web，Admin 无功能变更。已有接口响应保持不变；旧 API 对学习路由返回 404，新 Web 明确提示尚未就绪。迁移 `20261007010000` 新增六张学习表，有学习事实时 down 拒绝执行；旧二进制的严格 SQLx 校验也会拒绝新 schema。回退时保留数据和当前后端，或另制兼容回退构建，不能直接删表换旧二进制。配套需求与隔离验收证据集中在前端 `docs/features/coins-system/learning-task-foundation-design.md` 第 10 节。
 
+### 看英文选释义
+
+在 `X-TSZ-Learning-Capabilities` 中追加 `choice-en-to-zh-v1`（保留原有单选和拼写回退能力）。仅当 `/me/learning-capabilities` 公布 `choice_en_to_zh` 时，才将该题型用于新建单选任务。旧任务、答题记录和中选英快照保留原题型；不支持新能力的客户端不会列出新任务，不能打开新题型轮次。
+
+按每道题实际返回的 `meaning_choice` 渲染英文词面和中文选项，提交所选 `option_id`；混合任务中没有该字段时按原题面处理。未答的可用英选中题可请求现有题目音频接口，`audio: null` 时仍能正常作答；旧题不提前播放答案。迁移 `20261205130000` 不改写历史记录，有新题型事实时禁止回退迁移。配套前端必须先核对 capability，再启用新题型。
+
 ## 词库 V3
 
 词条读写使用 `schema_version=3` 与原生 V3 结构；新代码不采用历史 V2 `base_form + slots` 模型或旧向导。发布、归档、恢复、回退、共享例句与节点引用约束见[词库模型](word-data-model.md)及 OpenAPI。

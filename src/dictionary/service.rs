@@ -210,6 +210,41 @@ async fn publication_audio(
     playable_audio_with_catalog(tx, audio, catalog).await
 }
 
+/// A learning question names the exact published release and word form it showed.
+/// Read only that form's retained audio, never the latest release or other forms.
+pub(crate) async fn frozen_form_audio(
+    tx: &mut Transaction<'_, Postgres>,
+    entry: Uuid,
+    publication: Uuid,
+    form: Uuid,
+) -> Result<Vec<DictionaryAudio>, AppError> {
+    let row: Option<(serde_json::Value, Vec<Uuid>)> = sqlx::query_as(
+        "SELECT p.snapshot, ARRAY(SELECT asset_id FROM lexicon_next.publication_audio_references WHERE publication_id=p.id)
+         FROM lexicon_next.publications p WHERE p.id=$1 AND p.entry_id=$2",
+    )
+    .bind(publication)
+    .bind(entry)
+    .fetch_optional(&mut **tx)
+    .await
+    .map_err(AppError::internal)?;
+    let Some((mut raw, assets)) = row else {
+        return Ok(Vec::new());
+    };
+    if let Some(draft) = raw.get_mut("draft") {
+        model::strip_legacy_creation_detection(draft);
+    }
+    let snapshot: NextPublicationSnapshot =
+        serde_json::from_value(raw).map_err(AppError::internal)?;
+    let Some(editor) = snapshot.draft.form_editor else {
+        return Ok(Vec::new());
+    };
+    let mut forms = editor.resolve().map_err(|error| error.into_app_error())?;
+    for pos in &mut forms.pos {
+        pos.forms.retain(|candidate| candidate.id == form);
+    }
+    publication_audio(tx, &forms, Vec::new(), assets, &mut None).await
+}
+
 fn dialect(locale: &str) -> Dialect {
     match locale {
         "en-GB" => Dialect::Uk,

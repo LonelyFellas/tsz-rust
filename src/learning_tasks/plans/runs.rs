@@ -169,7 +169,7 @@ pub async fn start(
         if selected.is_empty() {
             return Err(conflict("本次已无新词或到期复习，请按下次复习日期继续"));
         }
-        let choice_task = t.question_type.as_deref() == Some(choice_learning::CHOICE);
+        let choice_task = choice_learning::is_choice(t.question_type.as_deref());
         if choice_task {
             let selected_units: Vec<_> = rows
                 .iter()
@@ -184,13 +184,14 @@ pub async fn start(
                 &settings,
                 c.generation_version == WORDLIST_GENERATION_VERSION
                     && !choice_learning::is_strict(m.choice_policy.as_deref()),
+                t.question_type.as_deref() == Some(choice_learning::CHOICE_EN_TO_ZH),
             )
             .await?;
         }
         let run_id = Uuid::now_v7();
         let expires = daily.then(|| t.ends_at.map_or(window_end, |e| e.min(window_end)));
         sqlx::query("INSERT INTO learning_runs(id,task_id,user_id,task_revision,task_type,business_day,window_start,window_end,expires_at,settings_snapshot,seed,target_count,state,generation_version,grading_version,cycle_id,question_type,practice_mode) VALUES($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,'active',$13,$14,$15,$16,$17)")
-  .bind(run_id).bind(id).bind(auth.subject).bind(t.revision).bind(t.task_type).bind(daily.then_some(day)).bind(daily.then_some(window_start)).bind(daily.then_some(window_end)).bind(expires).bind(&c.settings_snapshot).bind(Uuid::now_v7()).bind(selected.len() as i32).bind(&c.generation_version).bind(if c.generation_version == WORDLIST_GENERATION_VERSION && t.question_type.as_deref()==Some(crate::question_bank::learning::CHOICE) {WORDLIST_GRADING_VERSION} else {&c.grading_version}).bind(c.id).bind(t.question_type.as_deref().unwrap_or("spelling_zh_to_en")).bind((m.generation_policy==mastery::MODE).then_some(mastery::MODE)).execute(&mut *tx).await.map_err(AppError::internal)?;
+  .bind(run_id).bind(id).bind(auth.subject).bind(t.revision).bind(t.task_type).bind(daily.then_some(day)).bind(daily.then_some(window_start)).bind(daily.then_some(window_end)).bind(expires).bind(&c.settings_snapshot).bind(Uuid::now_v7()).bind(selected.len() as i32).bind(&c.generation_version).bind(if c.generation_version == WORDLIST_GENERATION_VERSION && choice_task {WORDLIST_GRADING_VERSION} else {&c.grading_version}).bind(c.id).bind(t.question_type.as_deref().unwrap_or("spelling_zh_to_en")).bind((m.generation_policy==mastery::MODE).then_some(mastery::MODE)).execute(&mut *tx).await.map_err(AppError::internal)?;
         sqlx::query("INSERT INTO learning_questions(id,run_id,cycle_id,cycle_unit_id,position,source_wordlist_id,source_revision,source_membership_id,source_public_generation,entry_id,entry_archive_generation,publication_id,pos_id,sense_id,definition_id,form_ids,unit_key,prompt_snapshot,answer_snapshot,fingerprint,custom_item_id,practice_kind) SELECT gen_random_uuid(),$1,cycle_id,id,(row_number() OVER(ORDER BY array_position($2::uuid[],id))-1)::integer,source_wordlist_id,source_revision,source_membership_id,source_public_generation,entry_id,entry_archive_generation,publication_id,pos_id,sense_id,definition_id,form_ids,unit_key,prompt_snapshot,answer_snapshot,fingerprint,custom_item_id,CASE WHEN covered_answer_id IS NULL THEN 'new' ELSE 'review' END FROM learning_cycle_units WHERE id=ANY($2) ORDER BY position").bind(run_id).bind(&selected).execute(&mut *tx).await.map_err(AppError::internal)?;
         if choice_task && m.generation_policy == mastery::MODE {
             shuffle_review_choices(&mut tx, id, run_id).await?;
@@ -201,11 +202,7 @@ pub async fn start(
     let qs = questions(&mut tx, run_id).await?;
     let access = sources_for_questions(&mut tx, auth, &lists, &row, &qs).await?;
     let ans = answers(&mut tx, run_id).await?;
-    if row.state == LearningRunState::Active
-        && !qs
-            .iter()
-            .any(|q| !ans.contains_key(&q.id) && access.can_practice(q))
-    {
+    if row.state == LearningRunState::Active && !has_answerable_question(&qs, &ans, &access) {
         return Err(unavailable());
     }
     service::save_start(&mut tx, auth, id, run_id, &input, h).await?;

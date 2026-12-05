@@ -301,22 +301,17 @@ pub async fn detail(pool: &PgPool, auth: &AuthUser, id: Uuid) -> Result<Learning
     let cards = source_cards(&mut tx, auth, &t).await?;
     learner(&mut tx, auth).await?;
     tx.commit().await.map_err(AppError::internal)?;
-    let choice = t.question_type.as_deref() == Some(crate::question_bank::learning::CHOICE);
+    let kind = t.question_type.as_deref().unwrap_or("spelling_zh_to_en");
+    let choice = crate::question_bank::learning::is_choice(Some(kind));
     let mixed = choice
         && !crate::question_bank::learning::is_strict(m.choice_policy.as_deref())
         && (m.choice_policy.as_deref() == Some(crate::question_bank::learning::MIXED_POLICY)
             || c.as_ref()
                 .is_some_and(|c| c.generation_version == WORDLIST_GENERATION_VERSION));
     let question_types = if mixed {
-        vec!["spelling_zh_to_en".into(), "choice_zh_to_en".into()]
-    } else if choice {
-        vec!["choice_zh_to_en".into()]
+        vec!["spelling_zh_to_en".into(), kind.into()]
     } else {
-        vec![
-            t.question_type
-                .clone()
-                .unwrap_or_else(|| "spelling_zh_to_en".into()),
-        ]
+        vec![kind.into()]
     };
     Ok(LearningPlan {
         question_types: Some(question_types),
@@ -347,26 +342,24 @@ pub async fn list(
     pool: &PgPool,
     auth: &AuthUser,
     query: LearningPageQuery,
-    include_choice: bool,
+    unsupported_types: &[&str],
     include_mastery: bool,
     include_configured: bool,
-    include_handwriting: bool,
 ) -> Result<LearningPlanPage, AppError> {
     let (p, s) = page(&query)?;
     let mut tx = begin(pool, auth, &[]).await?;
     let state = query.state.unwrap_or(LearningTaskState::Active);
     let total: i64 =
-        sqlx::query_scalar("SELECT count(*) FROM learning_tasks WHERE user_id=$1 AND state=$2 AND ($3 OR question_type<>'choice_zh_to_en') AND ($4 OR generation_policy<>'mastery_v1') AND ($5 OR choice_policy IS DISTINCT FROM 'mixed_tiered_v1') AND ($6 OR question_type<>'handwriting_zh_to_en')")
+        sqlx::query_scalar("SELECT count(*) FROM learning_tasks WHERE user_id=$1 AND state=$2 AND question_type <> ALL($3::text[]) AND ($4 OR generation_policy<>'mastery_v1') AND ($5 OR choice_policy IS DISTINCT FROM 'mixed_tiered_v1')")
             .bind(auth.subject)
             .bind(state)
-            .bind(include_choice)
+            .bind(unsupported_types)
             .bind(include_mastery)
             .bind(include_configured)
-            .bind(include_handwriting)
             .fetch_one(&mut *tx)
             .await
             .map_err(AppError::internal)?;
-    let ids:Vec<Uuid>=sqlx::query_scalar("SELECT id FROM learning_tasks WHERE user_id=$1 AND state=$2 AND ($5 OR question_type<>'choice_zh_to_en') AND ($6 OR generation_policy<>'mastery_v1') AND ($7 OR choice_policy IS DISTINCT FROM 'mixed_tiered_v1') AND ($8 OR question_type<>'handwriting_zh_to_en') ORDER BY created_at DESC,id DESC LIMIT $3 OFFSET $4").bind(auth.subject).bind(state).bind(i64::from(s)).bind(i64::from(p-1)*i64::from(s)).bind(include_choice).bind(include_mastery).bind(include_configured).bind(include_handwriting).fetch_all(&mut *tx).await.map_err(AppError::internal)?;
+    let ids:Vec<Uuid>=sqlx::query_scalar("SELECT id FROM learning_tasks WHERE user_id=$1 AND state=$2 AND question_type <> ALL($5::text[]) AND ($6 OR generation_policy<>'mastery_v1') AND ($7 OR choice_policy IS DISTINCT FROM 'mixed_tiered_v1') ORDER BY created_at DESC,id DESC LIMIT $3 OFFSET $4").bind(auth.subject).bind(state).bind(i64::from(s)).bind(i64::from(p-1)*i64::from(s)).bind(unsupported_types).bind(include_mastery).bind(include_configured).fetch_all(&mut *tx).await.map_err(AppError::internal)?;
     tx.commit().await.map_err(AppError::internal)?;
     let mut items = vec![];
     for id in ids {

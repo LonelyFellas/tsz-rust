@@ -59,7 +59,7 @@ async fn receipt_view(
         is_correct: a.is_correct,
         accepted_at: a.accepted_at,
         run: run_view(&mut tx, &row, &qs, &access).await?,
-        question: question_view(q, Some(a), &access)?,
+        question: question_view(q, Some(a), &access, &row.question_type)?,
     };
     learner(&mut tx, auth).await?;
     tx.commit().await.map_err(AppError::internal)?;
@@ -133,15 +133,14 @@ pub async fn answer(
     };
     let access = sources_for_questions(&mut tx, auth, &lists, &row, &qs).await?;
     let view = run_view(&mut tx, &row, &qs, &access).await?;
+    let choice_task = crate::question_bank::learning::is_choice(Some(&row.question_type));
     if view.state != LearningRunState::Active
         || t.state != LearningTaskState::Active
         || !access.can_practice(q)
         || row.grading_version
-            != if row.generation_version == WORDLIST_GENERATION_VERSION
-                && row.question_type == crate::question_bank::learning::CHOICE
-            {
+            != if row.generation_version == WORDLIST_GENERATION_VERSION && choice_task {
                 WORDLIST_GRADING_VERSION
-            } else if row.question_type == crate::question_bank::learning::CHOICE {
+            } else if choice_task {
                 crate::question_bank::learning::GRADING
             } else {
                 GRADING_VERSION
