@@ -160,7 +160,6 @@ pub async fn candidates(
             let ids: Vec<_> = members.iter().map(|&(_, entry, _)| entry).collect();
             let mut batch = tx.begin().await.map_err(AppError::internal)?;
             let published = entries(&mut batch, &ids).await?;
-            let prior_count = candidates.len();
             let memberships: HashMap<_, _> = members
                 .into_iter()
                 .map(|(_, entry, member)| (entry, member))
@@ -177,12 +176,10 @@ pub async fn candidates(
                     }
                 }
             }
-            if resume_after.is_some() && candidates.len() > prior_count {
-                batch.commit().await.map_err(AppError::internal)?;
-            } else {
-                // A preview and a rejected batch need no dictionary locks after projection.
-                batch.rollback().await.map_err(AppError::internal)?;
-            }
+            // Drop this batch's dictionary locks before taking any later entry lock.
+            // A publisher locks its entry before shared audio that can appear in both batches.
+            // The copied snapshots refer to immutable releases and are rechecked when served.
+            batch.rollback().await.map_err(AppError::internal)?;
             if candidates.len() == MAX_QUESTIONS {
                 return Ok(candidates);
             }
