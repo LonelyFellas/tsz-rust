@@ -14,12 +14,19 @@ pub async fn capabilities(
     if super::learning::meaning_choice_capable(&headers) {
         question_types.push(super::learning::CHOICE_EN_TO_ZH.into());
     }
-    if state.handwriting.is_some() && crate::learning_tasks::handwriting::supported(&headers) {
+    let handwriting_supported =
+        state.handwriting.is_some() && crate::learning_tasks::handwriting::supported(&headers);
+    if handwriting_supported {
         question_types.push(crate::learning_tasks::handwriting::KIND.into());
     }
     Json(LearningCapabilities {
-        practice_features: super::learning::practice_config_capable(&headers)
-            .then(|| vec!["mixed_types_v1".into(), "resume_wordlist_v1".into()]),
+        practice_features: super::learning::practice_config_capable(&headers).then(|| {
+            let mut features = vec!["mixed_types_v1".into(), "resume_wordlist_v1".into()];
+            if handwriting_supported {
+                features.push("spelling_handwriting_v1".into());
+            }
+            features
+        }),
         choice_policies: super::learning::strict_capable(&headers).then(|| {
             let mut policies = vec![super::learning::STRICT_POLICY.into()];
             if super::learning::practice_config_capable(&headers) {

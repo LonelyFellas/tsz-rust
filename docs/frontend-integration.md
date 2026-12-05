@@ -320,6 +320,12 @@ Web 先读取 `/me/learning-capabilities`，旧后端返回 404 时保留拼写�
 
 回归命令为 `cargo test --locked --test question_bank_handler` 和 `cargo test --locked --lib question_bank::semantics`。50k 发布候选/1000 目标规模验证单独运行 `cargo test --locked --test question_bank_handler on_demand_scale_50k_candidates_1000_targets -- --ignored --nocapture`；本批性能结果记录在跨仓主记录，不沿用旧近拼写算法的延迟数字。
 
+### 拼写题的笔迹识别
+
+支持 `handwriting-v1` 和 `practice-config-v1` 的客户端在服务已配置时，可从 `/me/learning-capabilities` 的 `practice_features` 读取 `spelling_handwriting_v1`。未收到该标记时，普通拼写继续使用键盘。已有 `handwriting_zh_to_en` 题型及客户端兼容行为保留，新任务继续使用原有拼写或混合题型，不改历史数据。
+
+`POST /me/learning-runs/{id}/questions/{question_id}/handwriting` 复用现有请求/响应，只接受本人活动轮次内当前可答的拼写题。混合轮次以该题答题快照为准，有单选选项的题不能识别。识别只返回候选文本，判分和进度仍由原有作答端点处理。跨仓主记录见 Web 的 `docs/features/handwriting-spelling/README.md`。
+
 ### 按掌握情况安排练习（mastery-v1）
 
 新客户端在 `X-TSZ-Learning-Capabilities` 同时声明 `choice-v1,mastery-v1`。能力响应在声明 `mastery-v1` 时增加可选 `practice_modes: ["mastery_v1"]`；未声明时保持旧表示，学习响应包含该能力头的 Vary。前端仅在服务端明确支持后，给计划预览/创建发送可选 `practice_mode: "mastery_v1"`；省略继续原覆盖模式。新模式适用于拼写和单选，既有任务及历史批次保持原规则。

@@ -1,4 +1,4 @@
-use super::{dto::LearningRunState, repository::*};
+use super::{dto::LearningRunState, question::AnswerSnapshot, repository::*};
 use crate::{
     api::{ApiJson, ApiPath},
     auth::extract::AuthUser,
@@ -371,7 +371,10 @@ async fn authorize(
     let mut tx = begin(&state.pool, auth, &lists).await?;
     let task = task(&mut tx, auth, task_id).await?;
     let run = run(&mut tx, auth, id).await?;
-    if run.question_type != KIND {
+    if !matches!(
+        run.question_type.as_str(),
+        KIND | "spelling_zh_to_en" | crate::question_bank::learning::CHOICE
+    ) {
         return Err(unavailable());
     }
     let qs = questions(&mut tx, id).await?;
@@ -379,6 +382,11 @@ async fn authorize(
         .iter()
         .find(|q| q.id == question_id)
         .ok_or_else(unavailable)?;
+    let snapshot: AnswerSnapshot =
+        serde_json::from_value(q.answer_snapshot.clone()).map_err(AppError::internal)?;
+    if snapshot.choice.is_some() {
+        return Err(unavailable());
+    }
     let answered = answers(&mut tx, id).await?;
     let access = sources_for_questions(&mut tx, auth, &lists, &run, &qs).await?;
     let view = run_view(&mut tx, &run, &qs, &access).await?;

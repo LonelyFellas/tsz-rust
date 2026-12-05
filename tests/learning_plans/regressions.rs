@@ -512,6 +512,36 @@ async fn old_invalid_unanswered_content_is_hidden_without_rewriting_history(pool
 }
 
 #[sqlx::test]
+async fn spelling_question_can_reach_recognition_without_changing_text_grading(pool: PgPool) {
+    let (state, auth, list) = fixture(&pool, 1).await;
+    let (plan, _) = create_plan(&state, &auth, list, None).await;
+    let run = open(&state, &auth, &plan).await;
+    let page = questions(&state, &auth, &run).await;
+    let q = &page["items"][0];
+    let ink_path = format!(
+        "/api/v1/me/learning-runs/{}/questions/{}/handwriting",
+        run["id"].as_str().unwrap(),
+        q["id"].as_str().unwrap()
+    );
+    let ink = json!({"strokes":[[{"x":10,"y":10,"t":0},{"x":15,"y":25,"t":42}]]});
+    // Authorization passes even though the fixture deliberately has no recognizer.
+    let result = request_with_handwriting(&state, &auth, "POST", &ink_path, ink.clone()).await;
+    assert_eq!(result.0, 503, "{}", result.1);
+    let result = request(
+        &state,
+        &auth,
+        "POST",
+        &answer_path(&run),
+        answer_body(q, "apple"),
+    )
+    .await;
+    assert_eq!(result.0, 200, "{}", result.1);
+    assert_eq!(result.1["is_correct"], true);
+    let result = request_with_handwriting(&state, &auth, "POST", &ink_path, ink).await;
+    assert_eq!(result.0, 409, "{}", result.1);
+}
+
+#[sqlx::test]
 async fn handwriting_plan_keeps_text_grading_and_requires_ownership_for_recognition(pool: PgPool) {
     let (state, auth, list) = fixture(&pool, 1).await;
     let mut body = preview_body(list, None);

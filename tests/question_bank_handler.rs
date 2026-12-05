@@ -524,6 +524,19 @@ async fn configured_mixed_practice_uses_tiered_choices_and_records_actual_skills
             .find(|q| q["answered"] == false)
             .unwrap();
         let choice = question.get("options").is_some();
+        let ink = json!({"strokes":[[{"x":10,"y":10,"t":0},{"x":15,"y":25,"t":42}]]});
+        let ink_path = format!(
+            "{question_path}/{}/handwriting",
+            question["id"].as_str().unwrap()
+        );
+        let recognition = call_with_capabilities(&f, "POST", &ink_path, ink, CAPS).await;
+        // This fixture has no recognizer. Only its spelling question may reach that check.
+        assert_eq!(
+            recognition.0,
+            if choice { 409 } else { 503 },
+            "{}",
+            recognition.1
+        );
         let answer = if choice {
             assert_eq!(question["options"].as_array().unwrap().len(), 4);
             let metadata: Value = sqlx::query_scalar(
