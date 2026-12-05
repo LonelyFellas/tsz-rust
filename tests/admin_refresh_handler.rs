@@ -109,6 +109,99 @@ async fn refresh_with_mode(
 }
 
 #[sqlx::test]
+async fn overnight_activity_can_extend_only_its_own_session(pool: PgPool) {
+    let state = AppState::for_test(pool.clone());
+    let id = seed_admin(&pool).await;
+    let first_device = issue_refresh(&pool, state.admin_refresh_ttl, id).await;
+    let second_device = issue_refresh(&pool, state.admin_refresh_ttl, id).await;
+    let request_id = Uuid::parse_str("283e8512-4e3c-4c59-a02b-2f383a97e9ae").unwrap();
+    set_overnight_activity(&pool, &first_device.plaintext, 20).await;
+    set_overnight_activity(&pool, &second_device.plaintext, 61).await;
+
+    let (status, cookie, body) =
+        refresh_with_request(&state, Some(&first_device.plaintext), Some(request_id)).await;
+    assert_eq!(status, StatusCode::OK);
+    let successor = cookie
+        .as_deref()
+        .unwrap()
+        .split(';')
+        .next()
+        .unwrap()
+        .strip_prefix("admin_refresh_token=")
+        .unwrap();
+    let payload: serde_json::Value = serde_json::from_str(&body).unwrap();
+    let access = payload["access_token"].as_str().unwrap();
+    assert_eq!(
+        admin_status(&state, "POST", "/api/v1/admin/auth/activity", access).await,
+        StatusCode::NO_CONTENT
+    );
+    let latest_activity: bool = sqlx::query_scalar(
+        "SELECT last_activity_at > now() - interval '1 minute'
+           FROM admin_refresh_tokens WHERE token_hash = $1",
+    )
+    .bind(tsz_rust::platform::hash_token(&first_device.plaintext))
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    assert!(latest_activity);
+    assert_eq!(
+        refresh(&state, Some(&second_device.plaintext)).await.0,
+        StatusCode::UNAUTHORIZED
+    );
+
+    set_overnight_activity(&pool, &first_device.plaintext, 61).await;
+    assert_eq!(
+        admin_status(&state, "GET", "/api/v1/admin/profile", access).await,
+        StatusCode::UNAUTHORIZED
+    );
+    assert_eq!(
+        admin_status(&state, "POST", "/api/v1/admin/auth/activity", access).await,
+        StatusCode::UNAUTHORIZED
+    );
+    assert_eq!(
+        refresh_with_request(&state, Some(successor), Some(request_id))
+            .await
+            .0,
+        StatusCode::UNAUTHORIZED
+    );
+    assert_eq!(
+        refresh_with_request(&state, Some(&first_device.plaintext), Some(request_id))
+            .await
+            .0,
+        StatusCode::UNAUTHORIZED
+    );
+}
+
+async fn set_overnight_activity(pool: &PgPool, root_token: &str, idle_minutes: i32) {
+    sqlx::query(
+        "UPDATE admin_refresh_tokens
+            SET created_at = now() - interval '2 days',
+                last_activity_at = now() - make_interval(mins => $2)
+          WHERE token_hash = $1 AND session_id = id",
+    )
+    .bind(tsz_rust::platform::hash_token(root_token))
+    .bind(idle_minutes)
+    .execute(pool)
+    .await
+    .unwrap();
+}
+
+async fn admin_status(state: &AppState, method: &str, path: &str, access: &str) -> StatusCode {
+    tsz_rust::router(state.clone())
+        .oneshot(
+            Request::builder()
+                .method(method)
+                .uri(path)
+                .header(header::AUTHORIZATION, format!("Bearer {access}"))
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap()
+        .status()
+}
+
+#[sqlx::test]
 async fn lost_refresh_response_can_be_recovered_without_another_rotation(pool: PgPool) {
     let state = AppState::for_test(pool.clone());
     let id = seed_admin(&pool).await;

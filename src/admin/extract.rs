@@ -15,6 +15,7 @@ use crate::{
 pub struct AdminAuth {
     pub subject: Uuid,
     pub security_version: i64,
+    pub(crate) session_id: Option<Uuid>,
     /// Token role is not trusted for current authorization; database identity is reused below.
     pub role: AdminRole,
     pub(crate) active_admin: Arc<OnceCell<crate::admin::Admin>>,
@@ -57,12 +58,15 @@ impl FromRequestParts<AppState> for AdminAuth {
         // 4) role claim 认不出 = token 伪造或版本漂移，同样 fail-closed 成 401。
         let role = AdminRole::parse(claims.role.as_str()).ok_or_else(invalid_token)?;
 
-        let current_version =
-            sqlx::query_scalar::<_, i64>("SELECT security_version FROM admins WHERE id = $1")
-                .bind(claims.subject)
-                .fetch_optional(&state.pool)
-                .await
-                .map_err(AppError::internal)?;
+        let current_version = sqlx::query_scalar::<_, i64>(
+            "SELECT security_version FROM admins WHERE id = $1
+             AND admin_session_is_active($2, id, statement_timestamp())",
+        )
+        .bind(claims.subject)
+        .bind(claims.session_id)
+        .fetch_optional(&state.pool)
+        .await
+        .map_err(AppError::internal)?;
         if current_version != Some(claims.security_version) {
             return Err(invalid_token());
         }
@@ -70,6 +74,7 @@ impl FromRequestParts<AppState> for AdminAuth {
         let auth = AdminAuth {
             subject: claims.subject,
             security_version: claims.security_version,
+            session_id: claims.session_id,
             role,
             active_admin: Arc::new(OnceCell::new()),
             authorization: Arc::new(OnceCell::new()),

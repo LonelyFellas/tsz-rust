@@ -56,6 +56,42 @@ fn service(pool: PgPool, ttl: Duration) -> AdminSessionService {
     AdminSessionService::new(AdminRefreshTokenRepository::new(pool), ttl)
 }
 
+#[sqlx::test]
+async fn overnight_idle_policy_uses_singapore_day_and_exact_idle_boundary(pool: PgPool) {
+    let cases = [
+        (
+            "2026-12-04 16:00Z",
+            "2026-12-04 16:00Z",
+            "2026-12-05 12:00Z",
+            true,
+        ),
+        (
+            "2026-12-04 15:00Z",
+            "2026-12-04 15:50Z",
+            "2026-12-04 16:49Z",
+            true,
+        ),
+        (
+            "2026-12-04 15:00Z",
+            "2026-12-04 15:50Z",
+            "2026-12-04 16:50Z",
+            false,
+        ),
+    ];
+    for (login, activity, now, expected) in cases {
+        let allowed: bool = sqlx::query_scalar(
+            "SELECT admin_session_within_activity_window($1::text::timestamptz, $2::text::timestamptz, $3::text::timestamptz)"
+        )
+        .bind(login)
+        .bind(activity)
+        .bind(now)
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+        assert_eq!(allowed, expected, "{login} / {activity} / {now}");
+    }
+}
+
 // ————————————————————— issue —————————————————————
 
 /// issue 后：存的是哈希非明文、expires_at ≈ now + ttl、返回明文给调用方。

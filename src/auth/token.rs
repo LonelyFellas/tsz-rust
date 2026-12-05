@@ -14,6 +14,7 @@ pub struct Claims {
     pub realm: Realm,
     pub role: String,
     pub security_version: i64,
+    pub(crate) session_id: Option<Uuid>,
 }
 
 #[derive(Copy, Clone)]
@@ -59,6 +60,8 @@ struct TokenPayload {
     exp: i64,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     security_version: Option<i64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    session_id: Option<Uuid>,
 }
 
 impl TokenManager {
@@ -83,6 +86,16 @@ impl TokenManager {
         role: &str,
         security_version: i64,
     ) -> Result<String, TokenError> {
+        self.generate_for_session(subject, role, security_version, None)
+    }
+
+    pub(crate) fn generate_for_session(
+        &self,
+        subject: Uuid,
+        role: &str,
+        security_version: i64,
+        session_id: Option<Uuid>,
+    ) -> Result<String, TokenError> {
         let now = chrono::Utc::now();
         let payload = TokenPayload {
             sub: subject,
@@ -91,6 +104,7 @@ impl TokenManager {
             iat: now.timestamp(),
             exp: now.timestamp() + self.ttl.num_seconds(),
             security_version: Some(security_version),
+            session_id,
         };
 
         encode(&Header::new(Algorithm::HS256), &payload, &self.encoding_key)
@@ -109,6 +123,7 @@ impl TokenManager {
             realm: self.realm,
             role: data.claims.role,
             security_version: data.claims.security_version.unwrap_or(0),
+            session_id: data.claims.session_id,
         })
     }
 
@@ -147,6 +162,7 @@ mod tests {
                 iat: 1_700_000_000,
                 exp: 4_102_444_800,
                 security_version: Some(7),
+                session_id: None,
             };
             let token = format!(
                 "{}.{}.{signature}",
@@ -202,6 +218,7 @@ mod tests {
                 iat: chrono::Utc::now().timestamp(),
                 exp: (chrono::Utc::now() + Duration::minutes(5)).timestamp(),
                 security_version: None,
+                session_id: None,
             };
             for algorithm in [Algorithm::HS384, Algorithm::HS512] {
                 let token =

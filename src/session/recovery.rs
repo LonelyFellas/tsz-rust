@@ -96,6 +96,22 @@ pub async fn rotate(
     if revoked || expires_at <= now {
         return Ok(Recovery::Invalid);
     }
+    let admin_session = if matches!(realm, Realm::Admin) {
+        let session = sqlx::query_scalar::<_, Option<Uuid>>(
+            "SELECT session_id FROM admin_refresh_tokens
+             WHERE token_hash = $1 AND admin_session_is_active(session_id, admin_id, $2)",
+        )
+        .bind(&token_hash)
+        .bind(now)
+        .fetch_optional(&mut *tx)
+        .await?;
+        let Some(session) = session else {
+            return Ok(Recovery::Invalid);
+        };
+        session
+    } else {
+        None
+    };
 
     let ready = |plaintext, expires_at| Recovery::Ready {
         owner,
@@ -133,15 +149,33 @@ pub async fn rotate(
     sqlx::query(AssertSqlSafe(format!(
         "UPDATE {table} SET rotated_at=clock_timestamp(), rotation_request_hash=$2, replacement_token_hash=$3 WHERE token_hash=$1"
     ))).bind(&token_hash).bind(request_hash).bind(&new_hash).execute(&mut *tx).await?;
-    sqlx::query(AssertSqlSafe(format!(
-        "INSERT INTO {table} (id, {owner_column}, token_hash, expires_at) VALUES ($1,$2,$3,$4)"
-    )))
-    .bind(Uuid::now_v7())
-    .bind(owner)
-    .bind(new_hash)
-    .bind(expiry)
-    .execute(&mut *tx)
-    .await?;
+    let successor = Uuid::now_v7();
+    match realm {
+        Realm::Admin => {
+            sqlx::query(
+                "INSERT INTO admin_refresh_tokens (id, admin_id, token_hash, expires_at, session_id)
+                 VALUES ($1, $2, $3, $4, $5)",
+            )
+            .bind(successor)
+            .bind(owner)
+            .bind(new_hash)
+            .bind(expiry)
+            .bind(admin_session)
+            .execute(&mut *tx)
+            .await?;
+        }
+        Realm::Web => {
+            sqlx::query(
+                "INSERT INTO refresh_tokens (id, user_id, token_hash, expires_at) VALUES ($1, $2, $3, $4)",
+            )
+            .bind(successor)
+            .bind(owner)
+            .bind(new_hash)
+            .bind(expiry)
+            .execute(&mut *tx)
+            .await?;
+        }
+    }
     tx.commit().await?;
     Ok(ready(new_plaintext, expiry))
 }

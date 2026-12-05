@@ -102,6 +102,7 @@ impl AdminRefreshTokenRepository {
         &self,
         row: NewAdminRefreshToken,
         security_version: i64,
+        session_id: Option<Uuid>,
     ) -> Result<(), AdminRefreshTokenError> {
         let mut tx = self.pool.begin().await?;
 
@@ -115,14 +116,17 @@ impl AdminRefreshTokenRepository {
             return Err(AdminRefreshTokenError::AuthenticationChanged);
         }
 
-        sqlx::query!(
-            r#"INSERT INTO admin_refresh_tokens (id, admin_id, token_hash, expires_at)
-               VALUES ($1, $2, $3, $4)"#,
-            row.id,
-            row.admin_id,
-            row.token_hash,
-            row.expires_at
+        sqlx::query(
+            r#"INSERT INTO admin_refresh_tokens
+                  (id, admin_id, token_hash, expires_at, session_id, created_at, last_activity_at)
+               VALUES ($1, $2, $3, $4, $5, statement_timestamp(),
+                       CASE WHEN $5 IS NOT NULL THEN statement_timestamp() END)"#,
         )
+        .bind(row.id)
+        .bind(row.admin_id)
+        .bind(row.token_hash)
+        .bind(row.expires_at)
+        .bind(session_id)
         .execute(&mut *tx)
         .await?;
 
@@ -162,38 +166,76 @@ impl AdminRefreshTokenRepository {
         let mut tx = self.pool.begin().await?;
         sqlx::query("SELECT a.id FROM admins a JOIN admin_refresh_tokens r ON r.admin_id = a.id WHERE r.token_hash = $1 FOR UPDATE OF a")
             .bind(old_hash).fetch_optional(&mut *tx).await?;
-        let row = sqlx::query!(
+        let row = sqlx::query_as::<_, (Uuid, DateTime<Utc>)>(
             r#"
             WITH consumed AS (
                 UPDATE admin_refresh_tokens SET rotated_at = NOW()
-                WHERE token_hash = $1 AND rotated_at IS NULL AND revoked_at IS NULL AND expires_at > NOW()
-                RETURNING admin_id, expires_at
+                WHERE token_hash = $1 AND rotated_at IS NULL AND revoked_at IS NULL
+                  AND expires_at > statement_timestamp()
+                  AND admin_session_is_active(session_id, admin_id, statement_timestamp())
+                RETURNING admin_id, expires_at, session_id
             )
-            INSERT INTO admin_refresh_tokens (id, admin_id, token_hash, expires_at)
-            SELECT $3::uuid, admin_id, $2::text, expires_at FROM consumed
-            RETURNING admin_id AS "admin_id!", expires_at AS "expires_at!"
+            INSERT INTO admin_refresh_tokens (id, admin_id, token_hash, expires_at, session_id)
+            SELECT $3::uuid, admin_id, $2::text, expires_at, session_id FROM consumed
+            RETURNING admin_id, expires_at
             "#,
-            old_hash,
-            new_hash,
-            new_id
         )
+        .bind(old_hash)
+        .bind(new_hash)
+        .bind(new_id)
         .fetch_optional(&mut *tx)
         .await?;
 
         tx.commit().await?;
-        Ok(row.map(|r| (r.admin_id, r.expires_at)))
+        Ok(row)
+    }
+
+    async fn session_for_refresh(
+        &self,
+        token_hash: &str,
+    ) -> Result<Option<(Uuid, Option<Uuid>)>, AdminRefreshTokenError> {
+        Ok(sqlx::query_as(
+            "SELECT admin_id, session_id FROM admin_refresh_tokens
+             WHERE token_hash = $1 AND revoked_at IS NULL
+               AND admin_session_is_active(session_id, admin_id, statement_timestamp())",
+        )
+        .bind(token_hash)
+        .fetch_optional(&self.pool)
+        .await?)
+    }
+
+    pub(crate) async fn record_activity(
+        &self,
+        admin_id: Uuid,
+        session_id: Uuid,
+    ) -> Result<bool, AdminRefreshTokenError> {
+        let result = sqlx::query(
+            "UPDATE admin_refresh_tokens
+             SET last_activity_at = GREATEST(last_activity_at, statement_timestamp())
+             WHERE id = $1 AND session_id = $1 AND admin_id = $2
+               AND revoked_at IS NULL AND expires_at > statement_timestamp()
+               AND admin_session_within_activity_window(created_at, last_activity_at, statement_timestamp())",
+        )
+        .bind(session_id)
+        .bind(admin_id)
+        .execute(&self.pool)
+        .await?;
+        Ok(result.rows_affected() == 1)
     }
 
     /// logout 用：按哈希吊销，幂等（AND revoked_at IS NULL 守卫，不刷新原吊销时刻），
     /// 返回影响行数。
     pub async fn revoke_by_hash(&self, token_hash: &str) -> Result<u64, AdminRefreshTokenError> {
-        let row = sqlx::query!(
+        let row = sqlx::query(
             r#"
-            UPDATE admin_refresh_tokens SET revoked_at = NOW()
-            WHERE token_hash = $1 AND revoked_at IS NULL
+            UPDATE admin_refresh_tokens AS token SET revoked_at = NOW()
+            FROM admin_refresh_tokens AS presented
+            WHERE presented.token_hash = $1 AND token.revoked_at IS NULL
+              AND token.admin_id = presented.admin_id
+              AND (token.id = presented.id OR token.id = presented.session_id)
             "#,
-            token_hash
         )
+        .bind(token_hash)
         .execute(&self.pool)
         .await?;
         Ok(row.rows_affected())
@@ -335,6 +377,16 @@ impl AdminSessionService {
         admin_id: &Uuid,
         security_version: i64,
     ) -> Result<IssuedAdminRefresh, AdminSessionError> {
+        self.issue_for_session(admin_id, security_version, Some(Uuid::now_v7()))
+            .await
+    }
+
+    pub(crate) async fn issue_for_session(
+        &self,
+        admin_id: &Uuid,
+        security_version: i64,
+        session_id: Option<Uuid>,
+    ) -> Result<IssuedAdminRefresh, AdminSessionError> {
         let plaintext = generate_token_plaintext();
         let token_hash = hash_token(&plaintext);
         let expires_at = Utc::now() + self.refresh_ttl;
@@ -342,12 +394,13 @@ impl AdminSessionService {
         self.repository
             .insert_for_active_admin(
                 NewAdminRefreshToken {
-                    id: Uuid::now_v7(),
+                    id: session_id.unwrap_or_else(Uuid::now_v7),
                     admin_id: *admin_id,
                     token_hash,
                     expires_at,
                 },
                 security_version,
+                session_id,
             )
             .await?;
         Ok(IssuedAdminRefresh {
@@ -386,6 +439,11 @@ impl AdminSessionService {
         if let Some(token) = self.repository.find_by_hash(&token_hash).await?
             && let Some(rotated_at) = token.rotated_at
             && token.revoked_at.is_none()
+            && self
+                .repository
+                .session_for_refresh(&token_hash)
+                .await?
+                .is_some()
         {
             if Utc::now() - rotated_at < REPLAY_GRACE {
                 // 窗口内：可能是丢包重试——不连坐、不发新枚，对外仍是同一个 401
@@ -434,6 +492,16 @@ impl AdminSessionService {
             .await?
             .filter(|t| t.revoked_at.is_none())
             .map(|t| t.admin_id))
+    }
+
+    pub(crate) async fn peek_session(
+        &self,
+        plaintext: &str,
+    ) -> Result<Option<(Uuid, Option<Uuid>)>, AdminSessionError> {
+        Ok(self
+            .repository
+            .session_for_refresh(&hash_token(plaintext))
+            .await?)
     }
 }
 
