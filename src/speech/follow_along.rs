@@ -27,6 +27,8 @@ const AUDIO_CONTENT_TYPE: &str = "audio/wav; codecs=audio/pcm; samplerate=16000"
 const SUBSCRIPTION_KEY: &str = "ocp-apim-subscription-key";
 const ASSESSMENT_HEADER: &str = "pronunciation-assessment";
 const MAX_AZURE_RESPONSE_BYTES: usize = 256 * 1024;
+// Ignore only extreme ASR uncertainty. This is neither a grade nor a fallback trigger.
+const MIN_WORD_RECOGNITION_CONFIDENCE: f64 = 0.10;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum AssessmentOutcome {
@@ -336,7 +338,8 @@ fn decide(word: &str, plain: &AzureResult, scored: &AzureResult) -> AssessmentOu
     let target = normalize_word(word);
     let plain_confidence = plain.nbest.first().and_then(|best| best.confidence);
     if target.is_empty()
-        || !plain_confidence.is_some_and(|confidence| confidence > 0.0 && confidence <= 1.0)
+        || !plain_confidence
+            .is_some_and(|confidence| (MIN_WORD_RECOGNITION_CONFIDENCE..=1.0).contains(&confidence))
         || plain.recognized_word().as_deref() != Some(target.as_str())
         || scored.recognized_word().as_deref() != Some(target.as_str())
     {
@@ -473,6 +476,21 @@ mod tests {
             outcome(plain_result("「Centre.」"), scored),
             AssessmentOutcome::Confirmed,
         );
+    }
+
+    #[test]
+    fn very_weak_transcription_is_unconfirmed_even_if_reference_agrees() {
+        let mut plain = plain_result("center");
+        let scored = scored_result(json!([{
+            "Word": "center", "AccuracyScore": 98, "ErrorType": "None"
+        }]));
+        plain["NBest"][0]["Confidence"] = json!(0.06);
+        assert_eq!(
+            outcome(plain.clone(), scored.clone()),
+            AssessmentOutcome::Uncertain
+        );
+        plain["NBest"][0]["Confidence"] = json!(0.18);
+        assert_eq!(outcome(plain, scored), AssessmentOutcome::Confirmed);
     }
 
     #[test]

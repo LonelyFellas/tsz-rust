@@ -1,17 +1,22 @@
 use super::dto::{FollowAlongLocale, FollowAlongMeaning, FollowAlongQuestion};
 use crate::{
-    dictionary::{dto::DictionaryEntry, service::frozen_form_audio},
+    dictionary::{
+        dto::{DictionaryAudio, DictionaryEntry},
+        service::{entries, frozen_form_audio},
+    },
     error::AppError,
     learning_tasks::repository::Tx,
     lexicon::dto::{Dialect, WordEntryKindV3},
+    speech::locale::AccentGroup,
     wordlists::service::VISIBLE_OWNER,
 };
 use serde::{Deserialize, Serialize};
-use sqlx::types::Json;
+use sqlx::{Acquire, types::Json};
 use std::collections::HashMap;
 use uuid::Uuid;
 
-pub const MAX_QUESTIONS: usize = 10;
+const MAX_QUESTIONS: usize = 10;
+const CANDIDATE_BATCH_SIZE: i64 = 16;
 
 #[derive(Deserialize, Serialize)]
 pub struct Snapshot {
@@ -65,17 +70,19 @@ impl Question {
 }
 
 /// Owners can use private lists. Other learners can use the current public generation.
-/// Account locks are already held by learning_tasks::repository::begin.
+/// Writers hold account locks before taking the wordlist lock.
 pub async fn list_generation(
     tx: &mut Tx<'_>,
     user: Uuid,
     list: Uuid,
+    lock: bool,
 ) -> Result<Option<Option<i64>>, AppError> {
+    let lock_clause = if lock { "FOR SHARE OF w" } else { "" };
     sqlx::query_scalar(sqlx::AssertSqlSafe(format!(
         "SELECT CASE WHEN w.owner_user_id=$2 THEN NULL ELSE w.learning_public_generation END
          FROM wordlists w LEFT JOIN users u ON u.id=w.owner_user_id
          WHERE w.id=$1 AND w.deleted_at IS NULL AND (w.owner_user_id=$2 OR w.state='published')
-           AND {VISIBLE_OWNER} FOR SHARE OF w"
+           AND {VISIBLE_OWNER} {lock_clause}"
     )))
     .bind(list)
     .bind(user)
@@ -84,36 +91,112 @@ pub async fn list_generation(
     .map_err(AppError::internal)
 }
 
+/// Continue after the most recent completed run's last handled membership. UUIDv7 run
+/// IDs are allocated under the learner account lock in the order rounds are created.
+pub async fn resume_position(
+    tx: &mut Tx<'_>,
+    user: Uuid,
+    list: Uuid,
+    generation: Option<i64>,
+) -> Result<i32, AppError> {
+    let position = sqlx::query_scalar(
+        "SELECT i.position FROM (
+            SELECT id,public_generation FROM follow_along_runs
+            WHERE user_id=$1 AND wordlist_id=$2 AND completed ORDER BY id DESC LIMIT 1
+         ) r JOIN LATERAL (
+            SELECT entry_id,membership_id FROM follow_along_questions
+            WHERE run_id=r.id AND disposition IS NOT NULL ORDER BY position DESC LIMIT 1
+         ) q ON true
+         JOIN wordlist_items i ON i.wordlist_id=$2 AND i.entry_id=q.entry_id AND i.learning_membership_id=q.membership_id
+         WHERE r.public_generation IS NOT DISTINCT FROM $3",
+    )
+    .bind(user)
+    .bind(list)
+    .bind(generation)
+    .fetch_optional(&mut **tx)
+    .await
+    .map_err(AppError::internal)?;
+    Ok(position.unwrap_or(-1))
+}
+
 pub async fn candidates(
     tx: &mut Tx<'_>,
     list: Uuid,
     locale: FollowAlongLocale,
+    resume_after: Option<i32>,
 ) -> Result<Vec<Question>, AppError> {
-    let members: Vec<(Uuid, Uuid)> = sqlx::query_as(
-        "SELECT i.entry_id,i.learning_membership_id FROM wordlist_items i
-         JOIN lexicon_next.entries e ON e.id=i.entry_id
-         WHERE i.wordlist_id=$1 AND e.kind='word' AND e.status='published' AND e.target_language='en'
-         ORDER BY i.position",
-    )
-    .bind(list)
-    .fetch_all(&mut **tx)
-    .await
-    .map_err(AppError::internal)?;
-    let ids: Vec<_> = members.iter().map(|&(entry, _)| entry).collect();
-    let published = crate::dictionary::service::entries(tx, &ids).await?;
-    let memberships: HashMap<_, _> = members.into_iter().collect();
-    Ok(published
-        .into_iter()
-        .filter_map(|entry| {
-            let membership = memberships.get(&entry.content.entry_id)?;
-            snapshot(entry, *membership, locale)
-        })
-        .enumerate()
-        .map(|(position, mut q)| {
-            q.position = position as i32 + 1;
-            q
-        })
-        .collect())
+    let mut candidates = Vec::with_capacity(MAX_QUESTIONS);
+    let anchor = resume_after.unwrap_or(-1);
+    for (mut after, through) in [(anchor, i32::MAX), (-1, anchor)] {
+        while after < through {
+            // The current publication must retain a playable asset in the requested locale. The
+            // dictionary projection confirms its form, accent and active voice policy.
+            let members: Vec<(i32, Uuid, Uuid)> = sqlx::query_as(
+                "SELECT i.position,i.entry_id,i.learning_membership_id FROM wordlist_items i
+                 JOIN lexicon_next.dictionary_publications p ON p.entry_id=i.entry_id
+                 WHERE i.wordlist_id=$1 AND i.position>$2 AND i.position<=$3 AND p.kind='word'
+                   AND EXISTS (
+                       SELECT 1 FROM lexicon_next.publication_audio_references r
+                       JOIN lexicon.audio_assets a ON a.id=r.asset_id
+                       LEFT JOIN lexicon.audio_generations g ON g.asset_id=a.id
+                       WHERE r.publication_id=p.publication_id
+                         AND a.locale=$4 AND a.reclamation_started_at IS NULL
+                         AND (g.asset_id IS NULL OR g.state='ready')
+                   )
+                 ORDER BY i.position LIMIT $5",
+            )
+            .bind(list)
+            .bind(after)
+            .bind(through)
+            .bind(locale.as_str())
+            .bind(CANDIDATE_BATCH_SIZE)
+            .fetch_all(&mut **tx)
+            .await
+            .map_err(AppError::internal)?;
+            let Some((last_position, _, _)) = members.last() else {
+                break;
+            };
+            after = *last_position;
+            let ids: Vec<_> = members.iter().map(|&(_, entry, _)| entry).collect();
+            let mut batch = tx.begin().await.map_err(AppError::internal)?;
+            let published = entries(&mut batch, &ids).await?;
+            let prior_count = candidates.len();
+            let memberships: HashMap<_, _> = members
+                .into_iter()
+                .map(|(_, entry, member)| (entry, member))
+                .collect();
+            for entry in published {
+                let Some(&membership) = memberships.get(&entry.content.entry_id) else {
+                    continue;
+                };
+                if let Some(mut question) = snapshot(entry, membership, locale) {
+                    question.position = candidates.len() as i32 + 1;
+                    candidates.push(question);
+                    if candidates.len() == MAX_QUESTIONS {
+                        break;
+                    }
+                }
+            }
+            if resume_after.is_some() && candidates.len() > prior_count {
+                batch.commit().await.map_err(AppError::internal)?;
+            } else {
+                // A preview and a rejected batch need no dictionary locks after projection.
+                batch.rollback().await.map_err(AppError::internal)?;
+            }
+            if candidates.len() == MAX_QUESTIONS {
+                return Ok(candidates);
+            }
+        }
+    }
+    Ok(candidates)
+}
+
+fn matches_locale(audio: &DictionaryAudio, locale: FollowAlongLocale) -> bool {
+    let accent = match locale {
+        FollowAlongLocale::EnGb => AccentGroup::Uk,
+        FollowAlongLocale::EnUs => AccentGroup::Us,
+    };
+    audio.locale == locale.as_str() && audio.accent_group == accent
 }
 
 fn snapshot(
@@ -142,34 +225,22 @@ fn snapshot(
             else {
                 continue;
             };
-            let pronunciation = variant.pronunciations.iter().find_map(|pronunciation| {
-                entry
-                    .audio
-                    .iter()
-                    .find(|audio| {
-                        audio.target_id == pronunciation.id && audio.locale == locale.as_str()
-                    })
-                    .map(|audio| (pronunciation, audio))
-            });
-            let (ipa, asset_id) = match pronunciation {
-                Some((pronunciation, audio)) => {
-                    (Some(pronunciation.dict_phonetic.clone()), audio.asset_id)
-                }
-                None => {
-                    let Some(audio) = entry.audio.iter().find(|audio| {
-                        audio.target_id == variant.id && audio.locale == locale.as_str()
-                    }) else {
-                        continue;
-                    };
-                    (
-                        variant
+            let Some(audio) = entry.audio.iter().find(|audio| {
+                matches_locale(audio, locale)
+                    && (audio.target_id == variant.id
+                        || variant
                             .pronunciations
-                            .first()
-                            .map(|row| row.dict_phonetic.clone()),
-                        audio.asset_id,
-                    )
-                }
+                            .iter()
+                            .any(|row| row.id == audio.target_id))
+            }) else {
+                continue;
             };
+            let ipa = variant
+                .pronunciations
+                .iter()
+                .find(|row| row.id == audio.target_id)
+                .or_else(|| variant.pronunciations.first())
+                .map(|row| row.dict_phonetic.clone());
             if variant.spelling.trim().is_empty() {
                 continue;
             }
@@ -198,7 +269,7 @@ fn snapshot(
                 membership_id,
                 publication_id: entry.content.publication_id,
                 form_id: form.id,
-                asset_id,
+                asset_id: audio.asset_id,
                 snapshot: Json(Snapshot {
                     word: variant.spelling.clone(),
                     part_of_speech: pos.label.clone().or_else(|| Some(pos.pos.clone())),
@@ -241,7 +312,7 @@ pub async fn audio_key(
     generation: Option<i64>,
     q: &Question,
 ) -> Result<Option<String>, AppError> {
-    if list_generation(tx, user, wordlist).await? != Some(generation) {
+    if list_generation(tx, user, wordlist, true).await? != Some(generation) {
         return Ok(None);
     }
     let public_entry =
@@ -268,7 +339,7 @@ pub async fn audio_key(
         || !frozen_form_audio(tx, q.entry_id, q.publication_id, q.form_id)
             .await?
             .iter()
-            .any(|a| a.asset_id == q.asset_id && a.locale == q.snapshot.locale.as_str())
+            .any(|a| a.asset_id == q.asset_id && matches_locale(a, q.snapshot.locale))
     {
         return Ok(None);
     }

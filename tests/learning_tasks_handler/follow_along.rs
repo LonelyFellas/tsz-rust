@@ -4,7 +4,19 @@ use super::*;
 async fn disabled_practice_is_reported_only_for_an_accessible_wordlist(pool: PgPool) {
     let (state, owner, list) = setup(&pool).await;
     let path = format!("/api/v1/me/wordlists/{list}/follow-along");
-    let (status, body) = call(&state, &owner, "GET", &path, Value::Null).await;
+    let mut holding = pool.begin().await.unwrap();
+    sqlx::query("SELECT id FROM users WHERE id=$1 FOR UPDATE")
+        .bind(owner.subject)
+        .execute(&mut *holding)
+        .await
+        .unwrap();
+    let (status, body) = tokio::time::timeout(
+        std::time::Duration::from_secs(3),
+        call(&state, &owner, "GET", &path, Value::Null),
+    )
+    .await
+    .expect("preview should not wait for the wordlist owner lock");
+    holding.rollback().await.unwrap();
     assert_eq!(status, 200, "{body}");
     assert_eq!(body, json!({"available":false,"eligible_count":0}));
 
@@ -156,6 +168,12 @@ async fn only_current_uncanceled_assessments_can_advance_once(pool: PgPool) {
         .execute(&pool)
         .await
         .unwrap();
+    let preview = call(&state, &learner, "GET", &list_path, Value::Null).await;
+    assert_eq!(preview.0, 200, "{}", preview.1);
+    assert_eq!(
+        preview.1["eligible_count"], 2,
+        "preview describes the active snapshot"
+    );
     let redacted = call(&state, &learner, "GET", &path, Value::Null).await;
     let next = &redacted.1["current_question"];
     assert_eq!(
@@ -372,4 +390,109 @@ async fn put_wav(
     let status = response.status();
     let bytes = response.into_body().collect().await.unwrap().to_bytes();
     (status, serde_json::from_slice(&bytes).unwrap())
+}
+
+#[sqlx::test]
+async fn next_practice_reaches_words_past_the_first_ten(pool: PgPool) {
+    let (state, learner, list, _, _) = equipped(&pool).await;
+    let store = state
+        .object_storage
+        .get(&StorageSpace::parse("audio").unwrap())
+        .unwrap();
+    sqlx::query("UPDATE wordlist_items SET position=position+20 WHERE wordlist_id=$1")
+        .bind(list)
+        .execute(&pool)
+        .await
+        .unwrap();
+    for (position, word) in [
+        "acorn", "beech", "birch", "cedar", "cherry", "cypress", "elm", "fir", "hazel", "holly",
+        "juniper", "larch", "laurel", "maple", "oak", "pine", "poplar", "spruce", "willow", "yew",
+        "alder", "aspen", "hemlock", "mimosa", "sequoia", "tamarack",
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let entry = wordlists_support::next::entry(&pool, word).await;
+        if position < 16 {
+            // The coarse SQL filter sees a retained British recording, but it is
+            // attached to the US form and cannot supply this British reading.
+            with_demo(&pool, &*store, entry, "en-GB", "us").await;
+        } else if position == 16 {
+            with_demo(&pool, &*store, entry, "en-US", "us").await;
+        } else {
+            with_demo(&pool, &*store, entry, "en-GB", "uk").await;
+        }
+        let position = if position < 17 {
+            position as i32
+        } else {
+            position as i32 + 6
+        };
+        sqlx::query("INSERT INTO wordlist_items(wordlist_id,entry_id,position) VALUES($1,$2,$3)")
+            .bind(list)
+            .bind(entry)
+            .bind(position)
+            .execute(&pool)
+            .await
+            .unwrap();
+    }
+    let list_path = format!("/api/v1/me/wordlists/{list}/follow-along");
+    let (status, availability) = call(&state, &learner, "GET", &list_path, Value::Null).await;
+    assert_eq!(status, 200, "{availability}");
+    assert_eq!(availability["eligible_count"], 10);
+    let start = || json!({"operation_id":Uuid::now_v7()});
+    let (status, mut run) = call(&state, &learner, "POST", &list_path, start()).await;
+    assert_eq!(status, 200, "{run}");
+    assert_eq!(run["current_question"]["word"], "apple");
+    let advance_path = format!(
+        "/api/v1/me/follow-along-runs/{}/advance",
+        run["id"].as_str().unwrap()
+    );
+    for _ in 0..10 {
+        let (status, updated) = call(&state, &learner, "POST", &advance_path, json!({
+            "operation_id":Uuid::now_v7(),"question_id":run["current_question"]["id"],"attempt_id":null
+        })).await;
+        assert_eq!(status, 200, "{updated}");
+        run = updated;
+    }
+    assert_eq!(run["state"], "completed");
+    let (status, second) = call(&state, &learner, "POST", &list_path, start()).await;
+    assert_eq!(status, 200, "{second}");
+    assert_eq!(second["current_question"]["word"], "tamarack");
+    assert_eq!(second["total_count"], 10);
+    let (status, wrapped) = call(&state, &learner, "POST", &format!(
+        "/api/v1/me/follow-along-runs/{}/advance", second["id"].as_str().unwrap()
+    ), json!({"operation_id":Uuid::now_v7(),"question_id":second["current_question"]["id"],"attempt_id":null})).await;
+    assert_eq!(status, 200, "{wrapped}");
+    assert_eq!(wrapped["current_question"]["word"], "apple");
+}
+
+#[sqlx::test]
+async fn assessment_rate_caps_new_work_but_replays_completed_attempts(pool: PgPool) {
+    let (state, learner, list, _, _) = equipped(&pool).await;
+    let (status, run) = call(
+        &state,
+        &learner,
+        "POST",
+        &format!("/api/v1/me/wordlists/{list}/follow-along"),
+        json!({"operation_id":Uuid::now_v7()}),
+    )
+    .await;
+    assert_eq!(status, 200, "{run}");
+    let path = format!(
+        "/api/v1/me/follow-along-runs/{}/questions/{}/attempts",
+        run["id"].as_str().unwrap(),
+        run["current_question"]["id"].as_str().unwrap()
+    );
+    let first = format!("{path}/{}", Uuid::now_v7());
+    let accepted = put_silence(&state, &learner, &first).await;
+    assert_eq!(accepted.0, 200, "{}", accepted.1);
+    assert_eq!(put_silence(&state, &learner, &first).await, accepted);
+    for _ in 1..30 {
+        let observed = put_silence(&state, &learner, &format!("{path}/{}", Uuid::now_v7())).await;
+        assert_eq!(observed.0, 200, "{}", observed.1);
+    }
+    let blocked = put_silence(&state, &learner, &format!("{path}/{}", Uuid::now_v7())).await;
+    assert_eq!(blocked.0, 429, "{}", blocked.1);
+    assert_eq!(blocked.1["code"], "speech_rate_limited");
+    assert_eq!(put_silence(&state, &learner, &first).await, accepted);
 }

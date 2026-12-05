@@ -136,7 +136,9 @@ impl FollowAlongWav {
     params(("run_id"=Uuid, Path), ("question_id"=Uuid, Path), ("attempt_id"=Uuid, Path)), security(("bearer_auth"=[])),
     request_body(content=inline(FollowAlongWav), content_type="audio/wav", description="最多六秒的 16 kHz 单声道 PCM WAV"),
     responses((status=200, body=FollowAlongAssessment), (status=400), (status=401), (status=403), (status=404),
-        (status=409, description="题目变更、来源不可用、尝试已取消或同一次评测仍在进行"), (status=413), (status=503)))]
+        (status=409, description="题目变更、来源不可用、尝试已取消或同一次评测仍在进行"), (status=413),
+        (status=429, description="评测过于频繁", headers(("Retry-After" = u64, description = "限流窗口剩余秒数"))),
+        (status=503)))]
 pub(crate) async fn assess(
     State(state): State<AppState>,
     auth: AuthUser,

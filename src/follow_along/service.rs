@@ -7,7 +7,9 @@ use crate::{
     state::AppState,
 };
 use axum::body::Bytes;
+use deadpool_redis::redis::Script;
 use sha2::{Digest, Sha256};
+use std::time::Duration;
 use uuid::Uuid;
 
 #[derive(sqlx::FromRow)]
@@ -172,17 +174,37 @@ pub async fn availability(
     auth: &AuthUser,
     wordlist: Uuid,
 ) -> Result<FollowAlongAvailability, AppError> {
-    let mut tx = begin(&state.pool, auth, &[wordlist]).await?;
-    source::list_generation(&mut tx, auth.subject, wordlist)
+    let mut tx = state.pool.begin().await.map_err(AppError::internal)?;
+    let locale = locale(&mut tx, auth).await?;
+    source::list_generation(&mut tx, auth.subject, wordlist, false)
         .await?
         .ok_or_else(unavailable_list)?;
     let available = state.follow_along_speech.is_some();
     let eligible_count = if available {
-        let locale = locale(&mut tx, auth).await?;
-        source::candidates(&mut tx, wordlist, locale).await?.len() as i32
+        let active_count: Option<i32> = sqlx::query_scalar(
+            "SELECT count(q.id)::int FROM follow_along_runs r
+             JOIN follow_along_questions q ON q.run_id=r.id
+             WHERE r.user_id=$1 AND r.wordlist_id=$2 AND NOT r.completed GROUP BY r.id",
+        )
+        .bind(auth.subject)
+        .bind(wordlist)
+        .fetch_optional(&mut *tx)
+        .await
+        .map_err(AppError::internal)?;
+        match active_count {
+            Some(count) => count,
+            None => source::candidates(&mut tx, wordlist, locale, None)
+                .await?
+                .len() as i32,
+        }
     } else {
         0
     };
+    // A preview does not hold account or list locks while projecting the candidates.
+    learner(&mut tx, auth).await?;
+    source::list_generation(&mut tx, auth.subject, wordlist, false)
+        .await?
+        .ok_or_else(unavailable_list)?;
     tx.commit().await.map_err(AppError::internal)?;
     Ok(FollowAlongAvailability {
         available,
@@ -197,7 +219,7 @@ pub async fn start(
     operation: Uuid,
 ) -> Result<FollowAlongRun, AppError> {
     let mut tx = begin(&state.pool, auth, &[wordlist]).await?;
-    let generation = source::list_generation(&mut tx, auth.subject, wordlist)
+    let generation = source::list_generation(&mut tx, auth.subject, wordlist, true)
         .await?
         .ok_or_else(unavailable_list)?;
     let replay: Option<Uuid> = sqlx::query_scalar(
@@ -231,7 +253,8 @@ pub async fn start(
             return Err(service_disabled());
         }
         let locale = locale(&mut tx, auth).await?;
-        let candidates = source::candidates(&mut tx, wordlist, locale).await?;
+        let after = source::resume_position(&mut tx, auth.subject, wordlist, generation).await?;
+        let candidates = source::candidates(&mut tx, wordlist, locale, Some(after)).await?;
         if candidates.is_empty() {
             return Err(AppError::conflict(
                 ErrorCode::LearningInsufficientQuestions,
@@ -253,7 +276,7 @@ pub async fn start(
             .execute(&mut *tx)
             .await
             .map_err(AppError::internal)?;
-        for question in candidates.into_iter().take(source::MAX_QUESTIONS) {
+        for question in candidates {
             source::insert(&mut tx, run.id, question).await?;
         }
         run
@@ -483,6 +506,37 @@ pub struct AttemptPath {
     pub attempt: Uuid,
 }
 
+async fn reserve_assessment(state: &AppState, user: Uuid) -> Result<(), AppError> {
+    // Bound the Redis wait because the caller holds the learner lock until the lease is claimed.
+    let retry_after = tokio::time::timeout(Duration::from_secs(1), async {
+        let mut redis = state.redis.get().await.map_err(|_| service_disabled())?;
+        Script::new(
+            "if tonumber(redis.call('GET', KEYS[1]) or '0') >= 30 then
+               return math.max(redis.call('TTL', KEYS[1]), 1)
+             end
+             if redis.call('INCR', KEYS[1]) == 1 then redis.call('EXPIRE', KEYS[1], 60) end
+             return 0",
+        )
+        .key(format!(
+            "{}learning:follow_along:{user}",
+            state.login_throttle_prefix
+        ))
+        .invoke_async::<u64>(&mut redis)
+        .await
+        .map_err(|_| service_disabled())
+    })
+    .await
+    .map_err(|_| service_disabled())??;
+    if retry_after > 0 {
+        return Err(AppError::rate_limited(
+            ErrorCode::SpeechRateLimited,
+            "跟读评测过于频繁，请稍后重试",
+        )
+        .with_retry_after(retry_after));
+    }
+    Ok(())
+}
+
 pub async fn assess(
     state: AppState,
     auth: AuthUser,
@@ -547,6 +601,7 @@ pub async fn assess(
         .follow_along_speech
         .clone()
         .ok_or_else(service_disabled)?;
+    reserve_assessment(&state, auth.subject).await?;
     let lease = Uuid::now_v7();
     // The provider's configured maximum request time is two minutes. A longer lease lets
     // a retry recover after a process crash without competing with a live evaluation.
