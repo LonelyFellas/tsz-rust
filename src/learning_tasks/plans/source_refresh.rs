@@ -72,7 +72,7 @@ pub(super) async fn preview_in(
         tx,
         &access,
         &settings,
-        t.question_type.as_deref() == Some(crate::question_bank::learning::CHOICE),
+        t.question_type.as_deref(),
         true,
         m.choice_policy.as_deref(),
     )
@@ -170,7 +170,7 @@ pub(super) async fn apply(
         refreshed.push(unit.question.id);
     }
     // Refreshed units use the new projection; keep old runs/answers on their original versions.
-    sqlx::query("UPDATE learning_cycles c SET generation_version=$2,grading_version=CASE WHEN t.question_type='choice_zh_to_en' THEN $3 ELSE $4 END FROM learning_tasks t WHERE c.id=$1 AND t.id=c.task_id")
+    sqlx::query("UPDATE learning_cycles c SET generation_version=$2,grading_version=CASE WHEN t.question_type IN ('choice_zh_to_en','choice_en_to_zh') THEN $3 ELSE $4 END FROM learning_tasks t WHERE c.id=$1 AND t.id=c.task_id")
         .bind(c.id).bind(WORDLIST_GENERATION_VERSION).bind(WORDLIST_GRADING_VERSION).bind(GRADING_VERSION)
         .execute(&mut **tx).await.map_err(AppError::internal)?;
     // Existing questions/answers remain untouched; their original source and grading

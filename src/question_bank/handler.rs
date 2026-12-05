@@ -11,6 +11,9 @@ pub async fn capabilities(
     headers: axum::http::HeaderMap,
 ) -> Json<LearningCapabilities> {
     let mut question_types = vec!["spelling_zh_to_en".into(), super::learning::CHOICE.into()];
+    if super::learning::meaning_choice_capable(&headers) {
+        question_types.push(super::learning::CHOICE_EN_TO_ZH.into());
+    }
     if state.handwriting.is_some() && crate::learning_tasks::handwriting::supported(&headers) {
         question_types.push(crate::learning_tasks::handwriting::KIND.into());
     }

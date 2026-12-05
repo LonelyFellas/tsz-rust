@@ -78,7 +78,7 @@ fn validate(input: &PreviewLearningPlan) -> Result<(), AppError> {
             crate::question_bank::learning::MIXED_POLICY,
         ]
         .contains(&p)
-            || input.question_type.as_deref() != Some(crate::question_bank::learning::CHOICE)
+            || !crate::question_bank::learning::is_choice(input.question_type.as_deref())
     }) {
         return Err(invalid("严格单选策略只适用于单选任务"));
     }
@@ -98,6 +98,7 @@ fn validate(input: &PreviewLearningPlan) -> Result<(), AppError> {
         ![
             "spelling_zh_to_en",
             crate::question_bank::learning::CHOICE,
+            crate::question_bank::learning::CHOICE_EN_TO_ZH,
             super::handwriting::KIND,
         ]
         .contains(&t)
@@ -144,7 +145,7 @@ async fn preview_in(
         tx,
         auth,
         &input.wordlist_ids,
-        input.question_type.as_deref() == Some(crate::question_bank::learning::CHOICE),
+        input.question_type.as_deref(),
         input.choice_policy.as_deref(),
     )
     .await?;

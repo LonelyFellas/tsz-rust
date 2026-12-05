@@ -78,22 +78,30 @@ pub(super) async fn pool_for_type(
     ids: &[Uuid],
     choice: bool,
 ) -> Result<(CandidatePool, i64, LearningContext), AppError> {
-    pool_for_policy(tx, auth, ids, choice, false, None).await
+    pool_for_policy(
+        tx,
+        auth,
+        ids,
+        choice.then_some(crate::question_bank::learning::CHOICE),
+        false,
+        None,
+    )
+    .await
 }
 pub(super) async fn pool_for_plan(
     tx: &mut Tx<'_>,
     auth: &AuthUser,
     ids: &[Uuid],
-    choice: bool,
+    question_type: Option<&str>,
     policy: Option<&str>,
 ) -> Result<(CandidatePool, i64, LearningContext), AppError> {
-    pool_for_policy(tx, auth, ids, choice, true, policy).await
+    pool_for_policy(tx, auth, ids, question_type, true, policy).await
 }
 async fn pool_for_policy(
     tx: &mut Tx<'_>,
     auth: &AuthUser,
     ids: &[Uuid],
-    choice: bool,
+    question_type: Option<&str>,
     wordlist: bool,
     policy: Option<&str>,
 ) -> Result<(CandidatePool, i64, LearningContext), AppError> {
@@ -107,7 +115,7 @@ async fn pool_for_policy(
         return Err(invalid("来源超过 1000 个词条，请拆分任务"));
     }
     let candidates =
-        candidates_for_sources(tx, &access, &context, choice, wordlist, policy).await?;
+        candidates_for_sources(tx, &access, &context, question_type, wordlist, policy).await?;
     if candidates.candidates.len() > 2000 {
         return Err(invalid("候选超过 2000 题，请拆分任务"));
     }
@@ -117,7 +125,7 @@ pub(super) async fn candidates_for_sources(
     tx: &mut Tx<'_>,
     access: &SourceAccess,
     context: &LearningContext,
-    choice: bool,
+    question_type: Option<&str>,
     wordlist: bool,
     policy: Option<&str>,
 ) -> Result<CandidatePool, AppError> {
@@ -126,12 +134,14 @@ pub(super) async fn candidates_for_sources(
         .iter()
         .filter(|e| access.new_learning_publication(e).is_none())
         .count() as i64;
+    let choice = crate::question_bank::learning::is_choice(question_type);
     let mut candidates = if choice {
         crate::question_bank::learning::build_pool(
             tx,
             &access.learning_sources(&context.english_variant)?,
             context,
             policy.is_some(),
+            question_type == Some(crate::question_bank::learning::CHOICE_EN_TO_ZH),
         )
         .await?
     } else if wordlist {
@@ -557,7 +567,7 @@ pub async fn get_questions(
         .iter()
         .skip((u64::from(p - 1) * u64::from(s)) as usize)
         .take(s as usize)
-        .map(|q| question_view(q, ans.get(&q.id), &access))
+        .map(|q| question_view(q, ans.get(&q.id), &access, &row.question_type))
         .collect::<Result<_, _>>()?;
     learner(&mut tx, auth).await?;
     tx.commit().await.map_err(AppError::internal)?;

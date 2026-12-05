@@ -507,38 +507,73 @@ pub fn question_view(
     q: &QuestionRow,
     a: Option<&AnswerRow>,
     access: &SourceAccess,
+    question_type: &str,
 ) -> Result<LearningQuestion, AppError> {
     let visible = access.available(q) && (a.is_some() || super::question::valid_question(q));
-    let feedback = if visible {
-        a.map(|a| {
-            let snapshot: AnswerSnapshot =
-                serde_json::from_value(q.answer_snapshot.clone()).map_err(AppError::internal)?;
-            Ok::<_, AppError>(LearningAnswerFeedback {
-                answer_id: a.id,
-                submitted_answer: a.submitted_answer.clone(),
-                is_correct: a.is_correct,
-                accepted_at: a.accepted_at,
-                accepted_answers: snapshot.answers,
-                correct_option_id: snapshot
-                    .choice
-                    .as_ref()
-                    .map(|c| c.correct_option_id.clone()),
-                explanation: snapshot
-                    .choice
-                    .as_ref()
-                    .map(|c| c.content.explanation.clone()),
-            })
-        })
-        .transpose()?
-    } else {
-        None
-    };
     let snapshot: AnswerSnapshot =
         serde_json::from_value(q.answer_snapshot.clone()).map_err(AppError::internal)?;
+    let meaning_choice =
+        if visible && question_type == crate::question_bank::learning::CHOICE_EN_TO_ZH {
+            snapshot
+                .choice
+                .as_ref()
+                .map(|choice| {
+                    let options = choice
+                        .options
+                        .iter()
+                        .map(|option| {
+                            let candidate = choice
+                                .content
+                                .options
+                                .iter()
+                                .find(|source| source.candidate.spelling == option.spelling)
+                                .ok_or_else(|| {
+                                    AppError::internal(anyhow::anyhow!(
+                                        "meaning choice option is missing from its snapshot"
+                                    ))
+                                })?;
+                            Ok(LearningMeaningOption {
+                                option_id: option.option_id.clone(),
+                                definition: candidate.candidate.definition.clone(),
+                            })
+                        })
+                        .collect::<Result<_, AppError>>()?;
+                    Ok::<_, AppError>(LearningMeaningChoice {
+                        spelling: choice.content.target.spelling.clone(),
+                        options,
+                    })
+                })
+                .transpose()?
+        } else {
+            None
+        };
+    let feedback = a.filter(|_| visible).map(|a| LearningAnswerFeedback {
+        answer_id: a.id,
+        submitted_answer: a.submitted_answer.clone(),
+        is_correct: a.is_correct,
+        accepted_at: a.accepted_at,
+        accepted_answers: if meaning_choice.is_some() {
+            snapshot
+                .choice
+                .as_ref()
+                .map(|choice| vec![choice.content.target.definition.clone()])
+                .unwrap_or_default()
+        } else {
+            snapshot.answers
+        },
+        correct_option_id: snapshot
+            .choice
+            .as_ref()
+            .map(|choice| choice.correct_option_id.clone()),
+        explanation: snapshot
+            .choice
+            .as_ref()
+            .map(|choice| choice.content.explanation.clone()),
+    });
     Ok(LearningQuestion {
         practice_kind: (q.practice_kind != "new").then(|| q.practice_kind.clone()),
-        options: if visible {
-            snapshot.choice.map(|c| c.options)
+        options: if visible && meaning_choice.is_none() {
+            snapshot.choice.map(|choice| choice.options)
         } else {
             None
         },
@@ -546,11 +581,12 @@ pub fn question_view(
         position: q.position,
         answered: a.is_some(),
         content_available: visible,
-        prompt: if visible {
+        prompt: if visible && meaning_choice.is_none() {
             Some(serde_json::from_value(q.prompt_snapshot.clone()).map_err(AppError::internal)?)
         } else {
             None
         },
+        meaning_choice,
         feedback,
     })
 }

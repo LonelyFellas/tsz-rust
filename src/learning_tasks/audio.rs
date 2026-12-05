@@ -1,5 +1,8 @@
-//! Answer-only playback; selection facts are separate from grading/rewards.
-use super::repository::*;
+//! Playback of public English prompts and answered questions.
+use super::{
+    dto::{LearningRunState, LearningTaskState},
+    repository::*,
+};
 use crate::{
     api::{ApiPath, ApiQuery},
     auth::extract::AuthUser,
@@ -10,6 +13,7 @@ use crate::{
     error::{AppError, ErrorCode},
     lexicon::{dto::AdminWordV3, published::PublishedContentV3},
     platform::storage::{ObjectKey, StorageSpace},
+    question_bank::learning::CHOICE_EN_TO_ZH,
     speech::{locale::AccentGroup, playback},
     state::AppState,
 };
@@ -78,7 +82,7 @@ pub struct LearningQuestionAudio {
 
 #[utoipa::path(get,path="/api/v1/me/learning-runs/{id}/questions/{question_id}/audio",tag="learning_tasks",security(("bearer_auth"=[])),
     params(("id"=Uuid,Path),("question_id"=Uuid,Path),LearningAudioQuery),
-    responses((status=200,body=LearningQuestionAudio),(status=400),(status=401),(status=403,description="尚未作答"),(status=404,description="非本人轮次或来源不可用"),(status=409,description="学习设置或账号状态不可用"),(status=503)))]
+    responses((status=200,body=LearningQuestionAudio),(status=400),(status=401),(status=403,description="未作答且题干不支持播放"),(status=404,description="非本人轮次或来源不可用"),(status=409,description="学习设置或账号状态不可用"),(status=503)))]
 pub async fn read(
     State(state): State<AppState>,
     auth: AuthUser,
@@ -101,7 +105,7 @@ async fn read_in(
     let task_id = run_task(&state.pool, auth, id).await?;
     let lists = task_lists(&state.pool, auth, task_id).await?;
     let mut tx = begin(&state.pool, auth, &lists).await?;
-    task(&mut tx, auth, task_id).await?;
+    let task = task(&mut tx, auth, task_id).await?;
     // Same lock order as answers; serializes concurrent first reads and new retries.
     let run = run(&mut tx, auth, id).await?;
     let qs = questions(&mut tx, id).await?;
@@ -109,11 +113,27 @@ async fn read_in(
         .iter()
         .find(|q| q.id == question_id)
         .ok_or_else(unavailable)?;
-    if !answers(&mut tx, id).await?.contains_key(&question_id) {
+    let answered = answers(&mut tx, id).await?.contains_key(&question_id);
+    if !answered
+        && !(run.question_type == CHOICE_EN_TO_ZH
+            && run.state == LearningRunState::Active
+            && task.state == LearningTaskState::Active
+            && match run.expires_at {
+                Some(expires) => expires > now(&mut tx).await?,
+                None => true,
+            }
+            && q.answer_snapshot
+                .get("choice")
+                .is_some_and(serde_json::Value::is_object))
+    {
         return Err(AppError::forbidden(ErrorCode::Forbidden, "请先完成作答"));
     }
     let access = sources_for_questions(&mut tx, auth, &lists, &run, &qs).await?;
-    if !access.available(q) {
+    if !(if answered {
+        access.available(q)
+    } else {
+        access.can_practice(q)
+    }) {
         return Err(unavailable());
     }
     let (publication, form_ids): (Option<Uuid>, Vec<Uuid>) =
