@@ -1,4 +1,6 @@
 mod account_deletion_support;
+#[path = "learning_tasks_handler/follow_along.rs"]
+mod follow_along;
 mod learning_tasks_support;
 mod wordlists_support;
 use account_deletion_support::call;

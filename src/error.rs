@@ -41,6 +41,7 @@ pub enum ErrorCode {
     InvalidOtpCode,
     InvalidInvitationCode,
     LearningTaskConflict,
+    FollowAlongAttemptInProgress,
     LearningRunUnavailable,
     LearningSettingsRequired,
     LearningInsufficientQuestions,
@@ -167,7 +168,7 @@ pub struct ErrorDescriptor {
 }
 
 impl ErrorCode {
-    pub const ALL: [Self; 145] = [
+    pub const ALL: [Self; 146] = [
         Self::NotFound,
         Self::InvalidJson,
         Self::InvalidRequestBody,
@@ -198,6 +199,7 @@ impl ErrorCode {
         Self::InvalidOtpCode,
         Self::InvalidInvitationCode,
         Self::LearningTaskConflict,
+        Self::FollowAlongAttemptInProgress,
         Self::LearningRunUnavailable,
         Self::LearningSettingsRequired,
         Self::LearningInsufficientQuestions,
@@ -467,6 +469,11 @@ impl ErrorCode {
                 "invalid_display_name",
                 "Invalid display name",
                 StatusCode::BAD_REQUEST,
+            ),
+            Self::FollowAlongAttemptInProgress => (
+                "follow_along_attempt_in_progress",
+                "Follow-along assessment in progress",
+                StatusCode::CONFLICT,
             ),
             Self::LearningTaskConflict => (
                 "learning_task_conflict",

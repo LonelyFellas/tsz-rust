@@ -1,0 +1,498 @@
+use super::*;
+
+#[sqlx::test]
+async fn disabled_practice_is_reported_only_for_an_accessible_wordlist(pool: PgPool) {
+    let (state, owner, list) = setup(&pool).await;
+    let path = format!("/api/v1/me/wordlists/{list}/follow-along");
+    let mut holding = pool.begin().await.unwrap();
+    sqlx::query("SELECT id FROM users WHERE id=$1 FOR UPDATE")
+        .bind(owner.subject)
+        .execute(&mut *holding)
+        .await
+        .unwrap();
+    let (status, body) = tokio::time::timeout(
+        std::time::Duration::from_secs(3),
+        call(&state, &owner, "GET", &path, Value::Null),
+    )
+    .await
+    .expect("preview should not wait for the wordlist owner lock");
+    holding.rollback().await.unwrap();
+    assert_eq!(status, 200, "{body}");
+    assert_eq!(body, json!({"available":false,"eligible_count":0}));
+
+    let (_, other, _) = setup(&pool).await;
+    assert_eq!(call(&state, &other, "GET", &path, Value::Null).await.0, 404);
+}
+
+use axum::{body::Body, http::Request};
+use http_body_util::BodyExt;
+use sha2::{Digest, Sha256};
+use std::sync::Arc;
+use tower::ServiceExt;
+use tsz_rust::{
+    auth::extract::AuthUser,
+    platform::storage::{
+        MemoryAdapter, ObjectContentType, ObjectKey, ObjectStore, PutOptions, StoragePolicy,
+        StoragePrivacy, StorageRegistry, StorageSpace,
+    },
+    speech::{AzureSpeechConfig, follow_along::ASSESSMENT_VERSION},
+    state::AppState,
+};
+
+#[sqlx::test]
+async fn only_current_uncanceled_assessments_can_advance_once(pool: PgPool) {
+    let (state, learner, list, entries, keys) = equipped(&pool).await;
+    let list_path = format!("/api/v1/me/wordlists/{list}/follow-along");
+    let availability = call(&state, &learner, "GET", &list_path, Value::Null).await;
+    assert_eq!(
+        availability,
+        (
+            200.try_into().unwrap(),
+            json!({"available":true,"eligible_count":2})
+        )
+    );
+    let start = json!({"operation_id":Uuid::now_v7()});
+    let (left, right) = tokio::join!(
+        call(&state, &learner, "POST", &list_path, start.clone()),
+        call(
+            &state,
+            &learner,
+            "POST",
+            &list_path,
+            json!({"operation_id":Uuid::now_v7()})
+        ),
+    );
+    assert_eq!(left.0, 200, "{}", left.1);
+    assert_eq!(right, left);
+    let run = left.1;
+    assert_eq!(run["total_count"], 2);
+    let q = &run["current_question"];
+    assert_eq!(q["position"], 1);
+    assert_eq!(q["word"], "apple");
+    assert_eq!(q["locale"], "en-GB");
+    assert_eq!(
+        q["meanings"],
+        json!([
+            {"text":"测试中文","cefr":"A1"}, {"text":"专用词义","cefr":"A1"}
+        ])
+    );
+    let path = format!(
+        "/api/v1/me/follow-along-runs/{}",
+        run["id"].as_str().unwrap()
+    );
+    let question = q["id"].as_str().unwrap();
+    let audio = format!("{path}/questions/{question}/audio");
+    let signed = call(&state, &learner, "GET", &audio, Value::Null).await;
+    assert_eq!(signed.0, 200, "{}", signed.1);
+    assert!(signed.1["url"].as_str().unwrap().contains(&keys[0]));
+    let (_, other, _) = setup(&pool).await;
+    assert_eq!(call(&state, &other, "GET", &path, Value::Null).await.0, 404);
+    assert_eq!(
+        call(&state, &other, "GET", &audio, Value::Null).await.0,
+        404
+    );
+
+    // Silence reaches the true assessment code and returns locally before any provider I/O.
+    let attempt_id = Uuid::now_v7();
+    let attempt = format!("{path}/questions/{question}/attempts/{attempt_id}");
+    let silence = put_silence(&state, &learner, &attempt).await;
+    assert_eq!(silence.0, 200, "{}", silence.1);
+    assert_eq!(
+        silence.1,
+        json!({"attempt_id":attempt_id,"outcome":"no_speech"})
+    );
+    assert_eq!(put_silence(&state, &learner, &attempt).await, silence);
+    let mut other_wav = SILENCE_WAV.to_vec();
+    *other_wav.last_mut().unwrap() = 1;
+    let reused = put_wav(&state, &learner, &attempt, Body::from(other_wav)).await;
+    assert_eq!(reused.0, 409);
+    assert_eq!(reused.1["code"], "idempotency_conflict");
+    let advance = format!("{path}/advance");
+    let no_speech =
+        json!({"operation_id":Uuid::now_v7(),"question_id":question,"attempt_id":attempt_id});
+    assert_eq!(
+        call(&state, &learner, "POST", &advance, no_speech).await.0,
+        409
+    );
+
+    let canceled = Uuid::now_v7();
+    let canceled_path = format!("{path}/questions/{question}/attempts/{canceled}");
+    assert_eq!(
+        call(&state, &learner, "DELETE", &canceled_path, Value::Null)
+            .await
+            .0,
+        204
+    );
+    assert_eq!(put_silence(&state, &learner, &canceled_path).await.0, 409);
+    let pending = Uuid::now_v7();
+    sqlx::query("INSERT INTO follow_along_attempts(question_id,id,lease_id,lease_expires_at,audio_digest) VALUES($1,$2,$3,clock_timestamp()+interval '3 minutes',$4)")
+        .bind(Uuid::parse_str(question).unwrap()).bind(pending).bind(Uuid::now_v7()).bind(Sha256::digest(SILENCE_WAV).as_slice()).execute(&pool).await.unwrap();
+    let pending_path = format!("{path}/questions/{question}/attempts/{pending}");
+    let in_progress = put_silence(&state, &learner, &pending_path).await;
+    assert_eq!(in_progress.0, 409);
+    assert_eq!(in_progress.1["code"], "follow_along_attempt_in_progress");
+    let another_attempt = format!("{path}/questions/{question}/attempts/{}", Uuid::now_v7());
+    assert_eq!(
+        put_silence(&state, &learner, &another_attempt).await.1["code"],
+        "follow_along_attempt_in_progress"
+    );
+    assert_eq!(
+        call(&state, &learner, "DELETE", &pending_path, Value::Null)
+            .await
+            .0,
+        204
+    );
+
+    // Simulate a successful provider response already settled for this attempt.
+    let confirmed = Uuid::now_v7();
+    sqlx::query("INSERT INTO follow_along_attempts(question_id,id,outcome,assessment_version,audio_digest) VALUES($1,$2,'confirmed',$3,$4)")
+        .bind(Uuid::parse_str(question).unwrap()).bind(confirmed).bind(ASSESSMENT_VERSION).bind(Sha256::digest(SILENCE_WAV).as_slice()).execute(&pool).await.unwrap();
+    let operation =
+        json!({"operation_id":Uuid::now_v7(),"question_id":question,"attempt_id":confirmed});
+    let changed = call(&state, &learner, "POST", &advance, operation.clone()).await;
+    assert_eq!(changed.0, 200, "{}", changed.1);
+    assert_eq!(changed.1["confirmed_count"], 1);
+    assert_eq!(changed.1["current_question"]["position"], 2);
+    assert_eq!(
+        call(&state, &learner, "POST", &advance, operation).await,
+        changed
+    );
+    assert_eq!(
+        call(&state, &learner, "GET", &audio, Value::Null).await.0,
+        409
+    );
+
+    sqlx::query("DELETE FROM wordlist_items WHERE wordlist_id=$1 AND entry_id=$2")
+        .bind(list)
+        .bind(entries[1])
+        .execute(&pool)
+        .await
+        .unwrap();
+    let preview = call(&state, &learner, "GET", &list_path, Value::Null).await;
+    assert_eq!(preview.0, 200, "{}", preview.1);
+    assert_eq!(
+        preview.1["eligible_count"], 2,
+        "preview describes the active snapshot"
+    );
+    let redacted = call(&state, &learner, "GET", &path, Value::Null).await;
+    let next = &redacted.1["current_question"];
+    assert_eq!(
+        next,
+        &json!({"id":changed.1["current_question"]["id"],"position":2,
+        "word":"","part_of_speech":null,"ipa":null,"locale":"en-GB","meanings":[],"content_available":false})
+    );
+    let finish = call(
+        &state,
+        &learner,
+        "POST",
+        &advance,
+        json!({
+            "operation_id":Uuid::now_v7(),"question_id":next["id"],"attempt_id":null
+        }),
+    )
+    .await;
+    assert_eq!(finish.0, 200, "{}", finish.1);
+    assert_eq!(
+        finish.1,
+        json!({"id":run["id"],"wordlist_id":list,"state":"completed",
+        "total_count":2,"handled_count":2,"confirmed_count":1,"uncertain_count":0,
+        "skipped_count":0,"unpracticed_count":1,"current_question":null})
+    );
+    assert_eq!(
+        call(&state, &learner, "GET", &path, Value::Null).await,
+        finish
+    );
+    assert_eq!(
+        call(&state, &learner, "POST", &list_path, start).await,
+        finish
+    );
+    let (answers, memory): (i64, i64) = sqlx::query_as(
+        "SELECT (SELECT count(*) FROM learning_answers), (SELECT count(*) FROM learning_memory_events)",
+    ).fetch_one(&pool).await.unwrap();
+    assert_eq!((answers, memory), (0, 0));
+}
+
+#[sqlx::test]
+async fn early_finish_counts_only_committed_progress(pool: PgPool) {
+    let (state, learner, list, _, _) = equipped(&pool).await;
+    let list_path = format!("/api/v1/me/wordlists/{list}/follow-along");
+    let start = json!({"operation_id":Uuid::now_v7()});
+    let (status, run) = call(&state, &learner, "POST", &list_path, start).await;
+    assert_eq!(status, 200, "{run}");
+    let path = format!(
+        "/api/v1/me/follow-along-runs/{}",
+        run["id"].as_str().unwrap()
+    );
+    let skip = call(&state, &learner, "POST", &format!("{path}/advance"),
+        json!({"operation_id":Uuid::now_v7(),"question_id":run["current_question"]["id"],"attempt_id":null})).await;
+    assert_eq!(skip.0, 200, "{}", skip.1);
+    assert_eq!(skip.1["skipped_count"], 1);
+    let finish = json!({"operation_id":Uuid::now_v7()});
+    let finished = call(
+        &state,
+        &learner,
+        "POST",
+        &format!("{path}/finish"),
+        finish.clone(),
+    )
+    .await;
+    assert_eq!(finished.0, 200, "{}", finished.1);
+    assert_eq!(
+        finished.1,
+        json!({"id":run["id"],"wordlist_id":list,"state":"completed",
+        "total_count":2,"handled_count":1,"confirmed_count":0,"uncertain_count":0,
+        "skipped_count":1,"unpracticed_count":1,"current_question":null})
+    );
+    assert_eq!(
+        call(&state, &learner, "POST", &format!("{path}/finish"), finish).await,
+        finished
+    );
+    let new = call(
+        &state,
+        &learner,
+        "POST",
+        &list_path,
+        json!({"operation_id":Uuid::now_v7()}),
+    )
+    .await;
+    assert_eq!(new.0, 200, "{}", new.1);
+    assert_ne!(new.1["id"], run["id"]);
+}
+
+async fn equipped(pool: &PgPool) -> (AppState, AuthUser, Uuid, [Uuid; 3], [String; 2]) {
+    let (mut state, auth, list) = setup(pool).await;
+    let config = AzureSpeechConfig::from_pairs([
+        ("AZURE_SPEECH_ENABLED".into(), "true".into()),
+        ("AZURE_SPEECH_KEY".into(), "unused-in-silence-tests".into()),
+        ("AZURE_SPEECH_REGION".into(), "eastus".into()),
+    ])
+    .unwrap()
+    .unwrap();
+    state.follow_along_speech = Some(Arc::new(config.build_follow_along().unwrap()));
+    let store = MemoryAdapter::object_store(
+        StorageSpace::parse("audio").unwrap(),
+        StoragePolicy::new(
+            StoragePrivacy::Private,
+            1024,
+            std::time::Duration::from_secs(60),
+            None,
+        )
+        .unwrap(),
+    );
+    state.object_storage = StorageRegistry::from_stores([store.clone()]).unwrap();
+    let first: Uuid =
+        sqlx::query_scalar("SELECT entry_id FROM wordlist_items WHERE wordlist_id=$1")
+            .bind(list)
+            .fetch_one(pool)
+            .await
+            .unwrap();
+    let second = wordlists_support::next::entry(pool, "pear").await;
+    let third = wordlists_support::next::entry(pool, "peach").await;
+    let uk_first = with_demo(pool, &*store, first, "en-GB", "uk").await;
+    let uk_second = with_demo(pool, &*store, second, "en-GB", "uk").await;
+    with_demo(pool, &*store, third, "en-US", "us").await;
+    sqlx::query(
+        "INSERT INTO wordlist_items(wordlist_id,entry_id,position) VALUES($1,$2,1),($1,$3,2)",
+    )
+    .bind(list)
+    .bind(second)
+    .bind(third)
+    .execute(pool)
+    .await
+    .unwrap();
+    (
+        state,
+        auth,
+        list,
+        [first, second, third],
+        [uk_first, uk_second],
+    )
+}
+
+async fn with_demo(
+    pool: &PgPool,
+    store: &dyn ObjectStore,
+    entry: Uuid,
+    locale: &str,
+    side: &str,
+) -> String {
+    let mut tx = pool.begin().await.unwrap();
+    let mut snapshot: Value = sqlx::query_scalar(
+        "SELECT snapshot FROM lexicon_next.dictionary_publications WHERE entry_id=$1",
+    )
+    .bind(entry)
+    .fetch_one(&mut *tx)
+    .await
+    .unwrap();
+    let (revision, lifecycle, actor): (i64,i64,Uuid) = sqlx::query_as(
+        "UPDATE lexicon_next.entries SET revision=revision+1,lifecycle_revision=lifecycle_revision+1 WHERE id=$1 RETURNING revision,lifecycle_revision,owner_id",
+    ).bind(entry).fetch_one(&mut *tx).await.unwrap();
+    let asset = Uuid::now_v7();
+    let key = format!("fixtures/{asset}.mp3");
+    sqlx::query("INSERT INTO lexicon.audio_assets(id,object_key,source_key,content_type,size_bytes,locale,gender,original_name,created_by_admin_id) VALUES($1,$2,$2,'audio/mpeg',3,$3,'female','fixture.mp3',$4)")
+        .bind(asset).bind(&key).bind(locale).bind(actor).execute(&mut *tx).await.unwrap();
+    snapshot["draft"]["form_editor"]["contents"][0]["regional_variants"][side]["pronunciations"]
+        [0]["audio_assets"] = json!([{
+        "id":asset,"locale":locale,"gender":"female","content_type":"audio/mpeg","size_bytes":3,
+        "duration_ms":null,"original_name":"fixture.mp3","created_at":"2026-11-01T00:00:00Z"
+    }]);
+    sqlx::query("INSERT INTO lexicon_next.draft_revisions(entry_id,revision,actor_id,document) VALUES($1,$2,$3,$4)")
+        .bind(entry).bind(revision).bind(actor).bind(&snapshot["draft"]).execute(&mut *tx).await.unwrap();
+    let publication = Uuid::now_v7();
+    sqlx::query("INSERT INTO lexicon_next.publications(id,entry_id,revision,lifecycle_revision,published_by_admin_id,snapshot) VALUES($1,$2,$3,$4,$5,$6)")
+        .bind(publication).bind(entry).bind(revision).bind(lifecycle).bind(actor).bind(&snapshot).execute(&mut *tx).await.unwrap();
+    sqlx::query("INSERT INTO lexicon_next.publication_audio_references(publication_id,asset_id,resource_id) VALUES($1,$2,$3)")
+        .bind(publication).bind(asset).bind(entry).execute(&mut *tx).await.unwrap();
+    tx.commit().await.unwrap();
+    store
+        .put(
+            &ObjectKey::parse(key.clone()).unwrap(),
+            vec![1, 2, 3],
+            PutOptions::new(Some(ObjectContentType::parse("audio/mpeg").unwrap())),
+        )
+        .await
+        .unwrap();
+    key
+}
+
+const SILENCE_WAV: &[u8] = b"RIFF\x26\x00\x00\x00WAVEfmt \x10\x00\x00\x00\x01\x00\x01\x00\x80\x3e\x00\x00\x00\x7d\x00\x00\x02\x00\x10\x00data\x02\x00\x00\x00\x00\x00";
+
+async fn put_silence(
+    state: &AppState,
+    auth: &AuthUser,
+    path: &str,
+) -> (axum::http::StatusCode, Value) {
+    put_wav(state, auth, path, Body::from(SILENCE_WAV)).await
+}
+
+async fn put_wav(
+    state: &AppState,
+    auth: &AuthUser,
+    path: &str,
+    wav: Body,
+) -> (axum::http::StatusCode, Value) {
+    let token = state
+        .token_manager
+        .generate_with_version(auth.subject, "student", auth.security_version)
+        .unwrap();
+    let response = tsz_rust::router(state.clone())
+        .oneshot(
+            Request::builder()
+                .method("PUT")
+                .uri(path)
+                .header("Authorization", format!("Bearer {token}"))
+                .header("Content-Type", "audio/wav")
+                .body(wav)
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    let status = response.status();
+    let bytes = response.into_body().collect().await.unwrap().to_bytes();
+    (status, serde_json::from_slice(&bytes).unwrap())
+}
+
+#[sqlx::test]
+async fn next_practice_reaches_words_past_the_first_ten(pool: PgPool) {
+    let (state, learner, list, _, _) = equipped(&pool).await;
+    let store = state
+        .object_storage
+        .get(&StorageSpace::parse("audio").unwrap())
+        .unwrap();
+    sqlx::query("UPDATE wordlist_items SET position=position+20 WHERE wordlist_id=$1")
+        .bind(list)
+        .execute(&pool)
+        .await
+        .unwrap();
+    for (position, word) in [
+        "acorn", "beech", "birch", "cedar", "cherry", "cypress", "elm", "fir", "hazel", "holly",
+        "juniper", "larch", "laurel", "maple", "oak", "pine", "poplar", "spruce", "willow", "yew",
+        "alder", "aspen", "hemlock", "mimosa", "sequoia", "tamarack",
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let entry = wordlists_support::next::entry(&pool, word).await;
+        if position < 16 {
+            // The coarse SQL filter sees a retained British recording, but it is
+            // attached to the US form and cannot supply this British reading.
+            with_demo(&pool, &*store, entry, "en-GB", "us").await;
+        } else if position == 16 {
+            with_demo(&pool, &*store, entry, "en-US", "us").await;
+        } else {
+            with_demo(&pool, &*store, entry, "en-GB", "uk").await;
+        }
+        let position = if position < 17 {
+            position as i32
+        } else {
+            position as i32 + 6
+        };
+        sqlx::query("INSERT INTO wordlist_items(wordlist_id,entry_id,position) VALUES($1,$2,$3)")
+            .bind(list)
+            .bind(entry)
+            .bind(position)
+            .execute(&pool)
+            .await
+            .unwrap();
+    }
+    let list_path = format!("/api/v1/me/wordlists/{list}/follow-along");
+    let (status, availability) = call(&state, &learner, "GET", &list_path, Value::Null).await;
+    assert_eq!(status, 200, "{availability}");
+    assert_eq!(availability["eligible_count"], 10);
+    let start = || json!({"operation_id":Uuid::now_v7()});
+    let (status, mut run) = call(&state, &learner, "POST", &list_path, start()).await;
+    assert_eq!(status, 200, "{run}");
+    assert_eq!(run["current_question"]["word"], "apple");
+    let advance_path = format!(
+        "/api/v1/me/follow-along-runs/{}/advance",
+        run["id"].as_str().unwrap()
+    );
+    for _ in 0..10 {
+        let (status, updated) = call(&state, &learner, "POST", &advance_path, json!({
+            "operation_id":Uuid::now_v7(),"question_id":run["current_question"]["id"],"attempt_id":null
+        })).await;
+        assert_eq!(status, 200, "{updated}");
+        run = updated;
+    }
+    assert_eq!(run["state"], "completed");
+    let (status, second) = call(&state, &learner, "POST", &list_path, start()).await;
+    assert_eq!(status, 200, "{second}");
+    assert_eq!(second["current_question"]["word"], "tamarack");
+    assert_eq!(second["total_count"], 10);
+    let (status, wrapped) = call(&state, &learner, "POST", &format!(
+        "/api/v1/me/follow-along-runs/{}/advance", second["id"].as_str().unwrap()
+    ), json!({"operation_id":Uuid::now_v7(),"question_id":second["current_question"]["id"],"attempt_id":null})).await;
+    assert_eq!(status, 200, "{wrapped}");
+    assert_eq!(wrapped["current_question"]["word"], "apple");
+}
+
+#[sqlx::test]
+async fn assessment_rate_caps_new_work_but_replays_completed_attempts(pool: PgPool) {
+    let (state, learner, list, _, _) = equipped(&pool).await;
+    let (status, run) = call(
+        &state,
+        &learner,
+        "POST",
+        &format!("/api/v1/me/wordlists/{list}/follow-along"),
+        json!({"operation_id":Uuid::now_v7()}),
+    )
+    .await;
+    assert_eq!(status, 200, "{run}");
+    let path = format!(
+        "/api/v1/me/follow-along-runs/{}/questions/{}/attempts",
+        run["id"].as_str().unwrap(),
+        run["current_question"]["id"].as_str().unwrap()
+    );
+    let first = format!("{path}/{}", Uuid::now_v7());
+    let accepted = put_silence(&state, &learner, &first).await;
+    assert_eq!(accepted.0, 200, "{}", accepted.1);
+    assert_eq!(put_silence(&state, &learner, &first).await, accepted);
+    for _ in 1..30 {
+        let observed = put_silence(&state, &learner, &format!("{path}/{}", Uuid::now_v7())).await;
+        assert_eq!(observed.0, 200, "{}", observed.1);
+    }
+    let blocked = put_silence(&state, &learner, &format!("{path}/{}", Uuid::now_v7())).await;
+    assert_eq!(blocked.0, 429, "{}", blocked.1);
+    assert_eq!(blocked.1["code"], "speech_rate_limited");
+    assert_eq!(put_silence(&state, &learner, &first).await, accepted);
+}

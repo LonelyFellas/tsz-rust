@@ -12,6 +12,7 @@ pub mod deployment_migrations;
 mod deployment_workers;
 pub mod dictionary;
 pub mod error;
+mod follow_along;
 pub mod i18n;
 pub mod invitations;
 mod learning_memory;
@@ -105,6 +106,7 @@ pub fn router(state: AppState) -> Router {
             post(account_deletion::handler::cancel),
         )
         .merge(dictionary::handler::router())
+        .merge(follow_along::router())
         .merge(wordlists::handler::router())
         .merge(learning_tasks::handler::router())
         .merge(question_bank::handler::router())
@@ -310,6 +312,12 @@ pub async fn run(config: Config, pool: PgPool, redis: deadpool_redis::Pool) -> a
         .map(|speech| speech.build_provider())
         .transpose()?
         .map(|provider| Arc::new(provider) as Arc<dyn speech::SpeechProvider>);
+    let follow_along_speech = config
+        .azure_speech
+        .as_ref()
+        .map(|speech| speech.build_follow_along())
+        .transpose()?
+        .map(Arc::new);
     let addr = std::net::SocketAddr::new(config.bind_ip, config.port.get());
     let listener = tokio::net::TcpListener::bind(&addr).await?;
     tracing::info!("listening on {addr}");
@@ -359,6 +367,7 @@ pub async fn run(config: Config, pool: PgPool, redis: deadpool_redis::Pool) -> a
         test_resource_purge_enabled: config.test_resource_purge_enabled,
         avatar_public_base_url: config.avatar_public_base_url,
         speech_provider,
+        follow_along_speech,
         smart_lexicon_v3_flags: config.smart_lexicon_v3_flags,
         vocabulary_agent: crate::question_bank::worker::AgentConfig::from_env()?,
         opencode: crate::admin::opencode::OpenCodeConfig::from_env()?,

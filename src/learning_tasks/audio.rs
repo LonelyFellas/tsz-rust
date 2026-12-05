@@ -320,7 +320,7 @@ async fn read_in(
     tx.commit().await.map_err(AppError::internal)?;
     Ok(response)
 }
-async fn sign(
+pub(crate) async fn sign(
     state: &AppState,
     key: &str,
 ) -> Result<(String, chrono::DateTime<chrono::Utc>), AppError> {

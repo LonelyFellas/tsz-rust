@@ -2,7 +2,7 @@ use std::{collections::BTreeMap, fmt, time::Duration};
 
 use thiserror::Error;
 
-use super::AzureSpeechProvider;
+use super::{AzureSpeechProvider, follow_along::FollowAlongSpeech};
 
 const PREFIX: &str = "AZURE_SPEECH_";
 const ALLOWED_FIELDS: [&str; 6] = [
@@ -155,6 +155,16 @@ impl AzureSpeechConfig {
             request_timeout,
             max_response_bytes,
         }))
+    }
+
+    pub fn build_follow_along(&self) -> Result<FollowAlongSpeech, SpeechConfigError> {
+        FollowAlongSpeech::new(
+            &self.region,
+            &self.key.0,
+            self.connect_timeout,
+            self.request_timeout,
+            self.max_response_bytes,
+        )
     }
 
     pub fn build_provider(&self) -> Result<AzureSpeechProvider, SpeechConfigError> {
