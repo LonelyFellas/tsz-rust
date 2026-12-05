@@ -170,13 +170,13 @@ pub async fn admin_refresh(
         .map(|c| c.value().to_owned())
         .ok_or_else(invalid_refresh_token)?;
     // 2) 先查用户id
-    let admin_id = admin_session_svc(&state)
-        .peek_admin_id(&refresh_plaintext)
+    let session = admin_session_svc(&state)
+        .peek_session(&refresh_plaintext)
         .await
         .map_err(map_admin_session_error)?;
 
     // 3) 查用户
-    let admin_id = admin_id.ok_or_else(invalid_refresh_token)?;
+    let (admin_id, session_id) = session.ok_or_else(invalid_refresh_token)?;
     let admin = AdminRepository::new(state.pool.clone())
         .get_by_id(&admin_id)
         .await
@@ -194,7 +194,8 @@ pub async fn admin_refresh(
         return Err(AppError::locked("admin is locked"));
     }
     // 6) 签发token
-    let token = generate_admin_token(&state, &admin).map_err(map_admin_session_error)?;
+    let token =
+        generate_admin_token(&state, &admin, session_id).map_err(map_admin_session_error)?;
 
     // 7） 用旧refresh token 换新refresh token
     let rotated_refresh = admin_session_svc(&state)
@@ -217,6 +218,33 @@ pub async fn admin_refresh(
             refresh_token_expires_at: rotated_refresh.refresh.expires_at.timestamp(),
         }),
     ))
+}
+
+/// 只由前台用户交互调用。先核验会话，再记录活动，避免恢复已超时的会话。
+#[utoipa::path(
+    post,
+    path = "/api/v1/admin/auth/activity",
+    tag = "admin",
+    security(("bearer_auth" = [])),
+    responses(
+        (status = 204, description = "已记录当前会话的管理员活动"),
+        (status = 401, description = "会话无效或已过期"),
+        (status = 403, description = "账号被禁用或须修改密码"),
+    )
+)]
+pub async fn admin_activity(
+    State(state): State<AppState>,
+    auth: AdminAuth,
+) -> Result<StatusCode, AppError> {
+    if let Some(session_id) = auth.session_id
+        && !AdminRefreshTokenRepository::new(state.pool.clone())
+            .record_activity(auth.subject, session_id)
+            .await
+            .map_err(AppError::internal)?
+    {
+        return Err(invalid_refresh_token());
+    }
+    Ok(StatusCode::NO_CONTENT)
 }
 
 #[utoipa::path(head, path = "/api/v1/admin/auth/refresh", tag = "admin", responses(
@@ -444,9 +472,12 @@ async fn build_admin_login_response(
     jar: CookieJar,
 ) -> Result<(CookieJar, AdminLoginResponse), AppError> {
     let admin_profile = build_admin_profile(&admin);
-    let token = generate_admin_token(state, &admin).map_err(map_admin_session_error)?;
+    let session_id = Uuid::now_v7();
+    let token =
+        generate_admin_token(state, &admin, Some(session_id)).map_err(map_admin_session_error)?;
     let (jar, refresh_token_expires_at) =
-        issue_admin_refresh_cookie(state, jar, admin.id, admin.security_version).await?;
+        issue_admin_refresh_cookie(state, jar, admin.id, admin.security_version, session_id)
+            .await?;
 
     Ok((
         jar,
@@ -468,10 +499,19 @@ fn build_admin_profile(admin: &Admin) -> AdminProfile {
     }
 }
 
-fn generate_admin_token(state: &AppState, admin: &Admin) -> Result<AdminToken, AdminSessionError> {
+fn generate_admin_token(
+    state: &AppState,
+    admin: &Admin,
+    session_id: Option<Uuid>,
+) -> Result<AdminToken, AdminSessionError> {
     let access_token = state
         .admin_token_manager
-        .generate_with_version(admin.id, admin.role.as_str(), admin.security_version)
+        .generate_for_session(
+            admin.id,
+            admin.role.as_str(),
+            admin.security_version,
+            session_id,
+        )
         .map_err(AdminSessionError::Signing)?;
 
     Ok(AdminToken {
@@ -495,9 +535,10 @@ async fn issue_admin_refresh_cookie(
     jar: CookieJar,
     admin_id: Uuid,
     security_version: i64,
+    session_id: Uuid,
 ) -> Result<(CookieJar, DateTime<Utc>), AppError> {
     let refresh = admin_session_svc(state)
-        .issue(&admin_id, security_version)
+        .issue_for_session(&admin_id, security_version, session_id)
         .await
         .map_err(map_admin_session_error)?;
     Ok((

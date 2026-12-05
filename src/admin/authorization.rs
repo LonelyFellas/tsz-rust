@@ -423,6 +423,7 @@ pub const ROUTE_POLICIES: &[(&str, &str, RoutePolicy)] = &[
     ("POST", "/auth/login", RoutePolicy::SessionFlow),
     ("POST", "/auth/login-code", RoutePolicy::SessionFlow),
     ("POST", "/auth/refresh", RoutePolicy::SessionFlow),
+    ("POST", "/auth/activity", RoutePolicy::ActiveSession),
     ("HEAD", "/auth/refresh", RoutePolicy::SessionFlow),
     ("POST", "/auth/logout", RoutePolicy::SessionFlow),
     ("POST", "/auth/logout-all", RoutePolicy::SessionFlow),

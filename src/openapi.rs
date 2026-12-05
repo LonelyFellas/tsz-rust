@@ -241,6 +241,7 @@ use utoipa::{
         crate::admin::auth::handler::admin_login,
         crate::admin::auth::handler::admin_refresh,
         crate::admin::auth::handler::admin_refresh_recovery,
+        crate::admin::auth::handler::admin_activity,
         crate::admin::auth::handler::admin_login_code,
         crate::admin::auth::handler::admin_logout,
         crate::admin::auth::handler::admin_logout_all,

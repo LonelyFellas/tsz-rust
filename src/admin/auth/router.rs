@@ -5,6 +5,7 @@ use crate::{admin::auth::handler, state::AppState};
 pub fn router() -> Router<AppState> {
     Router::new()
         .route("/login", post(handler::admin_login))
+        .route("/activity", post(handler::admin_activity))
         .route("/change-password", post(handler::change_password))
         .route(
             "/refresh",
