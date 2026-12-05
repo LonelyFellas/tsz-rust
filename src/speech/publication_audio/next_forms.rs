@@ -149,6 +149,73 @@ fn selections(forms: &Value) -> Vec<Selection> {
     result
 }
 
+fn reading_source<'a>(reading: &'a Value, side: &str) -> &'a str {
+    let synthesis = &reading["synthesis"];
+    synthesis[side]["source"].as_str().unwrap_or_else(|| {
+        if synthesis.is_null() && reading["voice_profile"].is_object() {
+            "legacy"
+        } else if synthesis.is_null() || synthesis["use_spelling"] == true {
+            "spelling"
+        } else {
+            synthesis["alphabet"].as_str().unwrap_or("ipa")
+        }
+    })
+}
+
+/// The published spelling asset can live on the variant rather than the reading.
+/// Count that fallback only for sides which actually select it.
+pub(crate) fn readings_with_shared_spelling_audio(forms: &Value) -> BTreeSet<Uuid> {
+    let mut covered = BTreeSet::new();
+    for content in forms["contents"].as_array().into_iter().flatten() {
+        const UK: (&str, AccentGroup) = ("uk", AccentGroup::Uk);
+        const US: (&str, AccentGroup) = ("us", AccentGroup::Us);
+        for (region, sides) in [
+            ("common", &[UK, US][..]),
+            ("uk", &[UK][..]),
+            ("us", &[US][..]),
+        ] {
+            let variants = &content["regional_variants"][region];
+            for variant in variants
+                .as_array()
+                .into_iter()
+                .flatten()
+                .chain(variants.is_object().then_some(variants))
+            {
+                let speech = &variant["spelling_speech"];
+                if !speech.is_object()
+                    || !sides.iter().all(|(_, accent)| {
+                        super::default_recording(speech, *accent).is_some()
+                            || speech["voice_profile"]["voices"]
+                                .as_array()
+                                .into_iter()
+                                .flatten()
+                                .filter_map(|voice| {
+                                    serde_json::from_value::<VoiceSettingV3>(voice.clone()).ok()
+                                })
+                                .any(|voice| {
+                                    voice.enabled
+                                        && voice.accent_group() == Some(*accent)
+                                        && voice.audio_asset_id.is_some()
+                                })
+                    })
+                {
+                    continue;
+                }
+                for reading in variant["pronunciations"].as_array().into_iter().flatten() {
+                    if sides.iter().all(|(side, _)| {
+                        reading_source(reading, side) == "spelling"
+                            && !reading["synthesis"][*side]["spelling_speech"].is_object()
+                    }) && let Some(reading_id) = super::id(&reading["id"])
+                    {
+                        covered.insert(reading_id);
+                    }
+                }
+            }
+        }
+    }
+    covered
+}
+
 fn selection(
     variant: &Value,
     path: &str,
@@ -170,15 +237,7 @@ fn selection(
     if explicit.is_none() && super::default_recording(reading, accent).is_some() {
         return None;
     }
-    let selected = explicit.unwrap_or_else(|| {
-        if synthesis.is_null() && reading["voice_profile"].is_object() {
-            "legacy"
-        } else if synthesis.is_null() || synthesis["use_spelling"] == true {
-            "spelling"
-        } else {
-            synthesis["alphabet"].as_str().unwrap_or("ipa")
-        }
-    });
+    let selected = reading_source(reading, side);
     let (owner, owner_value, path, kind) = match selected {
         "legacy" => (reading_id, reading, reading_path, "voice_profile"),
         "spelling"
