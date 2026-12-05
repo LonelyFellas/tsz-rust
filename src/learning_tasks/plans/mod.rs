@@ -264,8 +264,8 @@ async fn write_cycle(
     }
     Ok(id)
 }
-// An upgraded client may finish a matching old-direction run before starting
-// a new one. Keep the original scope hash and recheck current run access.
+// An upgraded client may finish a matching older run before starting a
+// new one. Keep the original scope hash and recheck current run access.
 async fn unfinished_legacy_practice(
     tx: &mut Tx<'_>,
     auth: &AuthUser,
@@ -306,6 +306,7 @@ pub async fn create(
     pool: &PgPool,
     auth: &AuthUser,
     input: CreateLearningPlan,
+    reuse_handwriting: bool,
 ) -> Result<LearningPlan, AppError> {
     let h = hash(&input)?;
     let mut receipt = begin(pool, auth, &[]).await?;
@@ -356,12 +357,17 @@ pub async fn create(
         use crate::question_bank::learning::{CHOICE, CHOICE_EN_TO_ZH};
         let mut configuration = input.preview();
         let key = hash(&(&configuration, &p.settings, &scope))?;
-        let legacy_key = if configuration.question_type.as_deref() == Some(CHOICE_EN_TO_ZH) {
-            configuration.question_type = Some(CHOICE.into());
-            Some(hash(&(&configuration, &p.settings, &scope))?)
-        } else {
-            None
+        let legacy_kind = match configuration.question_type.as_deref() {
+            Some(CHOICE_EN_TO_ZH) => Some(CHOICE),
+            None | Some("spelling_zh_to_en") if reuse_handwriting => Some(super::handwriting::KIND),
+            _ => None,
         };
+        let legacy_key = legacy_kind
+            .map(|kind| {
+                configuration.question_type = Some(kind.into());
+                hash(&(&configuration, &p.settings, &scope))
+            })
+            .transpose()?;
         Some((key, legacy_key))
     } else {
         None

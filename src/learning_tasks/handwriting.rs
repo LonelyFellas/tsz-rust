@@ -371,7 +371,12 @@ async fn authorize(
     let mut tx = begin(&state.pool, auth, &lists).await?;
     let task = task(&mut tx, auth, task_id).await?;
     let run = run(&mut tx, auth, id).await?;
-    if run.question_type != KIND {
+    if !matches!(
+        run.question_type.as_str(),
+        KIND | "spelling_zh_to_en"
+            | crate::question_bank::learning::CHOICE
+            | crate::question_bank::learning::CHOICE_EN_TO_ZH
+    ) {
         return Err(unavailable());
     }
     let qs = questions(&mut tx, id).await?;
@@ -379,6 +384,12 @@ async fn authorize(
         .iter()
         .find(|q| q.id == question_id)
         .ok_or_else(unavailable)?;
+    if q.answer_snapshot
+        .get("choice")
+        .is_some_and(|choice| !choice.is_null())
+    {
+        return Err(unavailable());
+    }
     let answered = answers(&mut tx, id).await?;
     let access = sources_for_questions(&mut tx, auth, &lists, &run, &qs).await?;
     let view = run_view(&mut tx, &run, &qs, &access).await?;

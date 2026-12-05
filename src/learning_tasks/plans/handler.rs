@@ -71,8 +71,16 @@ pub async fn create(
     )?;
     super::super::mastery::require(&headers, input.practice_mode.as_deref())?;
     super::super::handwriting::require_service(&state, input.question_type.as_deref())?;
+    let reuse_handwriting = super::super::handwriting::supported(&headers)
+        && headers
+            .get("x-tsz-learning-capabilities")
+            .and_then(|v| v.to_str().ok())
+            .is_some_and(|v| {
+                v.split(',')
+                    .any(|item| item.trim() == "unified-spelling-v1")
+            });
     Ok(Json(present(
-        super::create(&state.pool, &auth, input).await?,
+        super::create(&state.pool, &auth, input, reuse_handwriting).await?,
         &headers,
     )))
 }
