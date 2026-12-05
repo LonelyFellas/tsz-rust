@@ -672,6 +672,18 @@ fn collect_assets(
     recordings(value, resource, ids)
 }
 fn audio_warnings(value: &Value, warnings: &mut Vec<NextPublicationIssue>) {
+    let covered_readings =
+        crate::speech::publication_audio::next_forms::readings_with_shared_spelling_audio(
+            &value["form_editor"],
+        );
+    collect_audio_warnings(value, warnings, &covered_readings);
+}
+
+fn collect_audio_warnings(
+    value: &Value,
+    warnings: &mut Vec<NextPublicationIssue>,
+    covered_readings: &BTreeSet<Uuid>,
+) {
     if let Some(id) = value
         .get("id")
         .and_then(Value::as_str)
@@ -693,7 +705,11 @@ fn audio_warnings(value: &Value, warnings: &mut Vec<NextPublicationIssue>) {
             || value.get("actual_pron").is_some();
         let mut assets = BTreeMap::new();
         let _ = collect_assets(value, id, &mut assets);
-        if (has_text || value.get("actual_pron").is_some()) && english && assets.is_empty() {
+        if (has_text || value.get("actual_pron").is_some())
+            && english
+            && assets.is_empty()
+            && !covered_readings.contains(&id)
+        {
             warnings.push(issue(
                 id,
                 "audio_assets",
@@ -704,12 +720,12 @@ fn audio_warnings(value: &Value, warnings: &mut Vec<NextPublicationIssue>) {
     match value {
         Value::Object(fields) => {
             for child in fields.values() {
-                audio_warnings(child, warnings);
+                collect_audio_warnings(child, warnings, covered_readings);
             }
         }
         Value::Array(items) => {
             for child in items {
-                audio_warnings(child, warnings);
+                collect_audio_warnings(child, warnings, covered_readings);
             }
         }
         _ => {}
@@ -974,4 +990,57 @@ pub async fn publish(
         access.has("sentences.access"),
         &headers,
     )))
+}
+
+#[cfg(test)]
+mod audio_warning_tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn selected_shared_spelling_audio_does_not_trigger_a_missing_reading_warning() {
+        let legacy = Uuid::from_u128(1);
+        let explicit = Uuid::from_u128(2);
+        let ipa = Uuid::from_u128(3);
+        let wrong_accent = Uuid::from_u128(4);
+        let reading_override = Uuid::from_u128(5);
+        let common_missing_us = Uuid::from_u128(6);
+        let asset = Uuid::from_u128(7);
+        let disabled = Uuid::from_u128(8);
+        let gb = json!({"content":{"text":"personal space"},"voice_profile":{"voices":[
+            {"voice_id":"sonia","enabled":true,"locale":"en-GB","audio_asset_id":asset,"rate_percent":0}
+        ]}});
+        let us_disabled = json!({"content":{"text":"personal space"},"voice_profile":{"voices":[
+            {"voice_id":"andrew","enabled":false,"locale":"en-US","audio_asset_id":asset,"rate_percent":0}
+        ]}});
+        let raw = json!({"form_editor":{"contents":[
+            {"regional_variants":{"mode":"uk_us","uk":{"spelling_speech":gb,"pronunciations":[
+                {"id":legacy,"actual_pron":"p"},
+                {"id":explicit,"actual_pron":"p","synthesis":{"uk":{"source":"spelling"}}},
+                {"id":ipa,"actual_pron":"p","synthesis":{"uk":{"source":"ipa"}}},
+                {"id":reading_override,"actual_pron":"p","synthesis":{"uk":{"source":"spelling","spelling_speech":{"voice_profile":{"voices":[]}}}}}
+            ]},"us":{"spelling_speech":gb,"pronunciations":[
+                {"id":wrong_accent,"actual_pron":"p","synthesis":{"use_spelling":true}}
+            ]}}},
+            {"regional_variants":{"mode":"uk_us_many","uk":[],"us":[{"spelling_speech":us_disabled,"pronunciations":[
+                {"id":disabled,"actual_pron":"p"}
+            ]}]}},
+            {"regional_variants":{"mode":"common","common":{"spelling_speech":gb,"pronunciations":[
+                {"id":common_missing_us,"actual_pron":"p","synthesis":{"use_spelling":true}}
+            ]}}}
+        ]}});
+        let mut warnings = Vec::new();
+        audio_warnings(&raw, &mut warnings);
+        let warned: BTreeSet<_> = warnings.iter().map(|warning| warning.node_id).collect();
+        assert_eq!(
+            warned,
+            BTreeSet::from([
+                ipa,
+                wrong_accent,
+                reading_override,
+                common_missing_us,
+                disabled
+            ])
+        );
+    }
 }
