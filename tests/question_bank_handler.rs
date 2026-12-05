@@ -157,11 +157,76 @@ async fn questions(f: &Fixture, r: &Value) -> Value {
     assert_eq!(r.0, 200, "{}", r.1);
     r.1
 }
+async fn publish_form_recording(pool: &PgPool, f: &mut Fixture) -> (Uuid, Uuid) {
+    use std::{sync::Arc, time::Duration};
+    use tsz_rust::platform::storage::{
+        MemoryAdapter, ObjectContentType, ObjectKey, PutOptions, StoragePolicy, StoragePrivacy,
+        StorageRegistry, StorageSpace,
+    };
+    use wordlists_support::next::command;
+
+    let actor = wordlists_support::admin(pool).await;
+    let store = MemoryAdapter::object_store(
+        StorageSpace::parse("audio").unwrap(),
+        StoragePolicy::new(StoragePrivacy::Private, 1024, Duration::from_secs(60), None).unwrap(),
+    );
+    f.state.object_storage = StorageRegistry::from_stores([Arc::clone(&store)]).unwrap();
+    let asset = Uuid::now_v7();
+    let key = format!("fixtures/learning/{asset}.mp3");
+    store
+        .put(
+            &ObjectKey::parse(&key).unwrap(),
+            b"ID3".to_vec(),
+            PutOptions::new(Some(ObjectContentType::parse("audio/mpeg").unwrap())),
+        )
+        .await
+        .unwrap();
+    let metadata: Value = sqlx::query_scalar("INSERT INTO lexicon.audio_assets(id,object_key,source_key,content_type,size_bytes,locale,gender,original_name,created_by_admin_id) VALUES($1,$2,$2,'audio/mpeg',3,'en-GB','female','fixture.mp3',$3) RETURNING jsonb_build_object('id',id,'locale',locale,'gender',gender,'content_type',content_type,'size_bytes',size_bytes,'original_name',original_name,'created_at',created_at,'is_default',true)")
+        .bind(asset).bind(key).bind(actor).fetch_one(pool).await.unwrap();
+    let path = format!("/entries/{}", f.entries[0]);
+    let status = command(
+        &f.state,
+        actor,
+        "GET",
+        &format!("{path}/publication"),
+        Value::Null,
+    )
+    .await;
+    let mut current = command(&f.state, actor, "GET", &path, Value::Null).await;
+    current["draft"]["form_editor"]["contents"][0]["regional_variants"]["uk"]["pronunciations"]
+        [0]["audio_assets"] = json!([metadata]);
+    let saved = command(
+        &f.state,
+        actor,
+        "PUT",
+        &path,
+        json!({"expected_revision":current["revision"],"draft":current["draft"]}),
+    )
+    .await;
+    let base = json!({"base_revision":saved["revision"],"base_lifecycle_revision":status["lifecycle_revision"]});
+    let preview = command(
+        &f.state,
+        actor,
+        "POST",
+        &format!("{path}/publication-preview"),
+        base.clone(),
+    )
+    .await;
+    assert_eq!(preview["can_publish"], true, "{preview}");
+    let publication = command(&f.state, actor, "POST", &format!("{path}/publications"), json!({"request_id":Uuid::now_v7(),"base_revision":base["base_revision"],"base_lifecycle_revision":base["base_lifecycle_revision"],"preview_token":preview["preview_token"]})).await;
+    wordlists_support::next::review(pool, f.entries[0], true).await;
+    (
+        Uuid::parse_str(publication["id"].as_str().unwrap()).unwrap(),
+        asset,
+    )
+}
+
 #[sqlx::test]
 async fn meaning_choice_hides_answers_until_grading_and_restores_options(pool: PgPool) {
     const LEGACY: &str = "choice-v1,mastery-v1,wordlist-spelling-v1,strict-choice-v1,practice-config-v1,handwriting-v1";
     const REVERSE: &str = "choice-v1,mastery-v1,wordlist-spelling-v1,strict-choice-v1,practice-config-v1,handwriting-v1,choice-en-to-zh-v1";
-    let f = fixture(&pool).await;
+    let mut f = fixture(&pool).await;
+    let (publication, asset) = publish_form_recording(&pool, &mut f).await;
     let legacy = call_with_capabilities(
         &f,
         "GET",
@@ -251,15 +316,22 @@ async fn meaning_choice_hides_answers_until_grading_and_restores_options(pool: P
     );
 
     let question_id = question["id"].as_str().unwrap();
-    let audio = call_with_capabilities(
+    let audio_path = format!("{path}/{question_id}/audio?accent=uk");
+    let audio = call_with_capabilities(&f, "GET", &audio_path, Value::Null, REVERSE).await;
+    assert_eq!(audio.0, 200, "{}", audio.1);
+    assert_eq!(audio.1["audio"]["publication_id"], json!(publication));
+    assert_eq!(audio.1["audio"]["asset_id"], json!(asset));
+    assert!(audio.1["audio"]["url"].as_str().is_some());
+    let other_accent = call_with_capabilities(
         &f,
         "GET",
-        &format!("{path}/{question_id}/audio?accent=uk"),
+        &format!("{path}/{question_id}/audio?accent=us"),
         Value::Null,
         REVERSE,
     )
     .await;
-    assert_eq!(audio.0, 200, "{}", audio.1);
+    assert_eq!(other_accent.0, 200, "{}", other_accent.1);
+    assert!(other_accent.1["audio"].is_null());
     let correct = options.iter().find(|o| o["definition"] == "苹果").unwrap();
     let receipt = call_with_capabilities(
         &f,

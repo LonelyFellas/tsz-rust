@@ -1,6 +1,7 @@
 //! Playback of public English prompts and answered questions.
 use super::{
     dto::{LearningRunState, LearningTaskState},
+    question::AnswerSnapshot,
     repository::*,
 };
 use crate::{
@@ -8,7 +9,7 @@ use crate::{
     auth::extract::AuthUser,
     dictionary::{
         dto::DictionaryAudio,
-        service::{own_audio, playable_audio},
+        service::{frozen_form_audio, own_audio, playable_audio},
     },
     error::{AppError, ErrorCode},
     lexicon::{dto::AdminWordV3, published::PublishedContentV3},
@@ -147,11 +148,60 @@ async fn read_in(
         occurrence: 1,
         audio: None,
     };
+    let next = q
+        .entry_id
+        .and_then(|entry| access.entries.get(&entry))
+        .is_some_and(|source| source.is_next);
+    if next
+        && run.question_type == CHOICE_EN_TO_ZH
+        && let (Some(entry), Some(publication)) = (q.entry_id, publication)
+    {
+        let snapshot: AnswerSnapshot =
+            serde_json::from_value(q.answer_snapshot.clone()).map_err(AppError::internal)?;
+        if let Some(choice) = snapshot
+            .choice
+            .filter(|choice| form_ids.contains(&choice.content.target.source.form_id))
+        {
+            let audio: Vec<_> = frozen_form_audio(
+                &mut tx,
+                entry,
+                publication,
+                choice.content.target.source.form_id,
+            )
+            .await?
+            .into_iter()
+            .filter(|candidate| candidate.accent_group == accent.group())
+            .collect();
+            if let Some(chosen) = audio.first() {
+                let key: String = sqlx::query_scalar("SELECT object_key FROM lexicon.audio_assets WHERE id=$1 AND reclamation_started_at IS NULL")
+                    .bind(chosen.asset_id).fetch_optional(&mut *tx).await.map_err(AppError::internal)?.ok_or_else(unavailable)?;
+                response.occurrence = sqlx::query_scalar("SELECT count(*) FROM learning_questions WHERE run_id=$1 AND entry_id=$2 AND position<=$3")
+                    .bind(id).bind(entry).bind(q.position).fetch_one(&mut *tx).await.map_err(AppError::internal)?;
+                // Next publications already retain these assets. Use their first
+                // qualified recording deterministically, rather than writing a
+                // Next publication ID into the legacy selection table.
+                learner(&mut tx, auth).await?;
+                tx.commit().await.map_err(AppError::internal)?;
+                let (url, expires_at) = sign(state, &key).await?;
+                response.policy_version = "next_form_primary_v1".into();
+                response.audio = Some(LearningAudioSelection {
+                    publication_id: publication,
+                    target_id: chosen.target_id,
+                    asset_id: chosen.asset_id,
+                    locale: chosen.locale.clone(),
+                    accent_group: accent,
+                    source_dialect: chosen.source_dialect,
+                    effective_rank: 1,
+                    candidate_count: audio.len() as i32,
+                    url,
+                    expires_at,
+                });
+                return Ok(response);
+            }
+        }
+    }
     if let (Some(entry), Some(publication)) = (q.entry_id, publication)
-        && !access
-            .entries
-            .get(&entry)
-            .is_some_and(|source| source.is_next)
+        && !next
     {
         let snapshot: serde_json::Value = sqlx::query_scalar("SELECT snapshot FROM lexicon.entry_publications WHERE id=$1 AND entry_id=$2 AND content_schema_version=3")
             .bind(publication).bind(entry).fetch_optional(&mut *tx).await.map_err(AppError::internal)?.ok_or_else(unavailable)?;
@@ -248,20 +298,7 @@ async fn read_in(
                 // Persist before signing: an object-store failure must not resample.
                 learner(&mut tx, auth).await?;
                 tx.commit().await.map_err(AppError::internal)?;
-                let storage = state
-                    .object_storage
-                    .get(&StorageSpace::parse("audio").expect("constant space"))
-                    .map_err(|_| {
-                        AppError::unavailable(
-                            ErrorCode::AudioStorageNotConfigured,
-                            "正式音频存储暂不可用",
-                        )
-                    })?;
-                let key = ObjectKey::parse(key).map_err(AppError::internal)?;
-                storage.stat(&key).await.map_err(|_| unavailable())?;
-                let signed = storage.presign_read(&key).await.map_err(|_| {
-                    AppError::unavailable(ErrorCode::SpeechStorageUnavailable, "音频服务暂不可用")
-                })?;
+                let (url, expires_at) = sign(state, &key).await?;
                 response.audio = Some(LearningAudioSelection {
                     publication_id: publication,
                     target_id: chosen.target_id,
@@ -271,10 +308,8 @@ async fn read_in(
                     source_dialect: chosen.source_dialect,
                     effective_rank: rank,
                     candidate_count: count,
-                    url: signed.url().into(),
-                    expires_at: chrono::DateTime::from(
-                        std::time::SystemTime::now() + signed.expires_in(),
-                    ),
+                    url,
+                    expires_at,
                 });
                 return Ok(response);
             }
@@ -284,6 +319,27 @@ async fn read_in(
     tx.commit().await.map_err(AppError::internal)?;
     Ok(response)
 }
+async fn sign(
+    state: &AppState,
+    key: &str,
+) -> Result<(String, chrono::DateTime<chrono::Utc>), AppError> {
+    let storage = state
+        .object_storage
+        .get(&StorageSpace::parse("audio").expect("constant space"))
+        .map_err(|_| {
+            AppError::unavailable(ErrorCode::AudioStorageNotConfigured, "正式音频存储暂不可用")
+        })?;
+    let key = ObjectKey::parse(key).map_err(AppError::internal)?;
+    storage.stat(&key).await.map_err(|_| unavailable())?;
+    let signed = storage.presign_read(&key).await.map_err(|_| {
+        AppError::unavailable(ErrorCode::SpeechStorageUnavailable, "音频服务暂不可用")
+    })?;
+    Ok((
+        signed.url().into(),
+        chrono::DateTime::from(std::time::SystemTime::now() + signed.expires_in()),
+    ))
+}
+
 fn unavailable() -> AppError {
     AppError::not_found("该题正式音频暂不可用")
 }
