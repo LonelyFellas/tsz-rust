@@ -3062,6 +3062,78 @@ async fn direct_practice_scope_is_stable_when_choice_availability_reorders_targe
 }
 
 #[sqlx::test]
+async fn direct_meaning_choice_resumes_the_matching_unfinished_legacy_run(pool: PgPool) {
+    const CAPS: &str = "choice-v1,choice-en-to-zh-v1,mastery-v1,wordlist-spelling-v1,strict-choice-v1,practice-config-v1";
+    let f = fixture(&pool).await;
+    let mut input = json!({"question_type":"choice_zh_to_en","choice_policy":"strict_tiered_v1","practice_mode":"mastery_v1","task_type":"longterm","wordlist_ids":[f.list],"daily_question_count":null,"schedule":null});
+    let p = call_with_capabilities(
+        &f,
+        "POST",
+        "/api/v1/me/learning-plans/preview",
+        input.clone(),
+        CAPS,
+    )
+    .await;
+    assert!(p.0 == 200 && p.1["can_create"] == true, "{}", p.1);
+    let mut legacy = input.clone();
+    legacy["reuse_active"] = json!(true);
+    legacy["idempotency_key"] = json!(Uuid::now_v7());
+    legacy["name"] = json!("续答原单选");
+    legacy["preview_fingerprint"] = p.1["preview_fingerprint"].clone();
+    let first = call_with_capabilities(&f, "POST", "/api/v1/me/learning-plans", legacy, CAPS).await;
+    assert_eq!(first.0, 200, "{}", first.1);
+    let run = open(&f, &first.1).await;
+
+    input["question_type"] = json!("choice_en_to_zh");
+    let p = call_with_capabilities(
+        &f,
+        "POST",
+        "/api/v1/me/learning-plans/preview",
+        input.clone(),
+        CAPS,
+    )
+    .await;
+    assert!(p.0 == 200 && p.1["can_create"] == true, "{}", p.1);
+    input["reuse_active"] = json!(true);
+    input["idempotency_key"] = json!(Uuid::now_v7());
+    input["name"] = json!("新单选");
+    input["preview_fingerprint"] = p.1["preview_fingerprint"].clone();
+    let resumed =
+        call_with_capabilities(&f, "POST", "/api/v1/me/learning-plans", input.clone(), CAPS).await;
+    assert_eq!(resumed.0, 200, "{}", resumed.1);
+    assert_eq!(resumed.1["current_run"]["id"], run["id"]);
+    assert_eq!(resumed.1["task"]["id"], first.1["task"]["id"]);
+
+    let qs = questions(&f, &run).await;
+    let q = &qs["items"][0];
+    let correct = q["options"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|option| option["spelling"] == "apple")
+        .unwrap();
+    let graded = call_with_capabilities(
+        &f,
+        "POST",
+        &format!(
+            "/api/v1/me/learning-runs/{}/answers",
+            run["id"].as_str().unwrap()
+        ),
+        learning_tasks_support::answer_body(q, correct["option_id"].as_str().unwrap()),
+        CAPS,
+    )
+    .await;
+    assert_eq!(graded.0, 200, "{}", graded.1);
+    assert_eq!(graded.1["run"]["state"], "completed");
+    input["idempotency_key"] = json!(Uuid::now_v7());
+    let created =
+        call_with_capabilities(&f, "POST", "/api/v1/me/learning-plans", input, CAPS).await;
+    assert_eq!(created.0, 200, "{}", created.1);
+    assert_eq!(created.1["task"]["question_type"], "choice_en_to_zh");
+    assert_ne!(created.1["task"]["id"], first.1["task"]["id"]);
+}
+
+#[sqlx::test]
 async fn mixed_open_fallback_records_eligible_spelling_memory_only(pool: PgPool) {
     const CAPS: &str =
         "choice-v1,mastery-v1,wordlist-spelling-v1,strict-choice-v1,practice-config-v1";
